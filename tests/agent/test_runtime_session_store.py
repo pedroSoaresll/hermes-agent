@@ -206,3 +206,85 @@ def test_only_a_receipt_timeout_is_retried(tmp_path):
     finally:
         with pytest.raises(WorkerPersistenceError):
             store.close()
+
+
+def test_a_bare_timeout_never_leaves_an_empty_failure(tmp_path):
+    """``query_identify`` raises ``TimeoutError()`` with no text; ``failure == ''`` read as healthy."""
+    def rpc(method, **params):
+        raise TimeoutError()
+    store = RuntimeSessionStore(rpc, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
+    try:
+        with pytest.raises(TimeoutError):
+            store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
+        assert store.failure == 'TimeoutError'
+        with pytest.raises(WorkerPersistenceError, match='TimeoutError'):
+            store.queue_token_counts('s', input_tokens=1)  # the cause, not 'pending_receipt'
+    finally:
+        with pytest.raises(WorkerPersistenceError):
+            store.close()
+
+
+def _worker_rpc_with(monkeypatch, tmp_path, identify, clock=None):
+    """A real ``WorkerRPC`` whose discovery says ready and whose identify is ``identify``."""
+    from types import SimpleNamespace
+
+    from agent.runtime_session_store import WorkerRPC
+    monkeypatch.setattr('hermes_cli.gateway_runtime.discover_gateway_endpoint',
+                        lambda home, timeout: SimpleNamespace(state='ready', endpoint='ep'))
+    monkeypatch.setattr('hermes_cli.gateway_runtime.control_home_for', lambda home, endpoint: home)
+    monkeypatch.setattr('hermes_cli.gateway_runtime_discovery.query_identify', identify)
+    return WorkerRPC(tmp_path)
+
+
+def test_an_identify_timeout_is_a_retried_host_condition_not_a_charged_failure(tmp_path, monkeypatch):
+    from agent.managed_worker import failure_cause
+    asked = []
+
+    def identify(home, timeout):
+        asked.append(timeout)
+        raise TimeoutError()  # what the control socket raises at its deadline
+    rpc = _worker_rpc_with(monkeypatch, tmp_path, identify)
+    store = RuntimeSessionStore(rpc, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
+    try:
+        with pytest.raises(WorkerPersistenceError, match='owner_unavailable') as caught:
+            store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
+        assert len(asked) == 2  # nothing was sent, so the store tried the same entry once more
+        assert store.failure == 'owner_unavailable'
+        assert failure_cause(caught.value) == 'owner_unavailable'
+    finally:
+        with pytest.raises(WorkerPersistenceError):
+            store.close()
+
+
+def test_a_blocked_persist_cannot_outlast_the_stop_window(tmp_path, monkeypatch):
+    """A Stop is acknowledged within STOP_ACK_SECONDS (30 s) of the first one, but the agent thread
+    that must answer it can be inside the store: both attempts together stay under that window."""
+    import agent.runtime_session_store as module
+    from gateway.session_managed_worker import STOP_ACK_SECONDS
+    now = [1000.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
+    waited, sent = [], []
+
+    class Link:
+        def __init__(self):
+            self.reader = type('R', (), {'is_alive': staticmethod(lambda: True)})()
+            self.ws = type('W', (), {'close': staticmethod(lambda: None)})()
+
+        def send(self, request_id, message):
+            sent.append(request_id)
+
+        def receive(self, timeout):
+            waited.append(timeout)
+            now[0] += timeout
+            raise TimeoutError('worker_receipt_timeout')
+    rpc = module.WorkerRPC(tmp_path)
+    monkeypatch.setattr(rpc, '_connection', lambda: Link())
+    store = RuntimeSessionStore(rpc, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
+    try:
+        with pytest.raises(Exception):
+            store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
+        assert sum(waited) < STOP_ACK_SECONDS
+        assert len(sent) == 1  # the budget was spent: no second send past the window
+    finally:
+        with pytest.raises(Exception):
+            store.close()

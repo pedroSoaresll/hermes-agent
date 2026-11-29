@@ -425,3 +425,47 @@ def test_the_owner_puts_the_cause_in_the_worker_lost_payload(board):
     record_worker_loss(policy, "managed_worker_failed", pid=1, bound=False, cause="worker_receipt_timeout")
     row = board.conn.execute("SELECT payload FROM task_events WHERE kind='worker_lost'").fetchone()
     assert json.loads(row[0])["cause"] == "worker_receipt_timeout"
+
+
+def test_the_ninth_host_loss_keeps_the_streak_so_the_tenth_counts_too(board):
+    """The charged run carries ``host_requeue`` (not incremented), so the streak is not reset by it."""
+    for tid in ("t_streak", "t_streak2"):
+        run_id = board.running(tid, claim_expires_in=900, heartbeat_age=30,
+                               worker_lost="managed_worker_failed", lost_cause="timeout")
+        board.conn.execute(
+            "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at, metadata) "
+            "VALUES (?, 'fan', 'crashed', 'crashed', ?, ?, ?)",
+            (tid, NOW - 300, NOW - 200, '{"host_requeue": 8, "requeue_backoff_seconds": 1800}'))
+        board.conn.commit()
+        board.tick()
+        assert _meta(board, run_id)["host_requeue"] == 8 and "requeue_backoff_seconds" not in _meta(board, run_id)
+        assert board.state(tid)["consecutive_failures"] == 1
+
+
+def test_an_unrelated_failure_is_charged_and_feeds_the_systemic_trip(board):
+    """``other`` is a code failure: three identical ones in a tick still trip the breaker at 1."""
+    for n in range(3):
+        board.running(f"t_code{n}", claim_expires_in=900, heartbeat_age=30,
+                      worker_lost="managed_worker_failed", lost_cause="other")
+    board.tick()
+    assert all(board.state(f"t_code{n}")["status"] == "blocked" for n in range(3))
+
+
+def test_a_stale_claim_reclaim_does_not_charge_a_host_loss(board):
+    """``release_stale_claims`` runs before the crash sweep and used to book ``reclaimed`` failures."""
+    run_id = board.running("t_stale_host", claim_expires_in=CLAIM_LAPSED, heartbeat_age=None,
+                           worker_lost="managed_worker_failed", lost_cause="worker_receipt_timeout")
+    board.tick()
+    assert board.run(run_id)["outcome"] == "reclaimed"
+    assert board.state("t_stale_host")["status"] == "ready"
+    assert board.state("t_stale_host")["consecutive_failures"] == 0
+    assert _meta(board, run_id)["requeue_backoff_seconds"] == 60
+    assert kbd.check_respawn_guard(board.conn, "t_stale_host") == "host_requeue_backoff"
+    assert not board.conn.execute("SELECT 1 FROM task_events WHERE kind='gave_up'").fetchone()
+
+
+def test_a_stale_claim_reclaim_still_charges_a_real_failure(board):
+    board.running("t_stale_code", claim_expires_in=CLAIM_LAPSED, heartbeat_age=None,
+                  worker_lost="managed_worker_failed", lost_cause="other")
+    board.tick()
+    assert board.state("t_stale_code")["consecutive_failures"] == 1

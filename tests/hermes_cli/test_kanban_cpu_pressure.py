@@ -31,6 +31,11 @@ def test_a_missing_or_garbled_psi_file_is_unknown(tmp_path):
     assert sample_cpu_pressure(tmp_path) is None
 
 
+@pytest.fixture(autouse=True)
+def _fresh_hold_state(monkeypatch):
+    monkeypatch.setattr("gateway.lifecycle_ledger._cpu_held", False, raising=False)
+
+
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
@@ -65,6 +70,8 @@ def test_a_tick_above_the_default_limit_spawns_nothing_and_says_why(
     spawns, _res, status = _tick(monkeypatch, 55.0)
     assert not spawns and status == "ready"
     assert "CPU pressure is high" in caplog.text
+    assert res.cpu_pressure == 55.0
+    assert "cpu_pressure=1" in kbd.describe_suppression([res])
 
 
 def test_a_tick_below_the_limit_spawns(kanban_home, all_assignees_spawnable, monkeypatch):
@@ -78,3 +85,11 @@ def test_the_limit_is_configurable_and_zero_disables(kanban_home, all_assignees_
 
 def test_without_proc_pressure_nothing_changes(kanban_home, all_assignees_spawnable, monkeypatch):
     assert len(_tick(monkeypatch, None)[0]) == 1
+
+
+def test_a_held_state_is_logged_once_not_every_tick(kanban_home, all_assignees_spawnable, monkeypatch, caplog):
+    for _ in range(3):
+        _tick(monkeypatch, 55.0)
+    assert caplog.text.count("CPU pressure is high") == 1
+    _tick(monkeypatch, 5.0)
+    assert "CPU pressure is back under" in caplog.text

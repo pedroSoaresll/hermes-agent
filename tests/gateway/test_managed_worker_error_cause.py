@@ -23,6 +23,10 @@ import agent.managed_worker as m
 from agent.runtime_session_store import WorkerPersistenceError
 m.validate_bootstrap = lambda frame: frame
 m.read_frame = lambda stream: {}
+def host(token):
+    exc = WorkerPersistenceError(token)
+    exc.host_condition = True  # only WorkerRPC sets it: the owner was too slow, nothing about the card failed
+    return exc
 def boom(frame, channel):
     raise eval(sys.argv[1])
 m.execute = boom
@@ -38,13 +42,16 @@ def _error_frame_for(exc_source):
 
 
 @pytest.mark.parametrize("exc_source, cause", [
-    ("WorkerPersistenceError('worker_receipt_timeout')", "worker_receipt_timeout"),
-    ("TimeoutError('worker_receipt_timeout')", "worker_receipt_timeout"),
-    ("WorkerPersistenceError('owner_unavailable')", "owner_unavailable"),
-    ("TimeoutError('timed out')", "timeout"),
+    ("host('worker_receipt_timeout')", "worker_receipt_timeout"),
+    ("host('owner_unavailable')", "owner_unavailable"),
+    ("host('anything else the rpc says')", "timeout"),
     ("InterruptedError()", "other"),
     ("RuntimeError('sk-secret /home/u/.hermes/token')", "other"),
     ("WorkerPersistenceError('owner said: /var/lib/hermes/secret')", "other"),
+    # Not the host's doing: a provider/tool timeout, or an owner message that merely spells a token.
+    ("TimeoutError('timed out')", "other"),
+    ("TimeoutError('worker_receipt_timeout')", "other"),
+    ("WorkerPersistenceError('owner_unavailable')", "other"),
 ])
 def test_the_error_frame_carries_a_fixed_cause_token_and_never_exception_text(exc_source, cause):
     frame = _error_frame_for(exc_source)
