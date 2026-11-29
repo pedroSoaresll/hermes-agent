@@ -290,7 +290,7 @@ def test_hold_requires_a_live_connection_not_just_a_client():
     assert M._hold_single_step_card(None, st, lane) is False
 
 
-def test_finished_turn_publishes_its_final_state_through_cleanup():
+def test_cancel_helper_publishes_the_completed_state():
     # Review: the post-loop publish was dead, and its removal must not lose a finished turn's card.
     # A turn that completes its step and ends (cleanup cancels the sleeping task) must still post the
     # completed state. This is the path a real finished turn takes.
@@ -346,3 +346,79 @@ def test_hold_is_skipped_when_the_destination_cannot_host_a_card():
     assert runner._hold_single_step_card(st, _Eligible()) is True, (
         "eligible live lane must hold"
     )
+
+
+def test_real_turn_cleanup_publishes_the_final_state():
+    """Drive the REAL GatewayTurnMixin._run_agent_cleanup_turn_tasks: an unread completion is applied
+    by the progress task's cancel branch and the final state publishes. This is the production path."""
+    from types import SimpleNamespace as NS
+
+    from gateway.run_turn import GatewayTurnMixin
+    from gateway.run_turn_progress import GatewayTurnProgressMixin
+
+    adapter = _Adapter()
+    q = queue.Queue()
+    q.put(
+        {
+            "type": "tool.started",
+            "tool_call_id": "a",
+            "tool_name": "web_search",
+            "preview": "x",
+        }
+    )
+    ctx = _Ctx([])  # empty: the test fills the queue itself, after the loop has started
+    ctx.progress_queue = q
+    ctx._run_still_current = lambda: True
+
+    # Compose both mixins as the production runner does (TurnRunner inherits the progress mixin).
+    class R(GatewayTurnProgressMixin, GatewayTurnMixin):
+        def __init__(self):
+            self._ctx = ctx
+            self._draining = False
+
+        def _agent_interrupted(self):
+            return False
+
+        def _release_running_agent_state(self, *a, **k):
+            return None
+
+        def _update_runtime_status(self, *a, **k):
+            return None
+
+    async def scenario():
+        runner = R()
+        progress = asyncio.ensure_future(
+            runner._send_native_task_card_progress(adapter)
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        q.put(
+            {
+                "type": "tool.completed",
+                "tool_call_id": "a",
+                "tool_name": "web_search",
+                "is_error": False,
+            }
+        )
+        turn_ctx = NS(
+            stream_consumer_holder=[None],
+            session_key=None,
+            streaming_tts_consumer_holder=[None],
+            run_generation=None,
+        )
+        tasks = [asyncio.ensure_future(asyncio.sleep(10)) for _ in range(4)]
+        await runner._run_agent_cleanup_turn_tasks(
+            turn_ctx,
+            progress_task=progress,
+            log_task=tasks[0],
+            interrupt_monitor=tasks[1],
+            _notify_task=tasks[2],
+            tracking_task=tasks[3],
+            stream_task=None,
+        )
+
+    asyncio.run(scenario())
+    assert adapter.calls, "cleanup must publish the finished step"
+    # calls holds (mode, titles); statuses holds each row's status. The final card must be complete.
+    assert adapter.calls[-1][1] == ["Searching the web"]
+    assert adapter.statuses[-1] == ["complete"]

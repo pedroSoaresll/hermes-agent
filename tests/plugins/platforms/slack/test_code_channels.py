@@ -371,3 +371,18 @@ def test_wrong_shape_map_raises_the_map_error_and_creates_nothing(tmp_path, payl
     with pytest.raises(CodeChannelMapError):
         _open(service)
     assert [c for c in client.calls if c[0] == "agents_conversations_create"] == []
+
+
+def test_entry_with_wrong_fields_raises_the_map_error_and_creates_nothing(tmp_path):
+    # Review: a dict entry with missing fields escaped as TypeError from CodeChannelRecord(**raw).
+    # The key must be the session the pickup computes, or the entry is never read.
+    from plugins.platforms.slack.code_channels import session_id_for
+
+    sid = session_id_for("C-ORIGIN", "1717171717.123456")
+    (tmp_path / "code-channels.json").write_text(
+        json.dumps({sid: {"channel_id": "C9"}}), encoding="utf-8"
+    )
+    service, client, _ = _service(tmp_path)
+    with pytest.raises(CodeChannelMapError, match="malformed"):
+        _open(service)
+    assert [c for c in client.calls if c[0] == "agents_conversations_create"] == []

@@ -114,6 +114,16 @@ class TaskChannelMap:
             raise CodeChannelMapError(
                 f"code-channel map at {self._path} has an unexpected shape; not overwriting it"
             )
+        for key, entry in data.items():
+            # Every record must carry exactly the fields CodeChannelRecord needs. A record with
+            # missing or extra fields would otherwise fail later with TypeError, not the map error.
+            try:
+                CodeChannelRecord(**entry)
+            except TypeError as exc:
+                raise CodeChannelMapError(
+                    f"code-channel map entry {key!r} at {self._path} is malformed ({exc}); "
+                    "not overwriting it"
+                ) from exc
         return data
 
     def _write(self, data: dict[str, dict[str, Any]]) -> None:
