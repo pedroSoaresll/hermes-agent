@@ -710,6 +710,9 @@ class GatewayTurnProgressMixin:
         if st.publication_suppressed:
             return
         if st.fallback_msg_id:
+            # Record the attempt before the edit await, so a cancel during this edit does not re-send the
+            # identical edit. A refused or failed edit falls through to the text send below.
+            st.mark_published()
             result = await st.adapter.edit_message(
                 chat_id=ctx.source.chat_id,
                 message_id=st.fallback_msg_id,

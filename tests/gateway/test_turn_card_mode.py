@@ -536,3 +536,79 @@ def test_cancel_during_an_in_flight_publish_does_not_resend_the_same_state():
     assert repeats == 0, (
         f"an in-flight cancel re-sent the same state {repeats} time(s): {sent}"
     )
+
+
+def test_cancel_during_an_in_flight_fallback_edit_does_not_resend_the_edit():
+    # Review (independent): after a native failure the fallback edits the same message. A cancel that
+    # lands during an in-flight fallback edit re-sent the identical edit. The attempt is now recorded
+    # before the edit await. Two steps are used so the native lane publishes first and fails.
+    class _FallbackLane(_Adapter):
+        def __init__(self):
+            super().__init__()
+            self.edits = []
+            self.native_refused = False
+
+        async def send_native_task_card_progress(self, chat_id, tasks, **kwargs):
+            self.native_refused = True
+            return SendResult(success=False, error="slack 500")
+
+        async def send(self, chat_id, content, **kwargs):
+            return SendResult(success=True, message_id="F1")
+
+        async def edit_message(self, chat_id, message_id, content, **kwargs):
+            self.edits.append(content)
+            await asyncio.sleep(0.6)  # the fallback edit is in flight
+            return SendResult(success=True, message_id=message_id)
+
+    def started(cid, name):
+        return {
+            "type": "tool.started",
+            "tool_call_id": cid,
+            "tool_name": name,
+            "preview": "x",
+        }
+
+    async def scenario():
+        adapter = _FallbackLane()
+        ctx = _Ctx([])
+        ctx._cleanup_progress = (
+            False  # the fallback reads it, as the real turn context does
+        )
+        ctx.progress_queue = queue.Queue()
+        ctx.progress_queue.put(started("a", "web_search"))
+        ctx.progress_queue.put(started("b", "read_file"))
+        runner = _Runner(ctx)
+        task = asyncio.ensure_future(runner._send_native_task_card_progress(adapter))
+        for _ in range(300):
+            if adapter.native_refused:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(
+            0.1
+        )  # the fallback send has run and recorded its message id
+        ctx.progress_queue.put(
+            {
+                "type": "tool.completed",
+                "tool_call_id": "a",
+                "tool_name": "web_search",
+                "is_error": False,
+            }
+        )
+        for _ in range(300):
+            if adapter.edits:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)  # the fallback edit is in flight
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return adapter.edits
+
+    edits = asyncio.run(scenario())
+    assert edits, "the fallback must have edited the card at least once"
+    repeats = len(edits) - len(set(edits))
+    assert repeats == 0, (
+        f"an in-flight cancel re-sent the same fallback edit {repeats} time(s)"
+    )

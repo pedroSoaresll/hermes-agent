@@ -362,6 +362,8 @@ def test_task_card_fallback_edit_decline_does_not_send_progress_text():
         adapter=adapter,
         publication_suppressed=False,
     )
+    # The fallback records its attempt before the edit await, as _TaskCardState.mark_published does.
+    st.mark_published = lambda: None
 
     asyncio.run(runner._task_card_send_or_edit_fallback(st))
 
