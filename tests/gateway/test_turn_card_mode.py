@@ -612,3 +612,76 @@ def test_cancel_during_an_in_flight_fallback_edit_does_not_resend_the_edit():
     assert repeats == 0, (
         f"an in-flight cancel re-sent the same fallback edit {repeats} time(s)"
     )
+
+
+def test_a_failed_fallback_send_is_retried_on_the_next_event():
+    # Pins the send path: a fallback text send that FAILS (no message id) is not recorded as delivered,
+    # so the next event sends it again. The loop publishes on every applied event, so the retry happens
+    # regardless of the snapshot. This guards the send path that the edit fix deliberately leaves alone.
+    class _FlakySend(_Adapter):
+        def __init__(self):
+            super().__init__()
+            self.sends = 0
+            self.native_refused = False
+
+        async def send_native_task_card_progress(self, chat_id, tasks, **kwargs):
+            self.native_refused = True
+            return SendResult(success=False, error="slack 500")
+
+        async def send(self, chat_id, content, **kwargs):
+            self.sends += 1
+            if self.sends == 1:
+                return SendResult(
+                    success=False, error="transient"
+                )  # the first send fails
+            return SendResult(success=True, message_id="F1")
+
+        async def edit_message(self, chat_id, message_id, content, **kwargs):
+            return SendResult(success=False, error="message_not_found")
+
+    def started(cid, name):
+        return {
+            "type": "tool.started",
+            "tool_call_id": cid,
+            "tool_name": name,
+            "preview": "x",
+        }
+
+    async def scenario():
+        adapter = _FlakySend()
+        ctx = _Ctx([])
+        ctx._cleanup_progress = False
+        ctx.progress_queue = queue.Queue()
+        ctx.progress_queue.put(started("a", "web_search"))
+        ctx.progress_queue.put(started("b", "read_file"))
+        runner = _Runner(ctx)
+        task = asyncio.ensure_future(runner._send_native_task_card_progress(adapter))
+        for _ in range(300):
+            if adapter.sends >= 1:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        ctx.progress_queue.put(
+            {
+                "type": "tool.completed",
+                "tool_call_id": "a",
+                "tool_name": "web_search",
+                "is_error": False,
+            }
+        )
+        for _ in range(300):
+            if adapter.sends >= 2:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return adapter.sends
+
+    sends = asyncio.run(scenario())
+    assert sends >= 2, (
+        f"a failed fallback send was not retried on the next event (sends={sends})"
+    )
