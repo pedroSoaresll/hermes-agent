@@ -469,3 +469,70 @@ def test_supersede_with_a_held_unpublished_step_posts_nothing():
     assert after == 0, (
         f"a superseded run posted {after - before} card(s) after the supersede"
     )
+
+
+def test_cancel_during_an_in_flight_publish_does_not_resend_the_same_state():
+    # Review (independent, reproduced): the snapshot was recorded after the awaited send, so a cancel
+    # that landed mid-send saw the state as unpublished and re-sent it. The fix records the attempt
+    # before the await. This test cancels a two-step plan while its send is in flight.
+    class _SlowLane(_Adapter):
+        def __init__(self):
+            super().__init__()
+            self.sent_states = []
+
+        async def send_native_task_card_progress(self, chat_id, tasks, **kwargs):
+            self.sent_states.append(tuple((t["title"], t["status"]) for t in tasks))
+            await asyncio.sleep(0.5)  # the send is in flight here
+            return SendResult(success=True, message_id="1.1")
+
+    started = [
+        {
+            "type": "tool.started",
+            "tool_call_id": "a",
+            "tool_name": "web_search",
+            "preview": "x",
+        }
+    ]
+    done = [
+        {
+            "type": "tool.completed",
+            "tool_call_id": "a",
+            "tool_name": "web_search",
+            "is_error": False,
+        }
+    ]
+    second = [
+        {
+            "type": "tool.started",
+            "tool_call_id": "b",
+            "tool_name": "read_file",
+            "preview": "y",
+        }
+    ]
+
+    async def scenario():
+        adapter = _SlowLane()
+        ctx = _Ctx(started + done + second)
+        ctx.progress_queue = queue.Queue()
+        for event in started + done + second:
+            ctx.progress_queue.put(event)
+        runner = _Runner(ctx)
+        task = asyncio.ensure_future(runner._send_native_task_card_progress(adapter))
+        for _ in range(200):
+            if adapter.sent_states:
+                break
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.02)  # the send is now in flight
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return adapter.sent_states
+
+    sent = asyncio.run(scenario())
+    assert sent, "the plan must have been sent at least once"
+    repeats = len(sent) - len(set(sent))
+    assert repeats == 0, (
+        f"an in-flight cancel re-sent the same state {repeats} time(s): {sent}"
+    )

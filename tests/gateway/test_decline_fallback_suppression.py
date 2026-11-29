@@ -204,14 +204,18 @@ def _card_runner(adapter: _CardAdapter):
 
 
 def _card_state(adapter: _CardAdapter):
-    return SimpleNamespace(
+    # mark_published mirrors _TaskCardState.mark_published: the attempt is recorded before the send.
+    state = SimpleNamespace(
         tasks=[{"text": "step"}],
         native_failed=False,
         publication_suppressed=False,
         visible_tasks=lambda: [{"text": "step"}],
         fallback_text=lambda: "step",
         adapter=adapter,
+        published=0,
     )
+    state.mark_published = lambda: setattr(state, "published", state.published + 1)
+    return state
 
 
 def test_declined_task_card_progress_does_not_send_the_text_fallback():
