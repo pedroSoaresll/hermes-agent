@@ -151,6 +151,7 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    cpu_pressure: Optional[float] = None  # PSI cpu some avg60 above ``kanban.cpu_pressure_max_avg60``: no spawns
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -176,6 +177,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
             pressure = res.memory_pressure
+        if res.cpu_pressure is not None:
+            counts["cpu_pressure"] = 1
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     if pressure:
         parts.append(f"memory_pressure={pressure}")
@@ -1225,11 +1228,9 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "retry_status": retry_status,
             })
             if dead.rate_limited or dead.protocol_violation or dead.host_requeue:
-                # Stamp last_failure_error WITHOUT touching ``consecutive_failures``:
-                # a rate-limited requeue must show ``check_respawn_guard`` a quota
-                # blocker; a below-budget protocol violation never reaches
-                # ``_record_task_failure`` (which stamps this column), yet the
-                # board UI and retry worker need the corrective message.
+                # Stamp last_failure_error WITHOUT touching ``consecutive_failures``: a rate-limited requeue must
+                # show ``check_respawn_guard`` a quota blocker; a below-budget protocol violation or host requeue
+                # never reaches ``_record_task_failure`` (which stamps it), yet the board UI needs the message.
                 conn.execute(
                     "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
                     (dead.error_text[:500], row["id"]),
@@ -1253,8 +1254,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     """
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
-    for _, _, _, dead in crash_details:
-        fp = _error_fingerprint(dead.error_text) if not dead.host_requeue else None  # a steal burst is not a systemic code failure
+    for fp in (_error_fingerprint(d.error_text) for *_, d in crash_details if not d.host_requeue):  # a steal burst is no systemic failure
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
@@ -2240,9 +2240,9 @@ def _tick_spawn_budget(
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:
             spawn_budget = remaining
-
     from gateway.lifecycle_ledger import cpu_pressure_over_limit
-    if cpu_pressure_over_limit() is not None:  # a starved guest answers its workers late: add none, defer
+    result.cpu_pressure = cpu_pressure_over_limit()
+    if result.cpu_pressure is not None:  # a starved guest answers its workers late: add none, defer
         return False, None
     # Memory-pressure guard: critical -> spawn nothing this tick, elevated -> at most one, unknown -> no restriction.
     pressure = _memory_pressure_level()

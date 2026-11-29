@@ -32,10 +32,11 @@ FAILURE_CAUSES = HOST_CONDITION_CAUSES | {'other'}
 
 
 def failure_cause(exc):
-    """The closed-set token for ``exc``: only an exact token message is forwarded, never free text."""
-    if str(exc) in ('worker_receipt_timeout', 'owner_unavailable'):
-        return str(exc)
-    return 'timeout' if isinstance(exc, TimeoutError) else 'other'
+    """The closed-set token for ``exc``: ``host_condition`` (set by ``WorkerRPC`` alone) marks the
+    owner's slowness; any other error, a provider or tool ``TimeoutError`` included, is ``other``."""
+    if not getattr(exc, 'host_condition', False):
+        return 'other'
+    return str(exc) if str(exc) in ('worker_receipt_timeout', 'owner_unavailable') else 'timeout'
 
 MAX_FRAME = 4 * 1024 * 1024
 BOOTSTRAP_FIELDS = {'version', 'home', 'scope', 'policy', 'api_key', 'text', 'route', 'user_id', 'chat_id',

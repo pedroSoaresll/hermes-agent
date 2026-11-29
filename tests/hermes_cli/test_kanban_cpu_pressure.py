@@ -67,7 +67,7 @@ def _tick(monkeypatch, avg60, *, configured=None):
 def test_a_tick_above_the_default_limit_spawns_nothing_and_says_why(
     kanban_home, all_assignees_spawnable, monkeypatch, caplog,
 ):
-    spawns, _res, status = _tick(monkeypatch, 55.0)
+    spawns, res, status = _tick(monkeypatch, 55.0)
     assert not spawns and status == "ready"
     assert "CPU pressure is high" in caplog.text
     assert res.cpu_pressure == 55.0
