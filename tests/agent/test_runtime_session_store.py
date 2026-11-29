@@ -153,3 +153,56 @@ def test_worker_store_persists_and_restores_the_tools_prefix_pin(tmp_path):
             store._outbox_owner.close()
     finally:
         db.close()
+
+
+def test_one_slow_owner_answer_is_not_fatal_to_the_turn(tmp_path):
+    """The owner answering past the receipt budget retries the same journal entry once
+    (``worker.persist`` is idempotent by sequence), instead of poisoning the store for the turn."""
+    calls = []
+
+    def slow_once(method, **params):
+        calls.append(params['sequence'])
+        if len(calls) == 1:
+            raise TimeoutError('worker_receipt_timeout')
+        return {'count': 1, 'annotations': [{'_row_id': 7}]}
+    store = RuntimeSessionStore(slow_once, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
+    try:
+        assert store.append_messages_batch('s', [{'role': 'user', 'content': 'hi'}]) == 1
+        assert calls == [1, 1]  # the same sequence, resent once
+        assert store.failure is None and store.journal['pending'] == []
+    finally:
+        store.close()
+
+
+def test_a_poisoned_store_recovers_on_the_next_call_when_the_owner_is_back(tmp_path):
+    answers = iter([TimeoutError('worker_receipt_timeout'), TimeoutError('worker_receipt_timeout')])
+
+    def flaky(method, **params):
+        for answer in answers:
+            raise answer
+        return {'count': 1, 'annotations': [{'_row_id': 7}]}
+    store = RuntimeSessionStore(flaky, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
+    try:
+        with pytest.raises(TimeoutError):  # both attempts of this call were late
+            store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
+        assert store.failure == 'worker_receipt_timeout'
+        store.queue_token_counts('s', input_tokens=1)  # the owner is back: the late entry lands first
+        assert store.failure is None and store.journal['pending'] == []
+    finally:
+        store.close()
+
+
+def test_only_a_receipt_timeout_is_retried(tmp_path):
+    calls = []
+
+    def refused(method, **params):
+        calls.append(params['sequence'])
+        raise WorkerPersistenceError('permission_denied')
+    store = RuntimeSessionStore(refused, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
+    try:
+        with pytest.raises(WorkerPersistenceError, match='permission_denied'):
+            store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
+        assert calls == [1]
+    finally:
+        with pytest.raises(WorkerPersistenceError):
+            store.close()
