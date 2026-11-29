@@ -1233,6 +1233,15 @@ def create_task(
         if row:
             return row["id"]
 
+    # One open alert card per fingerprint. The intake key carries startsAt, so a
+    # re-fire gets a new key; the fingerprint is the identity. The check and the
+    # write share one IMMEDIATE transaction, so concurrent intakes cannot both
+    # create a card for the same fingerprint.
+    alert_fingerprint = (
+        _alert_fingerprint(body) if idempotency_key and idempotency_key.startswith(_ALERT_KEY_PREFIX)
+        else None
+    )
+
     now = int(time.time())
 
     # Only persistent kinds inherit the board ``default_workdir``: a scratch
@@ -1249,6 +1258,11 @@ def create_task(
             # allow_nested: graph builders compose create_task under one outer
             # commit so the dispatcher never sees a half-built graph.
             with write_txn(conn, allow_nested=True):
+                if alert_fingerprint:
+                    open_id = _open_alert_card_for_fingerprint(conn, alert_fingerprint)
+                    if open_id:
+                        _record_alert_refire(conn, open_id, alert_fingerprint, body, created_by)
+                        return open_id
                 task_status, tenant = initial_task_state(conn, parents, initial_status, triage, tenant)
                 # Project worktree: fresh dir under the repo + deterministic
                 # branch, instead of the random ``wt/<id>`` worker fallback.
@@ -1328,6 +1342,69 @@ def create_task(
             if attempt == 1:
                 raise
     raise RuntimeError("unreachable")
+
+
+_ALERT_KEY_PREFIX = "alert:"
+_ALERT_DATA_OPEN = "<<<DATA"
+_ALERT_DATA_CLOSE = "DATA>>>"
+_ALERT_FINGERPRINT_LINE = re.compile(r"fingerprint: ([0-9a-f]{16})")
+_ALERT_STARTS_AT_LINE = re.compile(r"startsAt: (\S+)")
+
+
+def _alert_data_lines(body: Optional[str]) -> Optional[list[str]]:
+    """Lines inside the single ``<<<DATA`` / ``DATA>>>`` block of an alert body, or None."""
+    if not body:
+        return None
+    lines = body.split("\n")
+    if lines.count(_ALERT_DATA_OPEN) != 1 or lines.count(_ALERT_DATA_CLOSE) != 1:
+        return None
+    start = lines.index(_ALERT_DATA_OPEN)
+    end = lines.index(_ALERT_DATA_CLOSE)
+    return lines[start + 1:end] if start < end else None
+
+
+def _alert_fingerprint(body: Optional[str]) -> Optional[str]:
+    """The alert fingerprint from an intake body, parsed strictly; None if absent or ambiguous."""
+    data = _alert_data_lines(body)
+    if data is None:
+        return None
+    found = [m.group(1) for line in data for m in [_ALERT_FINGERPRINT_LINE.fullmatch(line)] if m]
+    return found[0] if len(found) == 1 else None
+
+
+def _alert_starts_at(body: Optional[str]) -> Optional[str]:
+    data = _alert_data_lines(body) or []
+    found = [m.group(1) for line in data for m in [_ALERT_STARTS_AT_LINE.fullmatch(line)] if m]
+    return found[0] if len(found) == 1 else None
+
+
+def _open_alert_card_for_fingerprint(conn: sqlite3.Connection, fingerprint: str) -> Optional[str]:
+    """Newest alert card for this fingerprint that is not done or archived, or None.
+
+    The SQL LIKE only narrows the rows; the strict parse decides the match.
+    """
+    rows = conn.execute(
+        "SELECT id, body FROM tasks WHERE idempotency_key LIKE ? "
+        "AND status NOT IN ('done', 'archived') AND body LIKE ? "
+        "ORDER BY created_at DESC",
+        (_ALERT_KEY_PREFIX + "%", f"%fingerprint: {fingerprint}%"),
+    ).fetchall()
+    for row in rows:
+        if _alert_fingerprint(row["body"]) == fingerprint:
+            return row["id"]
+    return None
+
+
+def _record_alert_refire(
+    conn: sqlite3.Connection, open_id: str, fingerprint: str, body: Optional[str], author: Optional[str],
+) -> None:
+    """Comment the re-fire's startsAt on the open card; the caller creates nothing."""
+    starts_at = _alert_starts_at(body) or "not in intake body"
+    add_comment(
+        conn, open_id, author or "alertmanager-intake",
+        f"Alert re-fired: fingerprint {fingerprint}, startsAt {starts_at}. "
+        "No new card was created; this open card stays the single card for the fingerprint.",
+    )
 
 
 def _board_meta_for(board: Optional[str]) -> dict:
