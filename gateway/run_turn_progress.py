@@ -428,6 +428,8 @@ class GatewayTurnProgressMixin:
         # cannot host a card (no thread anchor). Declared rather than set
         # dynamically so the state is visible where it lives.
         publication_suppressed: bool = False
+        # Snapshot of the last published state; None until the first publish (declared, not dynamic).
+        published_snapshot: Optional[tuple] = None
         anonymous_seq: int = 0
 
         @staticmethod
@@ -446,7 +448,7 @@ class GatewayTurnProgressMixin:
             self.published_snapshot = self.snapshot()
 
         def has_unpublished(self) -> bool:
-            return bool(self.tasks) and self.snapshot() != getattr(self, "published_snapshot", None)
+            return bool(self.tasks) and self.snapshot() != self.published_snapshot
 
         def fallback_text(self) -> str:
             labels = {"in_progress": t("gateway.progress.task_status_running"),
@@ -622,7 +624,19 @@ class GatewayTurnProgressMixin:
         if getattr(adapter, "_app", None) is None or not getattr(adapter, "_running", False):
             return False
         # Only the native Slack adapter owns chat.startStream; the relay connector does not.
-        return callable(getattr(adapter, "_start_native_task_card_stream", None))
+        if not callable(getattr(adapter, "_start_native_task_card_stream", None)):
+            return False
+        # Same eligibility rule as _task_card_publish: an explicit False means this destination cannot
+        # host a card, so there is nothing to hold for. Holding it would delay a fallback the
+        # destination will actually receive (review: the hold skipped the eligibility check).
+        destination_supported = getattr(adapter, "native_task_card_destination_supported", None)
+        if callable(destination_supported) and destination_supported(
+            self._ctx.source.chat_id,
+            reply_to=self._ctx._progress_reply_to,
+            metadata=self._ctx._progress_metadata,
+        ) is False:
+            return False
+        return True
 
     async def _publish_pending(self, st) -> None:
         """Publish the card if it has state not yet sent (turn end or cancel).
@@ -657,11 +671,9 @@ class GatewayTurnProgressMixin:
                         continue
                     await self._task_card_publish(st)
                     st.mark_published()
-            # Normal exit means the run is no longer current (a finished turn, a /stop, or a supersede).
-            # Only a still-current, uninterrupted turn may publish its final card; a stopped or
-            # superseded run must not post again.
-            if ctx._run_still_current() and not self._agent_interrupted():
-                await self._publish_pending(st)
+            # The loop exits only when the run is no longer current (a stop, a supersede, or a
+            # finished turn). The generation only moves forward, so nothing remains to publish here:
+            # the final card is sent by the cancel branch below, which checks currency itself.
         except asyncio.CancelledError:
             # Turn cleanup cancels this task while it sleeps. Events queued during that sleep are
             # unread: apply them first, or the card publishes stale (HEAD drained here too).

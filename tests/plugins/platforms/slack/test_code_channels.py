@@ -358,3 +358,16 @@ def test_concurrent_pickups_of_one_thread_create_exactly_one_channel(tmp_path):
     creates = [c for c in client.calls if c[0] == "agents_conversations_create"]
     assert len(creates) == 1, f"two concurrent pickups made {len(creates)} creates"
     assert first.channel_id == second.channel_id
+
+
+@pytest.mark.parametrize(
+    "payload", ["[]", "null", '{"ses_x": "oops"}', '"just a string"']
+)
+def test_wrong_shape_map_raises_the_map_error_and_creates_nothing(tmp_path, payload):
+    # Review: a parseable but wrong-shaped map (a list, null, a non-object entry) escaped as
+    # AttributeError or TypeError. It must raise CodeChannelMapError before any Slack create.
+    (tmp_path / "code-channels.json").write_text(payload, encoding="utf-8")
+    service, client, _ = _service(tmp_path)
+    with pytest.raises(CodeChannelMapError):
+        _open(service)
+    assert [c for c in client.calls if c[0] == "agents_conversations_create"] == []

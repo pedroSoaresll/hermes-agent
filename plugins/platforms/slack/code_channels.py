@@ -5,9 +5,10 @@ What this module implements today:
 * Start from the request. ``agents.conversations.create`` is sent with the origin channel and message,
   and the channel is named after the request. Slack sets the privacy from the origin; this module does
   not invite anyone itself.
-* One channel per task. A task-to-channel map is keyed by ``session_id``; re-pickup returns the
-  existing channel and does not call create again. Slack documents ``session_id`` as an idempotency
-  key for ``agents.conversations.create``.
+* One channel per task. A task-to-channel map is keyed by ``session_id``; re-pickup of a task whose
+  channel is open returns that channel without calling create. An ARCHIVED task is created again on
+  pickup (its record is not reused). Slack documents ``session_id`` as an idempotency key for
+  ``agents.conversations.create``.
 * Work goes in artifacts. ``publish_view`` attaches named views (diff, html, canvas, block_kit).
 
 NOT implemented here (stated so nobody reads this module as the whole lifecycle):
@@ -96,17 +97,24 @@ class TaskChannelMap:
         return self._session_locks.setdefault(session_id, asyncio.Lock())
 
     def _read(self) -> dict[str, dict[str, Any]]:
-        """Read the map. A missing file is an empty map (first use). An unreadable or corrupt file
-        raises: treating it as empty would let the next write erase every existing mapping and open
-        a second channel for a task that already has one (fail closed, not reset)."""
+        """Read the map. A missing file is an empty map (first use). An unreadable, corrupt, or
+        wrong-shaped file raises CodeChannelMapError: treating it as empty would let the next write
+        erase every existing mapping and open a second channel for a task that already has one."""
         try:
-            return json.loads(self._path.read_text(encoding="utf-8"))
+            data = json.loads(self._path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as exc:
             raise CodeChannelMapError(
                 f"code-channel map unreadable at {self._path}: {exc}"
             ) from exc
+        if not isinstance(data, dict) or not all(
+            isinstance(v, dict) for v in data.values()
+        ):
+            raise CodeChannelMapError(
+                f"code-channel map at {self._path} has an unexpected shape; not overwriting it"
+            )
+        return data
 
     def _write(self, data: dict[str, dict[str, Any]]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)

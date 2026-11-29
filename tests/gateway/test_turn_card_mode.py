@@ -12,6 +12,7 @@ not catch the dropped card.
 """
 
 import asyncio
+from types import SimpleNamespace
 import queue
 
 from gateway.platforms.base import SendResult
@@ -287,3 +288,61 @@ def test_hold_requires_a_live_connection_not_just_a_client():
     assert M._hold_single_step_card(None, st, lane) is True
     lane._app = None
     assert M._hold_single_step_card(None, st, lane) is False
+
+
+def test_finished_turn_publishes_its_final_state_through_cleanup():
+    # Review: the post-loop publish was dead, and its removal must not lose a finished turn's card.
+    # A turn that completes its step and ends (cleanup cancels the sleeping task) must still post the
+    # completed state. This is the path a real finished turn takes.
+    started = [
+        {
+            "type": "tool.started",
+            "tool_call_id": "a",
+            "tool_name": "web_search",
+            "preview": "x",
+        }
+    ]
+    completed = [
+        {
+            "type": "tool.completed",
+            "tool_call_id": "a",
+            "tool_name": "web_search",
+            "is_error": False,
+        }
+    ]
+    calls = asyncio.run(_cancel_with_completion_unread(started, completed))
+    assert calls, "a finished turn must publish its final card"
+    assert _last_status(calls) == "complete"
+
+
+def test_hold_is_skipped_when_the_destination_cannot_host_a_card():
+    # Review: the hold must consult destination eligibility. A live native lane whose destination is
+    # refused (native_task_card_destination_supported is False) has nothing to hold for.
+    from gateway.run_turn_progress import GatewayTurnProgressMixin as M
+
+    class _Lane(_Adapter):
+        def native_task_card_destination_supported(self, chat_id, **kwargs):
+            return False
+
+    class _Eligible(_Adapter):
+        def native_task_card_destination_supported(self, chat_id, **kwargs):
+            return True
+
+    class _Ctx2:
+        progress_queue = None
+        source = SimpleNamespace(chat_id="C1")
+        _progress_reply_to = None
+        _progress_metadata = {"thread_id": "t"}
+
+    class _Runner2(M):
+        def __init__(self):
+            self._ctx = _Ctx2()
+
+    st = M._TaskCardState(adapter=None)
+    runner = _Runner2()
+    assert runner._hold_single_step_card(st, _Lane()) is False, (
+        "refused destination must not hold"
+    )
+    assert runner._hold_single_step_card(st, _Eligible()) is True, (
+        "eligible live lane must hold"
+    )
