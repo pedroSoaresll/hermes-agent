@@ -615,9 +615,9 @@ def test_cancel_during_an_in_flight_fallback_edit_does_not_resend_the_edit():
 
 
 def test_a_failed_fallback_send_is_retried_on_the_next_event():
-    # Pins the send path: a fallback text send that FAILS (no message id) is not recorded as delivered,
-    # so the next event sends it again. The loop publishes on every applied event, so the retry happens
-    # regardless of the snapshot. This guards the send path that the edit fix deliberately leaves alone.
+    # A fallback text send that FAILS must be retried on the next event. This test does NOT cancel a
+    # send in flight, so it does not guard the duplicate; that is
+    # test_cancel_during_an_in_flight_fallback_text_send_does_not_repost_it.
     class _FlakySend(_Adapter):
         def __init__(self):
             super().__init__()
@@ -682,7 +682,7 @@ def test_a_failed_fallback_send_is_retried_on_the_next_event():
         return adapter.sends
 
     sends = asyncio.run(scenario())
-    # Exactly two sends: the failed one, then the retry that lands. An extra identical copy must fail.
+    # Exactly two sends in this non-cancel flow: the failed one, then the retry that lands.
     assert sends == 2, f"expected one failed send and one retry, got {sends} sends"
 
 
