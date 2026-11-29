@@ -283,8 +283,67 @@ def test_a_blocked_persist_cannot_outlast_the_stop_window(tmp_path, monkeypatch)
     try:
         with pytest.raises(Exception):
             store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
-        assert sum(waited) < STOP_ACK_SECONDS
-        assert len(sent) == 1  # the budget was spent: no second send past the window
+        assert sum(waited) <= module.OWNER_PERSIST_TOTAL_S < STOP_ACK_SECONDS
+        assert len(sent) == 2  # a late first answer gets its one retry inside the budget, and no third send
     finally:
         with pytest.raises(Exception):
             store.close()
+
+
+def _fake_clock_rpc(module, tmp_path, monkeypatch, answers):
+    """A real ``WorkerRPC`` over a fake link on a fake clock: ``answers`` is a list of receive outcomes
+    (a seconds float = the answer arrives after that long, ``None`` = the wait times out)."""
+    now = [1000.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
+    log = {'waited': [], 'sent': [], 'deadlines': []}
+
+    class Link:
+        def __init__(self):
+            self.reader = type('R', (), {'is_alive': staticmethod(lambda: True)})()
+            self.ws = type('W', (), {'close': staticmethod(lambda: None)})()
+
+        def send(self, request_id, message):
+            log['sent'].append(request_id)
+            log['deadlines'].append(module._persist_deadline.get())
+
+        def receive(self, timeout):
+            log['waited'].append(timeout)
+            outcome = answers.pop(0)
+            if outcome is None:
+                now[0] += timeout
+                raise TimeoutError('worker_receipt_timeout')
+            now[0] += outcome
+            return {'result': {'count': 1, 'annotations': [{'_row_id': 7}]}}
+    rpc = module.WorkerRPC(tmp_path)
+    monkeypatch.setattr(rpc, '_connection', lambda: Link())
+    return rpc, log, now
+
+
+def test_one_apply_with_recovery_and_a_new_send_shares_one_budget(tmp_path, monkeypatch):
+    """A stuck entry resent first, then the new entry: the store lock is held under ONE budget."""
+    import agent.runtime_session_store as module
+    rpc, log, now = _fake_clock_rpc(module, tmp_path, monkeypatch, [None, None, 20, 20])
+    store = RuntimeSessionStore(rpc, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
+    try:
+        with pytest.raises(Exception):  # two late answers: the store is left with a stuck entry
+            store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
+        log['waited'].clear(), log['sent'].clear(), log['deadlines'].clear()
+        started = now[0]
+        store.append_messages_batch('s', [{'role': 'user', 'content': 'b'}])  # recover entry 1, then send entry 2
+        assert len(set(log['deadlines'])) == 1
+        assert log['sent'] == [3, 4] or len(log['sent']) == 2
+        assert now[0] - started <= module.OWNER_PERSIST_TOTAL_S + 20  # each answer was waited on within the one deadline
+        assert max(log['waited']) <= module.OWNER_RECEIPT_TIMEOUT_S
+    finally:
+        store.close()
+
+
+def test_a_late_first_answer_is_retried_once_inside_the_budget(tmp_path, monkeypatch):
+    import agent.runtime_session_store as module
+    rpc, log, now = _fake_clock_rpc(module, tmp_path, monkeypatch, [None, 3])
+    store = RuntimeSessionStore(rpc, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
+    try:
+        assert store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}]) == 1
+        assert len(log['sent']) == 2 and sum(log['waited']) <= module.OWNER_PERSIST_TOTAL_S
+    finally:
+        store.close()

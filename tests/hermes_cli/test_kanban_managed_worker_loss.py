@@ -461,6 +461,8 @@ def test_a_stale_claim_reclaim_does_not_charge_a_host_loss(board):
     assert board.state("t_stale_host")["consecutive_failures"] == 0
     assert _meta(board, run_id)["requeue_backoff_seconds"] == 60
     assert kbd.check_respawn_guard(board.conn, "t_stale_host") == "host_requeue_backoff"
+    assert "worker_receipt_timeout" in (board.state("t_stale_host")["last_failure_error"] or "") or \
+        "managed worker lost" in (board.state("t_stale_host")["last_failure_error"] or "")
     assert not board.conn.execute("SELECT 1 FROM task_events WHERE kind='gave_up'").fetchone()
 
 
