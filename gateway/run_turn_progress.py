@@ -733,6 +733,9 @@ class GatewayTurnProgressMixin:
                 )
                 st.publication_suppressed = True
                 return
+        # Record the attempt before the text send await, so a cancel during this send does not re-post
+        # the identical text. A failed send is still retried: the loop republishes on the next event.
+        st.mark_published()
         result = await self._send_progress_text(st, text)
         if getattr(result, "success", False) and getattr(result, "message_id", None):
             st.fallback_msg_id = str(result.message_id)

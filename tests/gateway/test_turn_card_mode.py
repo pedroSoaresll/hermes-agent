@@ -682,6 +682,62 @@ def test_a_failed_fallback_send_is_retried_on_the_next_event():
         return adapter.sends
 
     sends = asyncio.run(scenario())
-    assert sends >= 2, (
-        f"a failed fallback send was not retried on the next event (sends={sends})"
+    # Exactly two sends: the failed one, then the retry that lands. An extra identical copy must fail.
+    assert sends == 2, f"expected one failed send and one retry, got {sends} sends"
+
+
+def test_cancel_during_an_in_flight_fallback_text_send_does_not_repost_it():
+    # Review (independent, reproduced): on a destination that cannot host a card (no thread anchor), with
+    # tool progress on, the first fallback text send is in flight when the turn cancels. Before the fix
+    # the identical text was posted twice; HEAD posts it once. The attempt is now recorded before the await.
+    class _NoThreadLane(_Adapter):
+        def __init__(self):
+            super().__init__()
+            self.texts = []
+
+        def native_task_card_destination_supported(self, chat_id, **kwargs):
+            return False  # no thread anchor: the card cannot be hosted here
+
+        async def send_native_task_card_progress(self, chat_id, tasks, **kwargs):
+            return SendResult(success=False, error="slack 500")
+
+        async def send(self, chat_id, content, **kwargs):
+            self.texts.append(content)
+            await asyncio.sleep(0.5)  # in flight at cancel
+            return SendResult(success=True, message_id="F1")
+
+    def started(cid, name):
+        return {
+            "type": "tool.started",
+            "tool_call_id": cid,
+            "tool_name": name,
+            "preview": "x",
+        }
+
+    async def scenario():
+        adapter = _NoThreadLane()
+        ctx = _Ctx([])
+        ctx._cleanup_progress = False
+        ctx.tool_progress_enabled = True
+        ctx.progress_queue = queue.Queue()
+        ctx.progress_queue.put(started("a", "web_search"))
+        runner = _Runner(ctx)
+        task = asyncio.ensure_future(runner._send_native_task_card_progress(adapter))
+        for _ in range(200):
+            if adapter.texts:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)  # the first fallback text send is in flight
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return adapter.texts
+
+    texts = asyncio.run(scenario())
+    assert texts, "the fallback text must have been sent at least once"
+    repeats = len(texts) - len(set(texts))
+    assert repeats == 0, (
+        f"an in-flight cancel re-posted the same progress text {repeats} time(s): {texts}"
     )
