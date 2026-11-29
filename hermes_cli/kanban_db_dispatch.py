@@ -1051,6 +1051,7 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    host_requeue: bool = False  # the HOST was too slow (``mark_host_requeue``): not charged; the respawn guard spaces the retry
 
     @property
     def run_outcome(self) -> str:
@@ -1223,7 +1224,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
-            if dead.rate_limited or dead.protocol_violation:
+            if dead.rate_limited or dead.protocol_violation or dead.host_requeue:
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``:
                 # a rate-limited requeue must show ``check_respawn_guard`` a quota
                 # blocker; a below-budget protocol violation never reaches
@@ -1253,10 +1254,12 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
-        fp = _error_fingerprint(dead.error_text)
+        fp = _error_fingerprint(dead.error_text) if not dead.host_requeue else None  # a steal burst is not a systemic code failure
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
+        if dead.host_requeue:  # back at ``ready`` with the error stamped; not a failure of the card
+            continue
         if dead.protocol_violation:
             streak = _protocol_violation_streak(conn, tid)
             trow = conn.execute("SELECT max_retries FROM tasks WHERE id = ?", (tid,)).fetchone()
@@ -1602,6 +1605,9 @@ def check_respawn_guard(
     ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:
         return "infrastructure_cooldown"
+    from hermes_cli.kanban_owner_recovery import host_requeue_cooling
+    if host_requeue_cooling(latest_run, now):
+        return "host_requeue_backoff"
     if latest_run is not None and latest_run["outcome"] == "rate_limited":
         if rl_cooldown <= 0:
             # Cooldown disabled — respawn immediately, skipping blocker_auth so
@@ -2102,12 +2108,6 @@ def _dispatch_lane_task(
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
-        # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
-        # operator-configured fallback exists, persist the assignment and proceed. This removes the
-        # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
-        # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
-        # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
-        # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         if not dry_run:
             with _kb.write_txn(conn):
                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
@@ -2241,10 +2241,10 @@ def _tick_spawn_budget(
         if spawn_budget is None or spawn_budget > remaining:
             spawn_budget = remaining
 
-    # Memory-pressure guard: a static cap can't see the host's actual state.
-    # critical -> spawn nothing this tick; elevated -> at most one new worker.
-    # Reclaim/promotion already ran, so bookkeeping stays live; deferred tasks
-    # wait for a later tick. "unknown" imposes no restriction.
+    from gateway.lifecycle_ledger import cpu_pressure_over_limit
+    if cpu_pressure_over_limit() is not None:  # a starved guest answers its workers late: add none, defer
+        return False, None
+    # Memory-pressure guard: critical -> spawn nothing this tick, elevated -> at most one, unknown -> no restriction.
     pressure = _memory_pressure_level()
     if pressure == "critical":
         result.memory_pressure = pressure

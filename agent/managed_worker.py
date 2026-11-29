@@ -24,6 +24,19 @@ import time
 
 logger = logging.getLogger(__name__)
 
+# Why a worker's catch-all error frame was sent: fixed tokens only, because the frame crosses to
+# the owner and exception text can carry credentials or paths. The first three say the HOST was too
+# slow for the worker's fixed answer budgets (a starved owner), not that the card's code failed.
+HOST_CONDITION_CAUSES = frozenset({'worker_receipt_timeout', 'owner_unavailable', 'timeout'})
+FAILURE_CAUSES = HOST_CONDITION_CAUSES | {'other'}
+
+
+def failure_cause(exc):
+    """The closed-set token for ``exc``: only an exact token message is forwarded, never free text."""
+    if str(exc) in ('worker_receipt_timeout', 'owner_unavailable'):
+        return str(exc)
+    return 'timeout' if isinstance(exc, TimeoutError) else 'other'
+
 MAX_FRAME = 4 * 1024 * 1024
 BOOTSTRAP_FIELDS = {'version', 'home', 'scope', 'policy', 'api_key', 'text', 'route', 'user_id', 'chat_id',
                     'turn_author', 'safe_mode', 'ignore_user_config'}
@@ -549,7 +562,7 @@ def main():
     except Exception:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        channel.send('error', reason='managed_worker_failed')
+        channel.send('error', reason='managed_worker_failed', cause=failure_cause(sys.exc_info()[1]))
         return 1
     finally:
         channel.stream.close()

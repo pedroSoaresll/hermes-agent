@@ -109,6 +109,41 @@ def sample_pressure_stall(root: Optional[Path] = None) -> dict[str, dict[str, fl
     return sample
 
 
+def sample_cpu_pressure(root: Optional[Path] = None) -> Optional[float]:
+    """In-guest CPU stall: PSI ``some avg60`` (percent of the last minute some task waited for a CPU),
+    or ``None`` when ``/proc/pressure/cpu`` is missing or unparsable (``root`` overrides it for tests).
+    Steal time is not in it: under a hypervisor throttle the guest sees its runnable tasks wait, which
+    is what this reads. Never raises."""
+    try:
+        return _psi_fields((_PSI_ROOT if root is None else root) / "cpu").get("some_avg60")
+    except (OSError, ValueError):
+        return None
+
+
+# Spawning more workers into a starved guest makes the owner answer even later, which crashed the
+# workers in the first place; ``kanban.cpu_pressure_max_avg60`` overrides this limit, 0 disables it.
+DEFAULT_CPU_PRESSURE_MAX_AVG60 = 40.0
+
+
+def cpu_pressure_over_limit() -> Optional[float]:
+    """The in-guest CPU pressure when it is above the kanban dispatcher's limit, else ``None``
+    (below it, disabled, or unknown: no ``/proc/pressure/cpu`` means no effect)."""
+    avg60 = sample_cpu_pressure()
+    if avg60 is None:
+        return None
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get("cpu_pressure_max_avg60")
+        limit = float(DEFAULT_CPU_PRESSURE_MAX_AVG60 if raw is None else raw)
+    except (OSError, ValueError, TypeError, AttributeError):
+        limit = DEFAULT_CPU_PRESSURE_MAX_AVG60
+    if limit <= 0 or avg60 <= limit:
+        return None
+    logger.warning("kanban dispatch: in-guest CPU pressure is high (PSI some avg60=%.1f > %.1f); "
+                   "spawning no new workers this tick (deferred, not dropped)", avg60, limit)
+    return avg60
+
+
 _VMSTAT_PATH = "/proc/vmstat"
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 # Counter growth is compared only when the dead life's last heartbeat is this recent: a supervisor

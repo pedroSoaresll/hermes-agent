@@ -215,6 +215,50 @@ def reclaim_error(conn, task_id, claim_lock) -> str:
     return f"stale_lock={claim_lock}" + (f" [{note}]" if note else "")
 
 
+# A worker lost to the HOST (the owner answered its fixed budgets too late under CPU steal) says
+# nothing about the card: its run is booked but not charged to the breaker, and the next spawn waits
+# 60 s * 2^n (n = the card's consecutive host requeues so far), capped. The streak is bounded: past
+# HOST_REQUEUE_LIMIT in a row a card counts again, so a card that always trips the host still gives up.
+HOST_REQUEUE_LIMIT = 8
+HOST_REQUEUE_BASE_S = 60
+HOST_REQUEUE_CAP_S = 1800
+
+
+def _run_metadata(raw) -> dict:
+    try:
+        meta = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def mark_host_requeue(conn, task_id, lost, dead) -> None:
+    """Flag ``dead`` as a host requeue (no breaker charge, spaced retry) when the owner's
+    ``worker_lost`` note names a host-condition cause and the card's streak is under the limit."""
+    from agent.managed_worker import HOST_CONDITION_CAUSES
+    cause = lost.get("cause")
+    if cause not in HOST_CONDITION_CAUSES or dead.rate_limited or dead.terminal_provider:
+        return
+    row = conn.execute("SELECT metadata FROM task_runs WHERE task_id=? AND ended_at IS NOT NULL "
+                       "ORDER BY ended_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+    prior = _run_metadata(row["metadata"] if row else None).get("host_requeue")
+    prior = prior if isinstance(prior, int) and prior > 0 else 0
+    if prior >= HOST_REQUEUE_LIMIT:
+        return
+    dead.host_requeue = True
+    dead.event_payload.update(host_requeue=prior + 1, cause=cause,
+                              requeue_backoff_seconds=min(HOST_REQUEUE_BASE_S * 2 ** prior, HOST_REQUEUE_CAP_S))
+
+
+def host_requeue_cooling(latest_run, now) -> bool:
+    """True while ``latest_run`` (the card's newest ended run) is a host requeue still inside its backoff."""
+    if latest_run is None or latest_run["outcome"] != "crashed":
+        return False
+    backoff = _run_metadata(latest_run["metadata"]).get("requeue_backoff_seconds")
+    ended = latest_run["ended_at"]
+    return isinstance(backoff, int) and ended is not None and now - int(ended) < backoff
+
+
 def apply_attempt_note(conn, task_id, pid, dead) -> None:
     """Fold the owner's own record of how the attempt ended into ONE dead worker's booking.
 
@@ -230,6 +274,7 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     dead.event_payload["attempt_note"] = note
     if lost:
         dead.event_payload["worker_lost"] = lost
+        mark_host_requeue(conn, task_id, lost, dead)
         if dead.protocol_violation:
             from hermes_cli.kanban_db_dispatch import _PROTOCOL_VIOLATION_ERROR
             dead.protocol_violation = False
