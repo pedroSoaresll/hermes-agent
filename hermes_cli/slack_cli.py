@@ -12,11 +12,13 @@ SLACK_LONG_DESCRIPTION_MAX_CHARACTERS = 4000
 
 def _build_full_manifest(
     bot_name: str, bot_description: str, include_assistant: bool = True,
-    messaging_experience: str | None = None, long_description: str | None = None) -> dict:
+    messaging_experience: str | None = None, long_description: str | None = None,
+    code_channels: bool = False) -> dict:
     """Build a full Slack manifest: display info + slash list from ``COMMAND_REGISTRY``.
 
     Other sections (OAuth scopes, socket mode) are sensible Hermes defaults, tweakable in the Slack
-    UI after pasting.
+    UI after pasting. ``code_channels`` adds the Slack Code scope, feature and stop event; it is
+    off by default because granting it is a founder-held change to the app (scope and reinstall).
     """
     from hermes_cli.commands_platforms import slack_app_manifest
     if messaging_experience is None:
@@ -52,6 +54,13 @@ def _build_full_manifest(
         # Slack includes current viewing context in Agent DM events only after this subscription
         # is enabled; the adapter uses it to preserve the referred channel across the agent turn.
         bot_events.extend(["app_context_changed", "app_home_opened"])
+
+    if code_channels:
+        # Slack Code (ADR-0050): create/archive/views need code_channels:manage; the agent gets a
+        # session stop control. Only emitted on opt-in, since adding a scope is a founder-held change.
+        bot_scopes.append("code_channels:manage")
+        features["code_channels"] = {"enabled": True}
+        bot_events.extend(["agent_session_stopped", "agent_session_title_changed"])
 
     bot_scopes.sort()
     bot_events.sort()

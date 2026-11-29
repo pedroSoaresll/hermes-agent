@@ -52,6 +52,7 @@ from gateway.platforms.base_log_safety import safe_url_for_log
 from gateway.platforms.helpers import MessageDeduplicator, clarify_text_with_choices, inline_document_text
 from plugins.platforms.slack.adapter_config_readers import (
     _extra_or_env_channel_set_getter, _extra_or_env_flag_getter)
+from plugins.platforms.slack.code_channels import CodeChannelService, code_channels_enabled
 from gateway.platforms.base import (
     gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt,
     SendResult, SUPPORTED_DOCUMENT_TYPES, SUPPORTED_VIDEO_TYPES, _TEXT_INJECT_EXTENSIONS,
@@ -335,6 +336,9 @@ class _NativeTaskCardStream:
     thread_ts: str
     stream_ts: str = ""
     stopped: bool = False
+    # ``plan`` groups steps in one plan block (2+ steps, doc 45 §16.3); ``timeline`` renders a
+    # single action as one task card. Fixed at chat.startStream; an expiry reopen reuses it.
+    task_display_mode: str = "plan"
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -1119,6 +1123,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Native progress streams; each owns a lock so concurrent start/append/stop
         # can't create duplicates or append after finalization.
         self._native_task_card_streams: dict[tuple[str, str, str], _NativeTaskCardStream] = {}
+        # Slack Code channels (one per task). Built only when the opt-in flag is on; with it off
+        # no code path here calls Slack (see plugins/platforms/slack/code_channels.py).
+        self._code_channels_on = code_channels_enabled(self.config.extra)
+        self._code_channel_store = None
+        if self._code_channels_on:
+            from hermes_constants import get_hermes_home
+            from plugins.platforms.slack.code_channels import TaskChannelMap
+            self._code_channel_store = TaskChannelMap(get_hermes_home() / "slack-code-channels.json")
         # Guard: set the Slack AI thread title once per DM thread, not per reply.
         self._titled_assistant_threads: set = set()
         # Slash-command contexts so send() can route the first reply ephemerally. Keyed
@@ -2096,11 +2108,32 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         """Placement eligibility independent of connection/stream availability."""
         return self._native_task_card_key(chat_id, reply_to, metadata) is not None
 
+    async def open_code_channel(
+        self, chat_id: str, *, request_text: str, origin_message_ts: str,
+        origin_thread_ts: str, team_id: Optional[str] = None,
+        is_private: Optional[bool] = None) -> Any:
+        """Open (or resume) the one code channel for this task, started from the request message.
+
+        Returns the stored ``CodeChannelRecord``. Raises ``RuntimeError`` while the opt-in flag is
+        off, so a caller cannot reach Slack by accident.
+        """
+        if not self._code_channels_on or self._code_channel_store is None:
+            raise RuntimeError("Slack code channels are off (platforms.slack.extra.code_channels.enabled)")
+        service = CodeChannelService(self._get_client(chat_id, team_id=team_id), self._code_channel_store)
+        return await service.open_or_resume(
+            request_text=request_text, origin_channel_id=chat_id,
+            origin_message_ts=origin_message_ts, origin_thread_ts=origin_thread_ts,
+            is_private=is_private)
+
     async def send_native_task_card_progress(
         self, chat_id: str, tasks: list[dict[str, str]], *, title: Optional[str] = None,
         reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
-        fallback_text: Optional[str] = None) -> SendResult:
-        """Start or update a Slack-native plan/task progress stream."""
+        fallback_text: Optional[str] = None, task_display_mode: str = "plan") -> SendResult:
+        """Start or update a Slack-native plan/task progress stream.
+
+        ``task_display_mode`` is ``plan`` (default; several steps in one plan block) or
+        ``timeline`` (one action as one task card). It is read only when a stream is created.
+        """
         title = title or t("platform.slack.task_card.title")
         if not self._app:
             return SendResult(success=False, error="Not connected")
@@ -2109,9 +2142,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         key = self._native_task_card_key(chat_id, reply_to, metadata)
         if key is None:
             return SendResult(success=False, error="No Slack thread target")
+        mode = task_display_mode if task_display_mode in {"plan", "timeline"} else "plan"
         stream = self._native_task_card_streams.get(key)
         if stream is None or stream.stopped:
-            stream = _NativeTaskCardStream(team_id=key[0], channel=chat_id, thread_ts=key[2])
+            stream = _NativeTaskCardStream(
+                team_id=key[0], channel=chat_id, thread_ts=key[2], task_display_mode=mode)
             # No await between lookup and assignment, so racers share this lock.
             self._native_task_card_streams[key] = stream
         async with stream.lock:
@@ -2121,7 +2156,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 client = self._get_client(chat_id, team_id=stream.team_id)
                 if not stream.stream_ts:
                     await self._start_native_task_card_stream(client, stream, metadata)
-                chunks: list[dict[str, Any]] = [{"type": "plan_update", "title": str(title)[:256]}]
+                chunks: list[dict[str, Any]] = []
+                if stream.task_display_mode == "plan":
+                    chunks.append({"type": "plan_update", "title": str(title)[:256]})
                 chunks.extend(self._task_update_chunk(task) for task in tasks)
                 # chunks-only: Slack rejects markdown_text alongside chunks
                 # (cannot_provide_both_markdown_text_and_chunks, #87743); the gateway owns
@@ -2158,7 +2195,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         """chat.startStream a plan-mode card in ``stream``'s thread; sets ``stream.stream_ts``."""
         start_payload: dict[str, Any] = {
             "channel": stream.channel, "thread_ts": stream.thread_ts,
-            "task_display_mode": "plan"}
+            "task_display_mode": stream.task_display_mode}
         md = metadata or {}
         recipients = (
             ("recipient_team_id", ("recipient_team_id", "team_id", "slack_team_id")),

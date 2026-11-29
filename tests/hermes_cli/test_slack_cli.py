@@ -154,3 +154,35 @@ class TestSlackFullManifest:
             assert event in bot_events
 
 
+
+
+class TestCodeChannelsManifestOptIn:
+    """Slack Code scope, feature and stop event are emitted only on explicit opt-in."""
+
+    def test_default_manifest_has_no_code_channel_surface(self):
+        manifest = _build_full_manifest("Hermes", "Your Hermes agent on Slack")
+
+        assert "code_channels:manage" not in manifest["oauth_config"]["scopes"]["bot"]
+        assert "code_channels" not in manifest["features"]
+        bot_events = manifest["settings"]["event_subscriptions"]["bot_events"]
+        assert "agent_session_stopped" not in bot_events
+        assert "agent_session_title_changed" not in bot_events
+
+    def test_opt_in_adds_scope_feature_and_stop_events(self):
+        manifest = _build_full_manifest(
+            "Hermes", "Your Hermes agent on Slack", code_channels=True)
+
+        assert "code_channels:manage" in manifest["oauth_config"]["scopes"]["bot"]
+        assert manifest["features"]["code_channels"] == {"enabled": True}
+        bot_events = manifest["settings"]["event_subscriptions"]["bot_events"]
+        assert "agent_session_stopped" in bot_events
+        assert "agent_session_title_changed" in bot_events
+
+    def test_opt_in_does_not_remove_existing_scopes(self):
+        base = _build_full_manifest("Hermes", "Your Hermes agent on Slack")
+        opted = _build_full_manifest(
+            "Hermes", "Your Hermes agent on Slack", code_channels=True)
+        base_scopes = set(base["oauth_config"]["scopes"]["bot"])
+        opted_scopes = set(opted["oauth_config"]["scopes"]["bot"])
+        assert base_scopes <= opted_scopes
+        assert opted_scopes - base_scopes == {"code_channels:manage"}

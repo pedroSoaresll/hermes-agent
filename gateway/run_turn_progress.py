@@ -154,6 +154,17 @@ def publish_worker_tool_event(authority, session_id, generation, frame) -> bool:
     return True
 
 
+def _accepts_kwarg(func, name: str) -> bool:
+    """True when ``func`` declares keyword ``name`` (or takes ``**kwargs``). Lets the gateway pass
+    an option only to adapters that understand it, instead of breaking the others."""
+    import inspect
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class GatewayTurnProgressMixin:
     # ── shared thread→loop plumbing ─────────────────────────────────────────────────────────
 
@@ -427,6 +438,16 @@ class GatewayTurnProgressMixin:
         def visible_tasks(self) -> list[dict[str, str]]:
             return [self.tasks[task_id] for task_id in self.task_order[-8:]]
 
+        def snapshot(self) -> tuple:
+            """Comparable state of the visible card: changed means a publish is owed."""
+            return tuple((t["id"], t["title"], t["status"]) for t in self.visible_tasks())
+
+        def mark_published(self) -> None:
+            self.published_snapshot = self.snapshot()
+
+        def has_unpublished(self) -> bool:
+            return bool(self.tasks) and self.snapshot() != getattr(self, "published_snapshot", None)
+
         def fallback_text(self) -> str:
             labels = {"in_progress": t("gateway.progress.task_status_running"),
                       "complete": t("gateway.progress.task_status_complete"),
@@ -441,6 +462,13 @@ class GatewayTurnProgressMixin:
             self.tasks[call_id] = {"id": call_id, "title": self._compact(title), "status": "in_progress"}
             return self.tasks[call_id]
 
+        def _step_title(self, tool_name: str) -> str:
+            """One short phrase per step (doc 45 §16.3). Verb only: arguments and paths never
+            reach a shared channel (doc 45 §2), so the preview is not part of the title."""
+            from agent.display import get_tool_verb
+            verb = get_tool_verb(tool_name)
+            return self._compact(verb or tool_name, 60)
+
         def apply_event(self, raw: Any) -> bool:
             event_type = raw.get("type") if isinstance(raw, dict) else None
             if event_type not in {"tool.started", "tool.completed"}:
@@ -451,8 +479,7 @@ class GatewayTurnProgressMixin:
                 call_id = f"anonymous_{self.anonymous_seq}"
             tool_name = str(raw.get("tool_name") or "tool")
             if event_type == "tool.started":
-                preview = self._compact(raw.get("preview"), 64)
-                self._upsert(call_id, f"{tool_name} - {preview}" if preview else tool_name)
+                self._upsert(call_id, self._step_title(tool_name))
                 return True
             # Completion-only events are rare but valid on some runtimes; keep their real ID instead
             # of guessing a same-name pending call.
@@ -509,10 +536,16 @@ class GatewayTurnProgressMixin:
             if st.publication_suppressed:
                 return
         if not st.native_failed:
-            result = await st.adapter.send_native_task_card_progress(
+            send_kwargs = dict(
                 chat_id=ctx.source.chat_id, tasks=st.visible_tasks(), title=t("gateway.progress.task_card_title"),
                 reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata, fallback_text=st.fallback_text(),
             )
+            # Only adapters that declare the mode receive it (the relay connector keeps its own lane).
+            # One step renders as a timeline task card; two or more as a plan (doc 45 §16.3).
+            if _accepts_kwarg(st.adapter.send_native_task_card_progress, "task_display_mode"):
+                send_kwargs["task_display_mode"] = (
+                    "plan" if len(getattr(st, "task_order", []) or []) >= 2 else "timeline")
+            result = await st.adapter.send_native_task_card_progress(**send_kwargs)
             if getattr(result, "success", False):
                 return
             # P5(b): an AUTHORIZATION decline is not a broken card lane. The
@@ -579,6 +612,28 @@ class GatewayTurnProgressMixin:
             logger.debug("Slack native progress queue drain failed", exc_info=True)
         return changed
 
+    def _hold_single_step_card(self, st, adapter) -> bool:
+        """True only on a connected native Slack lane. Relay, disconnected, or failed destinations
+        publish at once, so their fallback timing is unchanged
+        (tests/gateway/test_task_card_destination_preflight.py)."""
+        if st.publication_suppressed or st.native_failed:
+            return False
+        # Live connection, not just an assigned client: _app is set before connect can fail.
+        if getattr(adapter, "_app", None) is None or not getattr(adapter, "_running", False):
+            return False
+        # Only the native Slack adapter owns chat.startStream; the relay connector does not.
+        return callable(getattr(adapter, "_start_native_task_card_stream", None))
+
+    async def _publish_pending(self, st) -> None:
+        """Publish the card if it has state not yet sent (turn end or cancel).
+
+        A single-step turn is held mid-turn and published here, once, as a timeline card. The
+        snapshot check makes this idempotent: a card already sent is never re-sent.
+        """
+        if st.has_unpublished() and not st.publication_suppressed:
+            await self._task_card_publish(st)
+            st.mark_published()
+
     async def _send_native_task_card_progress(self, adapter) -> None:
         """Drain progress into native cards; supported destinations retain editable fallback.
         Unsupported destinations and egress refusals suppress publication, never finalization.
@@ -595,10 +650,24 @@ class GatewayTurnProgressMixin:
                     await asyncio.sleep(0.1)
                     continue
                 if not self._agent_interrupted() and st.apply_event(raw):
+                    # Hold a single-step card only on a connected native Slack lane: the single action
+                    # then posts once as a timeline card (doc 45 §16.3). Every other case publishes
+                    # immediately, so a disconnected or relay destination keeps its fallback timing.
+                    if self._hold_single_step_card(st, adapter) and len(st.task_order) < 2:
+                        continue
                     await self._task_card_publish(st)
+                    st.mark_published()
+            # Normal exit means the run is no longer current (a finished turn, a /stop, or a supersede).
+            # Only a still-current, uninterrupted turn may publish its final card; a stopped or
+            # superseded run must not post again.
+            if ctx._run_still_current() and not self._agent_interrupted():
+                await self._publish_pending(st)
         except asyncio.CancelledError:
-            if self._task_card_drain(st) and ctx._run_still_current() and not self._agent_interrupted():
-                await self._task_card_publish(st)
+            # Turn cleanup cancels this task while it sleeps. Events queued during that sleep are
+            # unread: apply them first, or the card publishes stale (HEAD drained here too).
+            self._task_card_drain(st)
+            if ctx._run_still_current() and not self._agent_interrupted():
+                await self._publish_pending(st)
         finally:
             if hasattr(adapter, "stop_native_task_card_progress"):
                 # Best-effort on the turn-cleanup path: an escaping transport exception would skip
