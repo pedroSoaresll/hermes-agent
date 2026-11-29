@@ -347,3 +347,50 @@ def test_a_late_first_answer_is_retried_once_inside_the_budget(tmp_path, monkeyp
         assert len(log['sent']) == 2 and sum(log['waited']) <= module.OWNER_PERSIST_TOTAL_S
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("slow_step", ["ticket", "connect"])
+def test_a_late_redial_cannot_run_past_the_persist_budget(tmp_path, monkeypatch, slow_step):
+    """The ticket fetch and the websocket connect each have a fixed 5 s timeout of their own; on a
+    redial late in the budget they must take what is LEFT, or one persist outlasts the Stop window."""
+    import agent.runtime_session_store as module
+    from types import SimpleNamespace
+    now = [1000.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
+    sent = []
+
+    def step(seconds):
+        now[0] += seconds
+
+    def discover(home, timeout):
+        step(2)
+        return SimpleNamespace(state='ready', endpoint='ep')
+
+    def identify(home, timeout):
+        step(1)
+        return {'pid': -1}
+
+    def ticket(home, endpoint, *, purpose, timeout=5):
+        if slow_step == 'ticket':
+            step(timeout)  # the control socket stays silent for its whole timeout
+            raise TimeoutError()
+        return 'tk'
+
+    def connect(url, *, open_timeout, **kw):
+        step(open_timeout)
+        raise TimeoutError()
+    monkeypatch.setattr('hermes_cli.gateway_runtime.discover_gateway_endpoint', discover)
+    monkeypatch.setattr('hermes_cli.gateway_runtime.control_home_for', lambda home, endpoint: home)
+    monkeypatch.setattr('hermes_cli.gateway_runtime_discovery.query_identify', identify)
+    monkeypatch.setattr('hermes_cli.gateway_client._session_ticket', ticket)
+    monkeypatch.setattr('hermes_cli.gateway_client.gateway_ws_target', lambda endpoint, tk: ('ws://x', None))
+    monkeypatch.setattr('websockets.sync.client.connect', connect)
+    rpc = module.WorkerRPC(tmp_path)
+    monkeypatch.setattr(module._OwnerLink, 'send', lambda self, rid, message: sent.append(rid), raising=False)
+    start = now[0]
+    with module._one_budget():
+        now[0] += module.OWNER_PERSIST_TOTAL_S - 6  # a first attempt left 6 s of the budget
+        with pytest.raises(WorkerPersistenceError, match='owner_unavailable') as caught:
+            rpc('worker.persist', sequence=1)
+    assert caught.value.host_condition
+    assert now[0] - start <= module.OWNER_PERSIST_TOTAL_S and not sent
