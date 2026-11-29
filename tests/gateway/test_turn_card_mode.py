@@ -293,7 +293,7 @@ def test_hold_requires_a_live_connection_not_just_a_client():
 def test_cancel_helper_publishes_the_completed_state():
     # Review: the post-loop publish was dead, and its removal must not lose a finished turn's card.
     # A turn that completes its step and ends (cleanup cancels the sleeping task) must still post the
-    # completed state. This is the path a real finished turn takes.
+    # completed state (the cancel helper; not the real cleanup, see the real-cleanup test below).
     started = [
         {
             "type": "tool.started",
@@ -350,7 +350,12 @@ def test_hold_is_skipped_when_the_destination_cannot_host_a_card():
 
 def test_real_turn_cleanup_publishes_the_final_state():
     """Drive the REAL GatewayTurnMixin._run_agent_cleanup_turn_tasks: an unread completion is applied
-    by the progress task's cancel branch and the final state publishes. This is the production path."""
+    by the progress task's cancel branch and the final state publishes.
+
+    Scope (not the production object graph): production runs cleanup on GatewayRunner and progress on a
+    separate TurnRunner (gateway/run_turn.py:2109, 2143). This test merges both mixins into one object so
+    the real cleanup method can cancel the progress task. It proves the drain under real cleanup, nothing more.
+    """
     from types import SimpleNamespace as NS
 
     from gateway.run_turn import GatewayTurnMixin
@@ -370,7 +375,8 @@ def test_real_turn_cleanup_publishes_the_final_state():
     ctx.progress_queue = q
     ctx._run_still_current = lambda: True
 
-    # Compose both mixins as the production runner does (TurnRunner inherits the progress mixin).
+    # One object carrying both mixins, so the real cleanup can cancel the progress task. Production
+    # splits these across GatewayRunner and TurnRunner; see the scope note in the docstring.
     class R(GatewayTurnProgressMixin, GatewayTurnMixin):
         def __init__(self):
             self._ctx = ctx
@@ -422,3 +428,44 @@ def test_real_turn_cleanup_publishes_the_final_state():
     # calls holds (mode, titles); statuses holds each row's status. The final card must be complete.
     assert adapter.calls[-1][1] == ["Searching the web"]
     assert adapter.statuses[-1] == ["complete"]
+
+
+def test_supersede_with_a_held_unpublished_step_posts_nothing():
+    # The cancel-branch currency guard is the only thing that stops this post. A single step is held
+    # (applied, not published); the run is then superseded and cancelled. Without the guard, the held
+    # step publishes after the supersede. The earlier supersede test never created this state.
+    started = [
+        {
+            "type": "tool.started",
+            "tool_call_id": "a",
+            "tool_name": "web_search",
+            "preview": "x",
+        }
+    ]
+
+    async def scenario():
+        adapter = _Adapter()
+        ctx = _Ctx(started)
+        ctx.progress_queue = queue.Queue()
+        ctx.progress_queue.put(started[0])
+        state = {"current": True}
+        ctx._run_still_current = lambda: state["current"]
+        runner = _Runner(ctx)
+        task = asyncio.ensure_future(runner._send_native_task_card_progress(adapter))
+        await asyncio.sleep(0.15)  # the held start is applied and is not published
+        before = len(adapter.calls)
+        state["current"] = False  # superseded while the held state is unpublished
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return before, len(adapter.calls)
+
+    before, after = asyncio.run(scenario())
+    assert before == 0, (
+        "a single step must be held, not published, before the supersede"
+    )
+    assert after == 0, (
+        f"a superseded run posted {after - before} card(s) after the supersede"
+    )
