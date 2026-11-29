@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interval, encode_frame, read_frame
+from agent.managed_worker import ACTIVITY_FRAME, FAILURE_CAUSES, accept_result, activity_interval, encode_frame, read_frame
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from persistence.core.errors import AuthorityRefusal
 
@@ -575,7 +575,8 @@ def _record_lost_attempt(authority, policy, exc, reason, scope):
     from gateway.session_kanban import record_worker_loss
     from gateway.session_runtime_workers import track_mutation
     return track_mutation(authority, asyncio.to_thread(partial(record_worker_loss, policy, reason,
-                                                               pid=(scope or {}).get('pid'), bound=scope is not None)))
+                                                               pid=(scope or {}).get('pid'), bound=scope is not None,
+                                                               cause=getattr(exc, 'worker_cause', None))))
 
 
 async def _settle_lost(authority, row, scope, recording):
@@ -736,8 +737,13 @@ async def execute_managed(authority, ref, row, policy):
             with authority.sessions[ref.session_id].event_stream.lock:
                 if _prompt_frame(authority, ref, row, worker, frame):
                     continue
-            if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
-                raise AuthorityRefusal('managed_worker_failed')
+            cause = frame.get('cause')
+            if (frame.get('type') == 'error' and frame.get('reason') == 'managed_worker_failed'
+                    and set(frame) <= {'type', 'reason', 'cause'}
+                    and ('cause' not in frame or (isinstance(cause, str) and cause in FAILURE_CAUSES))):
+                refusal = AuthorityRefusal('managed_worker_failed')
+                refusal.worker_cause = cause  # a fixed token; None from a child that sent none
+                raise refusal
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
                 continue

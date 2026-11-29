@@ -167,7 +167,9 @@ def _submit():
             os.environ.pop(key, None)
         return asyncio.run(run(params, board_db))
     except (KeyError, ValueError, OSError) as exc:
-        print(f'Kanban owner refused: {exc}', file=sys.stderr)
+        # Name what failed: GatewayClientError is a ValueError, so a lost owner answer or a worker
+        # lost after admission is not a refusal.
+        print(f'Kanban owner call failed ({type(exc).__name__}): {exc}', file=sys.stderr)
         return 1
 
 
