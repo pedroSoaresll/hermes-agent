@@ -63,11 +63,24 @@ _LATE_OWNER = frozenset({'worker_receipt_timeout', 'owner_unavailable', 'timed o
 # Fixed answer budgets (seconds) the worker gives the owner per call.
 OWNER_DISCOVERY_TIMEOUT_S = 5
 OWNER_IDENTIFY_TIMEOUT_S = 10
-OWNER_RECEIPT_TIMEOUT_S = 25
+OWNER_RECEIPT_TIMEOUT_S = 12  # two of these fit the total, so a late first answer still gets its retry
 # One persist, retry included, stays inside the owner's Stop acknowledgement window
 # (``STOP_ACK_SECONDS`` = 30): the agent thread that must answer a Stop can be inside this call.
 OWNER_PERSIST_TOTAL_S = 25
 _persist_deadline = contextvars.ContextVar('persist_deadline', default=None)
+
+
+@contextlib.contextmanager
+def _one_budget():
+    """Open this persist's total budget unless a caller already did: nested steps share one deadline."""
+    if _persist_deadline.get() is not None:
+        yield
+        return
+    token = _persist_deadline.set(time.monotonic() + OWNER_PERSIST_TOTAL_S)
+    try:
+        yield
+    finally:
+        _persist_deadline.reset(token)
 
 
 def _budget(phase_s):
@@ -364,25 +377,20 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     def _recover_late_owner(self):
         """Resend the journal once when the last failure was only a late owner answer."""
         if self.failure in _LATE_OWNER:
-            token = _persist_deadline.set(time.monotonic() + OWNER_PERSIST_TOTAL_S)
-            try:
+            with _one_budget():
                 self.retry_pending()
-            finally:
-                _persist_deadline.reset(token)
 
     def _retry_once_if_late(self):
-        token = _persist_deadline.set(time.monotonic() + OWNER_PERSIST_TOTAL_S)
-        try:
-            return self.retry_pending()
-        except Exception as exc:  # health: allow BLE001 -- re-raised unless it was only a late owner answer
-            if str(exc) not in _LATE_OWNER:
-                raise
-            return self.retry_pending()
-        finally:
-            _persist_deadline.reset(token)
+        with _one_budget():
+            try:
+                return self.retry_pending()
+            except Exception as exc:  # health: allow BLE001 -- re-raised unless it was only a late owner answer
+                if str(exc) not in _LATE_OWNER:
+                    raise
+                return self.retry_pending()
 
     def _apply(self, operation, payload):
-        with self.lock:
+        with self.lock, _one_budget():
             self._recover_late_owner()
             if self.failure:
                 raise self._failure_error()
@@ -479,7 +487,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self._apply('usage.auxiliary', dict(usage, task=task))
 
     def flush_token_counts(self, timeout=5.0):
-        with self.lock:
+        with self.lock, _one_budget():
             self._recover_late_owner()
             if self.failure:
                 raise self._failure_error()

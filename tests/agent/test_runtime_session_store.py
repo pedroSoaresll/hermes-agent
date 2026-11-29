@@ -340,7 +340,7 @@ def test_one_apply_with_recovery_and_a_new_send_shares_one_budget(tmp_path, monk
 
 def test_a_late_first_answer_is_retried_once_inside_the_budget(tmp_path, monkeypatch):
     import agent.runtime_session_store as module
-    rpc, log, now = _fake_clock_rpc(module, tmp_path, monkeypatch, [None, 3])
+    rpc, log, _now = _fake_clock_rpc(module, tmp_path, monkeypatch, [None, 3])
     store = RuntimeSessionStore(rpc, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
     try:
         assert store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}]) == 1

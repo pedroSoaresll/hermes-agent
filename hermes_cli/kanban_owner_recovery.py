@@ -254,6 +254,13 @@ def host_requeue_payload(conn, task_id, lost=None) -> dict:
             "requeue_backoff_seconds": min(HOST_REQUEUE_BASE_S * 2 ** prior, HOST_REQUEUE_CAP_S)}
 
 
+def stamp_host_requeue_error(conn, task_id, error) -> None:
+    """``last_failure_error`` for a host requeue that never reaches ``_record_task_failure`` (which stamps it)."""
+    from hermes_cli import kanban_db as kb
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?", (error[:500], task_id))
+
+
 def mark_host_requeue(conn, task_id, lost, dead) -> None:
     """Fold ``host_requeue_payload`` into ``dead``; it is not charged to the breaker when it requeues."""
     payload = {} if dead.rate_limited or dead.terminal_provider else host_requeue_payload(conn, task_id, lost)
