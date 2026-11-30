@@ -232,6 +232,37 @@ def _run_metadata(raw) -> dict:
     return meta if isinstance(meta, dict) else {}
 
 
+def _host_streak(conn, task_id) -> int:
+    """The card's consecutive host requeues, read from its closed runs newest-first.
+
+    A clean exit (protocol violation) or a quota exit (rate limited) between two host losses is a
+    neutral run: it neither extends nor ends the streak. Reading only the newest run let an alternating
+    host-loss / clean-exit sequence restart the streak at 0 on every cycle, so the card requeued forever.
+    Any other closed run ends the streak. The scan is unbounded on purpose: a row cap would let a long
+    run of neutral runs reset the streak."""
+    rows = conn.execute("SELECT outcome, error, metadata FROM task_runs WHERE task_id=? AND ended_at IS NOT NULL "
+                        "ORDER BY ended_at DESC, id DESC", (task_id,)).fetchall()
+    for row in rows:
+        meta = _run_metadata(row["metadata"])
+        streak = meta.get("host_requeue")
+        if isinstance(streak, int) and streak > 0:
+            return streak
+        if (row["outcome"] or "") == "rate_limited" or _is_protocol_violation(row):
+            continue
+        return 0
+    return 0
+
+
+def _is_protocol_violation(row) -> bool:
+    """A run the dispatcher booked as a protocol violation: its ``protocol_violation`` metadata marker.
+
+    The marker is the durable record the dispatcher writes on the clean-exit path. The error text
+    is not used: a real crash can quote the phrase, and matching it would skip that crash as neutral.
+    """
+    marker = _run_metadata(row["metadata"]).get("protocol_violation")
+    return (row["outcome"] or "") == "crashed" and bool(marker)
+
+
 def host_requeue_payload(conn, task_id, lost=None) -> dict:
     """Run metadata for a loss the owner attributes to the HOST, ``{}`` for any other loss.
 
@@ -244,10 +275,7 @@ def host_requeue_payload(conn, task_id, lost=None) -> dict:
     cause = lost.get("cause")
     if cause not in HOST_CONDITION_CAUSES:
         return {}
-    row = conn.execute("SELECT metadata FROM task_runs WHERE task_id=? AND ended_at IS NOT NULL "
-                       "ORDER BY ended_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
-    prior = _run_metadata(row["metadata"] if row else None).get("host_requeue")
-    prior = prior if isinstance(prior, int) and prior > 0 else 0
+    prior = _host_streak(conn, task_id)
     if prior >= HOST_REQUEUE_LIMIT:
         return {"host_requeue": prior, "cause": cause}
     return {"host_requeue": prior + 1, "cause": cause,
