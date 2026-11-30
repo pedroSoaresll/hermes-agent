@@ -62,7 +62,7 @@ LIVE_DISPLAY = {"display": {"platforms": {"slack": {
 
 
 def test_slack_turn_builds_no_stream_consumer_with_live_display():  # guard
-    consumer, delta_cb, interim_cb, want_interim = _turn_runner(
+    consumer, delta_cb, _interim_cb, want_interim = _turn_runner(
         user_config=LIVE_DISPLAY, interim=False)._setup_stream_consumer("slack")
     assert consumer is None and delta_cb is None and want_interim is False
 

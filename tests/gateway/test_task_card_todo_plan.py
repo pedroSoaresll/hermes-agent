@@ -10,6 +10,7 @@ import queue
 
 from gateway.platforms.base import SendResult
 from gateway.run_turn_progress import GatewayTurnProgressMixin
+from tests.waiting import async_wait_until
 
 
 class _Adapter:
@@ -64,11 +65,12 @@ class _Runner(GatewayTurnProgressMixin):
         return False
 
 
-async def _drive_then_cancel(events, todo_plan, settle=0.35):
+async def _drive_then_cancel(events, todo_plan):
     adapter = _Adapter(todo_plan)
-    runner = _Runner(_Ctx(events))
+    ctx = _Ctx(events)
+    runner = _Runner(ctx)
     task = asyncio.ensure_future(runner._send_native_task_card_progress(adapter))
-    await asyncio.sleep(settle)
+    await async_wait_until(ctx.progress_queue.empty, timeout=5)
     task.cancel()
     try:
         await task
