@@ -213,6 +213,7 @@ def _card_state(adapter: _CardAdapter):
         fallback_text=lambda: "step",
         adapter=adapter,
         published=0,
+        plan_title=None,
     )
     state.mark_published = lambda: setattr(state, "published", state.published + 1)
     return state

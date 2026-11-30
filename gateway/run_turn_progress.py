@@ -724,6 +724,8 @@ class GatewayTurnProgressMixin:
                 self.tasks.clear()
                 self.task_order.clear()
                 return False
+            # The Slack task_update chunk only accepts in_progress/complete/error (adapter coerces
+            # anything else to in_progress), so a not-yet-started todo maps to in_progress by design.
             status_map = {
                 "pending": "in_progress",
                 "in_progress": "in_progress",

@@ -126,6 +126,16 @@ def test_plan_rows_replace_tool_rows_and_title_is_current_step():
     assert title == "Check pod logs"
 
 
+def test_pending_and_cancelled_map_to_statuses_the_card_api_accepts():
+    # Slack task_update has no "pending"; unstarted rows deliberately render as in_progress.
+    items = [
+        {"id": "1", "content": "Not started", "status": "pending"},
+        {"id": "2", "content": "Dropped", "status": "cancelled"},
+    ]
+    statuses = _publishes(True, [_todo(1, items)])[-1][2]
+    assert statuses == ["in_progress", "error"]
+
+
 def test_gate_off_is_identical_to_tool_rows():
     baseline = _publishes(False, _two_steps())
     with_todo = _publishes(False, [_todo(1, A3), *_two_steps()])
