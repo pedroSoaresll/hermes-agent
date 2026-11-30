@@ -12,6 +12,7 @@ all come from a child this test spawned.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -23,6 +24,9 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+
+# Tests that read /proc (process fingerprints, group membership) only work on Linux.
+LINUX_ONLY = pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
 
 
 @pytest.fixture
@@ -119,6 +123,7 @@ def _pid_gone(pid: int) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@LINUX_ONLY
 @pytest.mark.live_system_guard_bypass  # group signal to a group this test started (see module doc)
 def test_block_stops_the_bound_worker_process_group(board, tmp_path):
     """A block on a running card TERMs the bound worker's group (leader and member), then clears
@@ -153,6 +158,7 @@ def test_block_stops_the_bound_worker_process_group(board, tmp_path):
         _cleanup(leader)
 
 
+@LINUX_ONLY
 @pytest.mark.live_system_guard_bypass  # group signal to a group this test started (see module doc)
 def test_block_records_one_group_stop_event_with_group_pids_and_signals(
     board, tmp_path
@@ -558,6 +564,7 @@ def test_group_probe_fails_closed_when_proc_cannot_be_listed(tmp_path, monkeypat
         _cleanup(leader)
 
 
+@LINUX_ONLY
 def test_process_with_a_live_thread_is_alive_even_when_its_leader_thread_is_zombie():
     """Review F2: a process whose main thread exited while another thread runs is alive. Checked on a
     real process this test starts: a child whose main thread exits while a second thread keeps going."""
@@ -684,3 +691,104 @@ def test_a_failing_group_stop_does_not_abort_the_timeout_sweep(board, monkeypatc
     assert broken not in timed_out, (
         "the failing task is kept for the next sweep, not reclaimed"
     )
+
+
+# ---------------------------------------------------------------------------
+# (c) round-3 fixes: timeout identity and refusal emptiness
+# ---------------------------------------------------------------------------
+
+
+@LINUX_ONLY
+@pytest.mark.live_system_guard_bypass  # group signal to a group this test started (see module doc)
+def test_timeout_group_stops_when_spawn_and_bound_pids_differ(board, tmp_path):
+    """The timeout path used to pass the spawn wrapper's fingerprint as ``expected_started_at``. That
+    never equals the bound worker's, so no group was ever signalled. The bound run is the identity."""
+    conn = board
+    tid, run_id, leader, member_pid = _claimed_with_bound_group(conn, tmp_path)
+    wrapper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        # tasks.worker_pid/worker_started_at describe the spawn wrapper, not the bound leader.
+        # (_set_worker_pid is a no-op here: the helper already published the leader as the pid.)
+        conn.execute(
+            "UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
+            (wrapper.pid, kbd._process_fingerprint(wrapper.pid), tid),
+        )
+        assert kbd._process_fingerprint(wrapper.pid) != kbd._process_fingerprint(leader.pid)
+        conn.execute("UPDATE tasks SET max_runtime_seconds = 1 WHERE id = ?", (tid,))
+        conn.execute(
+            "UPDATE task_runs SET started_at = ? WHERE id = ?", (int(time.time()) - 3600, run_id)
+        )
+        conn.execute(
+            "UPDATE tasks SET started_at = ? WHERE id = ?", (int(time.time()) - 3600, tid)
+        )
+        conn.commit()
+        timed_out = kbd.enforce_max_runtime(conn)
+        assert tid in timed_out
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not (
+            leader.poll() is not None and _pid_gone(member_pid)
+        ):
+            time.sleep(0.1)
+        assert leader.poll() is not None and _pid_gone(member_pid)
+        stops = [
+            json.loads(r["payload"])
+            for r in conn.execute(
+                "SELECT payload FROM task_events WHERE task_id=? AND kind='group_stop'", (tid,)
+            )
+        ]
+        assert stops, "a group_stop event is recorded"
+        assert "SIGTERM" in stops[-1]["signals"]
+        assert "refused" not in stops[-1]
+    finally:
+        _cleanup(leader, wrapper)
+
+
+@LINUX_ONLY
+@pytest.mark.live_system_guard_bypass  # orphaned member reparented out of the test subtree (see module doc)
+@pytest.mark.parametrize(
+    "bound_started_at, expected",
+    [
+        ("0|2", "0|1"),  # refusal branch: identity sources disagree
+        (kbd.UNVERIFIED_WORKER_FINGERPRINT, "0|1"),  # refusal branch, unverified bound
+        (kbd.UNVERIFIED_WORKER_FINGERPRINT, None),  # unverified branch on its own
+    ],
+)
+def test_group_reported_occupied_while_a_member_runs(board, tmp_path, bound_started_at, expected):
+    """The leader is gone but a member runs: every non-signalling branch reports the group occupied."""
+    conn = board
+    leader, member_pid, member_fp = _orphaned_group_member(tmp_path)
+    try:
+        tid = kb.create_task(conn, title="orphan", assignee="coder")
+        kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        run_id = kb._current_run_id(conn, tid)
+        kb._append_event(
+            conn,
+            tid,
+            "worker_bound",
+            {
+                "pid": leader.pid,
+                "claim_lock": kb.get_task(conn, tid).claim_lock,
+                "started_at": bound_started_at,
+            },
+            run_id=run_id,
+        )
+        sent = []
+        kwargs = {} if expected is None else {"expected_started_at": expected}
+        report = kbd.stop_run_process_group(
+            conn,
+            tid,
+            run_id,
+            reason="timeout",
+            group_signal_fn=lambda g, s: sent.append((g, s)),
+            **kwargs,
+        )
+        assert sent == []
+        assert report["group_empty"] is False
+    finally:
+        _cleanup_pid(member_pid, member_fp)

@@ -615,8 +615,9 @@ def stop_run_process_group(
     refuses the dispatcher's own group. Writes one ``group_stop`` event. Returns the report;
     ``group_empty`` is True when nothing is left to clear the run's ``worker_pid`` against.
 
-    ``expected_started_at`` is the fingerprint the caller's own identity gate verified (the timeout
-    path's ``tasks.worker_started_at``). When it is given and differs from the run's recorded
+    ``expected_started_at`` is the fingerprint a caller's own identity gate verified. No production
+    caller passes it (the timeout path relies on the run's recorded fingerprint); it is kept for
+    direct callers. When it is given and differs from the run's recorded
     fingerprint, the two identity sources disagree, so nothing is signalled and the group is
     reported occupied: the caller cannot prove the group is this run's.
 
@@ -634,7 +635,7 @@ def stop_run_process_group(
         # attributed to this run, so nothing is signalled and the group is reported occupied.
         report["pids"] = [pid]
         report["survivors"] = [pid] if _kb._pid_alive(pid) else []
-        report["group_empty"] = not report["survivors"]
+        report["group_empty"] = not report["survivors"] and not _group_has_members(pid)
         report["refused"] = "identity_sources_disagree"
         _kb._append_event(conn, task_id, "group_stop", report, run_id=run_id)
         return report
@@ -661,7 +662,7 @@ def stop_run_process_group(
     report["pids"] = [pid]
     if started_at == UNVERIFIED_WORKER_FINGERPRINT or started_at is None:
         report["survivors"] = [pid] if _kb._pid_alive(pid) else []
-        report["group_empty"] = not report["survivors"]
+        report["group_empty"] = not report["survivors"] and not _group_has_members(pid)
         return report  # unproven identity: never signalled, reported as surviving
     if not _worker_alive(pid, started_at):
         # The bound leader is gone (killed by the spawn-pid kill, or exited). Its group can still
@@ -934,8 +935,10 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # not abort the reclaim phase for every other task, so it is isolated and fails closed: the
         # pid stays recorded and the next sweep retries.
         try:
-            group = stop_run_process_group(conn, tid, _kb._current_run_id(conn, tid), reason="timeout",
-                                           expected_started_at=started_at)
+            # No expected_started_at: tasks.worker_started_at fingerprints the spawn wrapper, which
+            # never equals the bound worker's, so passing it made the identity check always refuse.
+            # The bound run's own recorded fingerprint is the identity the group stop proves.
+            group = stop_run_process_group(conn, tid, _kb._current_run_id(conn, tid), reason="timeout")
         except Exception:  # health: allow BLE001 -- per-task isolation: one failed group stop must not abort the timeout sweep; logged with traceback, pid kept for retry
             _kb._log.warning("kanban: task %s group stop failed on timeout; pid kept for retry",
                              tid, exc_info=True)
