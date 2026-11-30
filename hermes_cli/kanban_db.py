@@ -27,7 +27,7 @@ import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from toolsets import get_toolset_names
@@ -1168,6 +1168,7 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    on_reuse: Optional[Callable[[str, str], None]] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1181,6 +1182,9 @@ def create_task(
     dependency edges; an explicit ``session_id`` still wins.
     ``project_source_task_id``: cross-profile fallback when ``project_id`` is not
     in the active profile's projects.db — see ``_resolve_project_link``.
+    ``on_reuse(task_id, reason)``: called when an existing card is returned and nothing
+    is created — reason ``"absorbed"`` (alert re-fire folded into a card) or
+    ``"idempotent"`` (non-alert key repeat). Never called for a fresh insert.
     ``workspace_kind=None`` (omitted) inherits a project-scoped board's project;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
@@ -1237,6 +1241,8 @@ def create_task(
             "ORDER BY created_at DESC LIMIT 1", (idempotency_key,),
         ).fetchone()
         if row:
+            if on_reuse is not None:
+                on_reuse(row["id"], "idempotent")
             return row["id"]
 
     now = int(time.time())
@@ -1259,6 +1265,8 @@ def create_task(
                     absorb_id = _alert_absorb_target(conn, alert_fingerprint)
                     if absorb_id:
                         _record_alert_refire(conn, absorb_id, alert_fingerprint, body, created_by)
+                        if on_reuse is not None:
+                            on_reuse(absorb_id, "absorbed")
                         return absorb_id
                     pointer_id = _alert_pointer_target(conn, alert_fingerprint)
                 else:
