@@ -204,14 +204,18 @@ def _card_runner(adapter: _CardAdapter):
 
 
 def _card_state(adapter: _CardAdapter):
-    return SimpleNamespace(
+    # mark_published mirrors _TaskCardState.mark_published: the attempt is recorded before the send.
+    state = SimpleNamespace(
         tasks=[{"text": "step"}],
         native_failed=False,
         publication_suppressed=False,
         visible_tasks=lambda: [{"text": "step"}],
         fallback_text=lambda: "step",
         adapter=adapter,
+        published=0,
     )
+    state.mark_published = lambda: setattr(state, "published", state.published + 1)
+    return state
 
 
 def test_declined_task_card_progress_does_not_send_the_text_fallback():
@@ -358,6 +362,8 @@ def test_task_card_fallback_edit_decline_does_not_send_progress_text():
         adapter=adapter,
         publication_suppressed=False,
     )
+    # The fallback records its attempt before the edit await, as _TaskCardState.mark_published does.
+    st.mark_published = lambda: None
 
     asyncio.run(runner._task_card_send_or_edit_fallback(st))
 
