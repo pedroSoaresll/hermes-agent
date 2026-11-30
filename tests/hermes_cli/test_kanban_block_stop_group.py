@@ -356,3 +356,218 @@ def test_explicit_unblock_releases_a_block(board):
     kb.block_task(conn, tid, reason="hold", kind="needs_input", expected_run_id=run_id)
     assert kb.unblock_task(conn, tid) is True
     assert kb.get_task(conn, tid).status == "ready"
+
+
+# ---------------------------------------------------------------------------
+# Review findings (fail-closed group probe, identity sources, no bound worker)
+# ---------------------------------------------------------------------------
+
+
+def _spawn_group_with_member(tmp_path: Path):
+    """A group leader this test started whose member is a sleeper; returns (leader, member_pid)."""
+    marker = tmp_path / "member.pid"
+    leader = _group_leader_with_child(str(marker))
+    return leader, _wait_for(marker)
+
+
+def _orphaned_group_member(tmp_path: Path):
+    """A group whose leader exits on its own while a member keeps running. The leader is reaped by
+    this test; the member is the only occupant. Returns ``(leader_pgid, member_pid)``. A group KILL
+    would reach the member too, so the leader exits normally instead of being signalled."""
+    marker = tmp_path / "member.pid"
+    code = (
+        "import subprocess, sys\n"
+        "m = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        f"open({str(marker)!r}, 'w').write(str(m.pid))\n"
+        "sys.exit(0)\n"
+    )
+    leader = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    leader.wait(timeout=10)
+    return leader, _wait_for(marker)
+
+
+@pytest.mark.live_system_guard_bypass  # orphaned member reparented out of the test subtree (see module doc)
+def test_group_probe_is_occupied_while_a_member_runs_after_the_leader_exits(tmp_path):
+    """Review F3/F1: a group whose leader exited but whose member still runs is occupied. The leader's
+    identity alone never decides the group is empty."""
+    leader, member_pid = _orphaned_group_member(tmp_path)
+    try:
+        assert kbd._pid_alive(member_pid) is True
+        assert kbd._group_has_members(leader.pid) is True
+    finally:
+        _cleanup_pid(member_pid)
+
+
+@pytest.mark.live_system_guard_bypass  # orphaned member reparented out of the test subtree (see module doc)
+def test_group_probe_is_empty_once_every_member_is_gone(tmp_path):
+    """The probe reports empty only when no member is left (no false 'empty' for a live member)."""
+    leader, member_pid = _orphaned_group_member(tmp_path)
+    try:
+        _cleanup_pid(member_pid)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and kbd._pid_alive(member_pid):
+            time.sleep(0.05)
+        assert kbd._group_has_members(leader.pid) is False
+    finally:
+        _cleanup_pid(member_pid)
+
+
+def _cleanup_pid(pid: int) -> None:
+    """Stop one process this test started (the orphaned member), and only that process."""
+    try:
+        os.kill(
+            pid, 9
+        )  # the member is this test's own child; no other pid is signalled
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def test_group_probe_fails_closed_when_proc_cannot_be_listed(tmp_path, monkeypatch):
+    """Review F1: an unreadable /proc keeps the group occupied rather than reporting it empty."""
+    leader, _member = _spawn_group_with_member(tmp_path)
+    try:
+        real_listdir = kbd.os.listdir
+
+        def broken(path):
+            if path == "/proc":
+                raise OSError("proc unavailable")
+            return real_listdir(path)
+
+        monkeypatch.setattr(kbd.os, "listdir", broken)
+        assert kbd._group_has_members(leader.pid) is True
+    finally:
+        _cleanup(leader)
+
+
+def test_process_with_a_live_thread_is_alive_even_when_its_leader_thread_is_zombie():
+    """Review F2: a process whose main thread exited while another thread runs is alive. Checked on a
+    real process this test starts: a child whose main thread exits while a second thread keeps going."""
+    code = (
+        "import threading, time, sys\n"
+        "def worker():\n"
+        "    time.sleep(120)\n"
+        "threading.Thread(target=worker, daemon=True).start()\n"
+        "sys.stdout.write('ready\\n'); sys.stdout.flush()\n"
+        "time.sleep(120)\n"
+    )
+    import sys as _sys
+
+    proc = subprocess.Popen(
+        [_sys.executable, "-c", code],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout.readline().strip() == b"ready"
+        assert kbd._proc_is_member_alive(proc.pid) is True
+    finally:
+        _cleanup(proc)
+
+
+def test_identity_disagreement_signals_nothing_and_reports_occupied(board, tmp_path):
+    """Review (identity sources): when the caller's verified fingerprint differs from the run's recorded
+    one, the group is not attributed to the run. Nothing is signalled and the pid is kept."""
+    conn = board
+    leader, _member_pid = _spawn_group_with_member(tmp_path)
+    try:
+        tid = kb.create_task(conn, title="disagree", assignee="coder")
+        kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        run_id = kb._current_run_id(conn, tid)
+        fp = kbd._process_fingerprint(leader.pid)
+        kb._append_event(
+            conn,
+            tid,
+            "worker_bound",
+            {
+                "pid": leader.pid,
+                "claim_lock": kb.get_task(conn, tid).claim_lock,
+                "started_at": fp,
+            },
+            run_id=run_id,
+        )
+        sent = []
+        report = kbd.stop_run_process_group(
+            conn,
+            tid,
+            run_id,
+            reason="timeout",
+            group_signal_fn=lambda g, s: sent.append((g, s)),
+            expected_started_at="0|1",  # a fingerprint the run does not hold
+        )
+        assert sent == [], "a disagreeing identity is never signalled"
+        assert report["refused"] == "identity_sources_disagree"
+        assert report["group_empty"] is False
+        assert leader.poll() is None
+    finally:
+        _cleanup(leader)
+
+
+def test_no_bound_worker_is_probed_not_reported_empty(board, tmp_path):
+    """Review F3: a run with no worker_bound is not reported empty while its spawn pid is alive. The
+    spawn pid is then the only handle, so the stop reports it as a survivor and keeps the pid."""
+    conn = board
+    leader, _member_pid = _spawn_group_with_member(tmp_path)
+    try:
+        tid = kb.create_task(conn, title="no bind", assignee="coder")
+        kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        run_id = kb._current_run_id(conn, tid)
+        kbd._set_worker_pid(
+            conn, tid, leader.pid
+        )  # spawn pid recorded; no worker_bound event
+        report = kbd.stop_run_process_group(
+            conn, tid, run_id, reason="block", group_signal_fn=lambda g, s: None
+        )
+        assert report["group_empty"] is False
+        assert report["refused"] == "no_bound_worker_survivor"
+    finally:
+        _cleanup(leader)
+
+
+def test_a_failing_group_stop_does_not_abort_the_timeout_sweep(board, monkeypatch):
+    """Review F5: one task's group stop raising must not stop the sweep for the other timed-out tasks.
+    The failing task keeps its pid for the next sweep; the other task still times out."""
+    conn = board
+    broken = kb.create_task(
+        conn, title="broken", assignee="coder", max_runtime_seconds=1
+    )
+    healthy = kb.create_task(
+        conn, title="healthy", assignee="coder", max_runtime_seconds=1
+    )
+    for tid in (broken, healthy):
+        kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        run_id = kb._current_run_id(conn, tid)
+        kbd._set_worker_pid(
+            conn, tid, os.getpid()
+        )  # our own pid: never signalled (fingerprint gate)
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET worker_started_at = ?, started_at = ? WHERE id = ?",
+                (1, 1, tid),
+            )
+            conn.execute(
+                "UPDATE task_runs SET started_at = ? WHERE id = ?", (1, run_id)
+            )
+
+    real_stop = kbd.stop_run_process_group
+
+    def stop_or_raise(c, task_id, run_id, **kw):
+        if task_id == broken:
+            raise RuntimeError("injected group-stop failure")
+        return real_stop(c, task_id, run_id, **kw)
+
+    monkeypatch.setattr(kbd, "stop_run_process_group", stop_or_raise)
+    timed_out = kbd.enforce_max_runtime(conn, signal_fn=lambda pid, sig: None)
+    assert healthy in timed_out, (
+        "the healthy task still times out when a sibling's group stop fails"
+    )
+    assert broken not in timed_out, (
+        "the failing task is kept for the next sweep, not reclaimed"
+    )

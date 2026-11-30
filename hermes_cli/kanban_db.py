@@ -3174,11 +3174,18 @@ def block_task(
             if worker is not None and worker["claim_lock"] is not None and worker["worker_pid"] is None:
                 return False
             if worker is not None and worker["worker_pid"] is not None:
-                from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _worker_alive
+                from hermes_cli.kanban_db_dispatch import (
+                    UNVERIFIED_WORKER_FINGERPRINT, _group_has_members, _worker_alive,
+                )
 
                 started_at = worker["worker_started_at"]
                 if started_at == UNVERIFIED_WORKER_FINGERPRINT or _worker_alive(
                         int(worker["worker_pid"]), started_at):
+                    return False
+                # The leader is gone, but a member of its group may still run. The run's pid is the only
+                # handle that reaches that group, so a surviving member refuses the classification and
+                # the run is not closed (closing it would drop the handle).
+                if _group_has_members(int(worker["worker_pid"])):
                     return False
             _reclaim_dangling_run(
                 conn, task_id, statuses=("blocked",), now=int(time.time()),
