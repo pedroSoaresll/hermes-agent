@@ -274,9 +274,26 @@ class _KanbanDispatcher:
                     for tid in triage_ids:
                         if attempted >= auto_decompose_per_tick:
                             break
+                        # A card the block-loop breaker parked in triage is held: the auto-decomposer must
+                        # not move it to todo/ready. Checked before the budget so held cards never use it.
+                        if self._loop_held(slug, tid):
+                            continue
                         attempted += 1
                         successes += self._decompose_one(_decomp, slug, tid)
         return successes
+
+    @staticmethod
+    def _loop_held(slug: str, tid: str) -> bool:
+        """True when ``tid`` is a loop-held triage card on board ``slug``. A read that fails closed: any
+        error keeps the card out of the auto-decomposer for this tick only."""
+        from hermes_cli import kanban_db as _kb
+
+        try:
+            with _kbc().connect_closing(board=slug) as conn:
+                return _kb.is_loop_held(conn, tid)
+        except Exception as exc:  # health: allow BLE001 -- per-card isolation: a failed read must not abort the tick for every other card; this card is held for the tick
+            logger.warning("kanban auto-decompose: loop-hold read failed for %s on %s (%s); held this tick", tid, slug, exc, exc_info=True)
+            return True
 
     @staticmethod
     def _decompose_one(_decomp: Any, slug: str, tid: str) -> int:
