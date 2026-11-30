@@ -27,7 +27,7 @@ import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from toolsets import get_toolset_names
@@ -1168,6 +1168,7 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    on_reuse: Optional[Callable[[str, str], None]] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1181,6 +1182,9 @@ def create_task(
     dependency edges; an explicit ``session_id`` still wins.
     ``project_source_task_id``: cross-profile fallback when ``project_id`` is not
     in the active profile's projects.db — see ``_resolve_project_link``.
+    ``on_reuse(task_id, reason)``: called when an existing card is returned and nothing
+    is created — reason ``"absorbed"`` (alert re-fire folded into a card) or
+    ``"idempotent"`` (non-alert key repeat). Never called for a fresh insert.
     ``workspace_kind=None`` (omitted) inherits a project-scoped board's project;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
@@ -1225,8 +1229,9 @@ def create_task(
     # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
     # race may insert twice, the next lookup stabilises on the newest. Alert keys
     # never take this path, parseable body or not: a repeat of an alert key is
-    # decided by the fingerprint rule below, under the write lock, so a closed or
-    # blocked card cannot be returned silently.
+    # decided by the fingerprint rule below, under the write lock (absorb into an
+    # open card, else a card done within 24 h; archived never), so a stale card
+    # cannot be returned silently.
     is_alert_key = bool(idempotency_key) and idempotency_key.startswith(_ALERT_KEY_PREFIX)
     alert_fingerprint = _alert_fingerprint(body) if is_alert_key else None
     if idempotency_key and not is_alert_key:
@@ -1236,6 +1241,8 @@ def create_task(
             "ORDER BY created_at DESC LIMIT 1", (idempotency_key,),
         ).fetchone()
         if row:
+            if on_reuse is not None:
+                on_reuse(row["id"], "idempotent")
             return row["id"]
 
     now = int(time.time())
@@ -1258,6 +1265,8 @@ def create_task(
                     absorb_id = _alert_absorb_target(conn, alert_fingerprint)
                     if absorb_id:
                         _record_alert_refire(conn, absorb_id, alert_fingerprint, body, created_by)
+                        if on_reuse is not None:
+                            on_reuse(absorb_id, "absorbed")
                         return absorb_id
                     pointer_id = _alert_pointer_target(conn, alert_fingerprint)
                 else:
@@ -1390,7 +1399,7 @@ def _alert_open_cards_for_fingerprint(conn: sqlite3.Connection, fingerprint: str
     the rows; the strict parse decides the match.
     """
     rows = conn.execute(
-        "SELECT rowid AS seq, id, body, status, assignee FROM tasks "
+        "SELECT rowid AS seq, id, body, status, assignee, created_at FROM tasks "
         "WHERE idempotency_key LIKE ? AND status NOT IN ('done', 'archived') "
         "AND body LIKE ? ORDER BY created_at DESC, rowid DESC",
         (_ALERT_KEY_PREFIX + "%", f"%fingerprint: {fingerprint}%"),
@@ -1398,21 +1407,37 @@ def _alert_open_cards_for_fingerprint(conn: sqlite3.Connection, fingerprint: str
     return [row for row in rows if _alert_fingerprint(row["body"]) == fingerprint]
 
 
-# Statuses a re-fire may fold into. Everything else (blocked, scheduled, review,
-# triage, gave_up, done, archived) creates a new card instead.
-_ALERT_ABSORB_STATUSES = frozenset({"running", "ready", "todo"})
-# A latest run that ended in one of these means the card is not making progress.
-_ALERT_STUCK_RUN_OUTCOMES = frozenset({"timed_out", "gave_up"})
+# A blocked, triage, review or scheduled card absorbs a re-fire only while its
+# ``created_at`` is younger than this; a done card only while its ``completed_at`` is.
+# Module constant, not a config key.
+_ALERT_ABSORB_MAX_AGE_SECONDS = 86400
+# Statuses a re-fire may fold into. ``done`` is a separate fallback and ``archived``
+# never absorbs.
+_ALERT_ABSORB_STATUSES = frozenset(
+    {"running", "ready", "todo", "blocked", "triage", "review", "scheduled"}
+)
 
 
-def _alert_has_gave_up_event(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when the breaker tripped on this card. The trip writes a ``gave_up`` event
-    with run_id NULL and leaves the latest run closed as ``crashed``, so the run outcome
-    alone does not see it. Read the card's own events, joined on card id."""
-    return conn.execute(
-        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'gave_up' LIMIT 1",
-        (task_id,),
-    ).fetchone() is not None
+def _alert_recent_done_cards_for_fingerprint(
+    conn: sqlite3.Connection, fingerprint: str
+) -> list[sqlite3.Row]:
+    """Done alert cards for this fingerprint, most recently completed first.
+
+    The SQL LIKE only narrows the rows; the strict parse decides the match.
+    """
+    rows = conn.execute(
+        "SELECT rowid AS seq, id, body, status, completed_at FROM tasks "
+        "WHERE idempotency_key LIKE ? AND status = 'done' "
+        "AND body LIKE ? ORDER BY completed_at DESC, rowid DESC",
+        (_ALERT_KEY_PREFIX + "%", f"%fingerprint: {fingerprint}%"),
+    ).fetchall()
+    return [row for row in rows if _alert_fingerprint(row["body"]) == fingerprint]
+
+
+def _alert_within_absorb_window(epoch_value: Any, now: int) -> bool:
+    """True when the timestamp is readable and strictly under the absorb bound."""
+    epoch = _to_epoch(epoch_value)
+    return epoch is not None and now - epoch < _ALERT_ABSORB_MAX_AGE_SECONDS
 
 
 def _alert_assignee_claimable(assignee: Optional[str]) -> bool:
@@ -1433,27 +1458,25 @@ def _alert_assignee_claimable(assignee: Optional[str]) -> bool:
 
 
 def _alert_absorb_target(conn: sqlite3.Connection, fingerprint: str) -> Optional[str]:
-    """The open card a re-fire of ``fingerprint`` may fold into, or None.
+    """The card a re-fire of ``fingerprint`` may fold into, or None.
 
-    Absorb only into a card that is running; or ready with an assignee the dispatcher
-    would claim; or todo with at least one parent, every parent done, and a claimable
-    assignee. Never into a card whose latest run ended timed_out or gave_up. The
-    decision reads only the stored card and its parents, never the re-fire's body.
+    Absorb into the newest open card that is running; or ready with an assignee the
+    dispatcher would claim; or todo with at least one parent, every parent done, and a
+    claimable assignee; or blocked, triage, review or scheduled with ``created_at`` under
+    24 h old. With no open card qualifying, a done card whose ``completed_at`` is under
+    24 h old. The decision reads only the stored card and its parents, never the
+    re-fire's body.
     """
+    now = int(time.time())
     for row in _alert_open_cards_for_fingerprint(conn, fingerprint):
         if row["status"] not in _ALERT_ABSORB_STATUSES:
             continue
-        if _alert_has_gave_up_event(conn, row["id"]):
-            continue
-        latest = conn.execute(
-            "SELECT outcome FROM task_runs WHERE task_id = ? "
-            "ORDER BY started_at DESC, id DESC LIMIT 1",
-            (row["id"],),
-        ).fetchone()
-        if latest is not None and latest["outcome"] in _ALERT_STUCK_RUN_OUTCOMES:
-            continue
         if row["status"] == "running":
             return row["id"]
+        if row["status"] != "ready" and row["status"] != "todo":
+            if _alert_within_absorb_window(row["created_at"], now):
+                return row["id"]
+            continue
         if not _alert_assignee_claimable(row["assignee"]):
             continue
         if row["status"] == "ready":
@@ -1464,6 +1487,9 @@ def _alert_absorb_target(conn: sqlite3.Connection, fingerprint: str) -> Optional
             (row["id"],),
         ).fetchall()
         if parents and all(p["status"] == "done" for p in parents):
+            return row["id"]
+    for row in _alert_recent_done_cards_for_fingerprint(conn, fingerprint)[:1]:
+        if _alert_within_absorb_window(row["completed_at"], now):
             return row["id"]
     return None
 
