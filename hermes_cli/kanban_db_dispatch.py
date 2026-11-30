@@ -556,6 +556,171 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
         reaped.append(row["task_id"])
 
 
+def _bound_worker_target(conn, task_id: str, run_id: int) -> tuple[Optional[int], Optional[str]]:
+    """``(pid, fingerprint)`` of the interpreter a run's worker bound (``worker_bound``), or
+    ``(None, None)`` when none was recorded. The bound child owns its own session (it is the
+    group leader that holds the run's tool children), so it is the group target. The spawn pid
+    is only the wrapper and is never used for the group."""
+    row = _kb._latest_event(conn, task_id, "worker_bound", run_id=run_id)
+    if row is None:
+        return None, None
+    payload = _kb._json_dict(row["payload"])
+    pid, started_at = payload.get("pid"), payload.get("started_at")
+    if not isinstance(pid, int) or pid <= 0 or not isinstance(started_at, str):
+        return None, None
+    return pid, started_at
+
+
+def _group_of_leader(pid: int) -> Optional[int]:
+    """Process-group id when ``pid`` leads its own group, else None (not a leader, gone, or no
+    POSIX). A non-leader's group belongs to someone else (the dispatcher, a shell), so it is never
+    signalled."""
+    if os.name != "posix":
+        return None
+    try:
+        pgid = os.getpgid(int(pid))
+    except (ProcessLookupError, OSError):
+        return None
+    return pgid if pgid == int(pid) else None
+
+
+def stop_run_process_group(
+    conn,
+    task_id: str,
+    run_id: Optional[int],
+    *,
+    reason: str,
+    signal_fn=None,
+    group_signal_fn=None,
+) -> dict[str, Any]:
+    """Stop the process group a run's worker owns: TERM, poll 5 s, KILL only if the group is still
+    alive, then report survivors. Targets the bound child (see ``_bound_worker_target``) and its
+    group, and each step re-checks identity (boot epoch + start time, via ``_worker_alive``) and
+    refuses the dispatcher's own group. Writes one ``group_stop`` event. Returns the report;
+    ``group_empty`` is True when nothing is left to clear the run's ``worker_pid`` against.
+
+    ``group_signal_fn(pgid, sig)`` is a test hook for the group signal (default ``os.killpg``).
+    ``signal_fn`` is not used here: a group is never signalled by pid."""
+    report: dict[str, Any] = {
+        "reason": reason, "run_id": run_id, "pgid": None, "pids": [],
+        "signals": [], "survivors": [], "group_empty": True,
+    }
+    if run_id is None:
+        return report
+    pid, started_at = _bound_worker_target(conn, task_id, run_id)
+    if pid is None:
+        return report
+    report["pids"] = [pid]
+    if started_at == UNVERIFIED_WORKER_FINGERPRINT or started_at is None:
+        report["survivors"] = [pid] if _kb._pid_alive(pid) else []
+        report["group_empty"] = not report["survivors"]
+        return report  # unproven identity: never signalled, reported as surviving
+    if not _worker_alive(pid, started_at):
+        # The bound leader is gone (killed by the spawn-pid kill, or exited). Its group can still
+        # hold members, so the group is probed by the leader's number: the pgid of a group leader is
+        # its pid, and the number stays reserved while any member lives. Nothing is signalled here,
+        # only probed and recorded: a false positive from a recycled number keeps the pid recorded
+        # for the next sweep, which is the fail-safe direction.
+        if _group_has_members(pid):
+            report["pgid"] = pid
+            report["survivors"] = [pid]
+            report["group_empty"] = False
+            report["refused"] = "leader_gone_members_remain"
+            _kb._append_event(conn, task_id, "group_stop", report, run_id=run_id)
+        return report
+    pgid = _group_of_leader(pid)
+    if pgid is None or pgid == os.getpgrp() or pgid == os.getpid():
+        report["survivors"] = [pid]
+        report["group_empty"] = False
+        report["refused"] = "not_own_group_leader"
+        return report
+    report["pgid"] = pgid
+
+    # A group is signalled with killpg (the POSIX group call). The hook lets a test see exactly the
+    # group it signals; production uses os.killpg.
+    group_kill = group_signal_fn or (lambda g, s: os.killpg(g, s))  # windows-footgun: ok — POSIX path, returned above
+    for sig_name, sig in (("SIGTERM", signal.SIGTERM), ("SIGKILL", getattr(signal, "SIGKILL", signal.SIGTERM))):
+        if sig_name == "SIGKILL":
+            # KILL only the still-live group, re-verified just before the signal: the leader must
+            # still be ours (identity) and the group must still exist.
+            if not _worker_alive(pid, started_at) and not _group_has_members(pgid):
+                break
+            if _worker_alive(pid, started_at) and _group_of_leader(pid) != pgid:
+                break
+        try:
+            group_kill(pgid, sig)
+        except (ProcessLookupError, OSError):
+            break
+        report["signals"].append(sig_name)
+        if _poll_group_empty(pid, started_at, pgid):
+            break
+    survivors = [pid] if _worker_alive(pid, started_at) else []
+    report["survivors"] = survivors
+    report["group_has_members"] = _group_has_members(pgid)
+    report["group_empty"] = not report["group_has_members"]
+    _kb._append_event(conn, task_id, "group_stop", report, run_id=run_id)
+    return report
+
+
+def _group_has_members(pgid: int) -> bool:
+    """True while any non-zombie member of process group ``pgid`` exists. The leader can exit while
+    members keep running, so the leader's identity alone cannot decide the group is empty. A killed
+    leader stays a zombie until its parent reaps it, and ``killpg(pgid, 0)`` still succeeds on that
+    zombie, so zombies are not counted: a zombie cannot run and holds no work."""
+    if os.name != "posix":
+        return False
+    try:
+        os.killpg(int(pgid), 0)  # windows-footgun: ok — POSIX-only, returned above; existence probe
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # exists, but not ours to probe: treat as still occupied
+    if not os.path.isdir("/proc/self"):
+        return True  # no /proc to tell a zombie from a live member: keep the group occupied (fail closed)
+    return any(_proc_is_member_alive(int(pgid), entry) for entry in _proc_group_entries(int(pgid)))
+
+
+def _proc_group_entries(pgid: int) -> list[int]:
+    """Pids in ``pgid`` read from /proc (Linux). The caller fails closed on a host without /proc."""
+    pids: list[int] = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return pids
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="utf-8") as f:
+                # "<pid> (<comm>) <state> <ppid> <pgrp> ..."; comm may hold spaces/parens, so split
+                # on the LAST ')'.
+                fields = f.read().rsplit(")", 1)[1].split()
+            if int(fields[2]) == pgid:
+                pids.append(int(name))
+        except (OSError, IndexError, ValueError):
+            continue
+    return pids
+
+
+def _proc_is_member_alive(pgid: int, pid: int) -> bool:
+    """True when member ``pid`` of ``pgid`` is not a zombie (state ``Z``)."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            state = f.read().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state != "Z"
+
+
+def _poll_group_empty(pid: int, started_at, pgid: int) -> bool:
+    """Poll ~5 s (10 x 0.5 s) until the leader is gone AND the group has no members."""
+    for _ in range(10):
+        if not _worker_alive(pid, started_at) and not _group_has_members(pgid):
+            return True
+        time.sleep(0.5)
+    return not _worker_alive(pid, started_at) and not _group_has_members(pgid)
+
+
 def _worker_survived_termination(termination: dict) -> bool:
     """True when we tried to kill our own host-local worker and it is still alive.
 
@@ -687,6 +852,10 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
             _kb._log.warning("kanban: task %s worker pid %s exceeded max runtime but has no verified "
                              "identity; not signalled", tid, pid)
             continue
+        # The bound worker's process group is stopped FIRST, while the bound leader is still alive
+        # and its identity can be proven. Once the leader is gone its group members cannot be
+        # attributed to this run, so they would only be reported, not stopped.
+        group = stop_run_process_group(conn, tid, _kb._current_run_id(conn, tid), reason="timeout")
         # SIGTERM then SIGKILL after 5 s grace; workers wanting a cleaner
         # shutdown install their own SIGTERM handler. A recycled PID (fingerprint
         # mismatch) is never signalled: the worker is already gone.
@@ -707,9 +876,13 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
             if owner_reclaim_blocked_after_kill(conn, tid, signalled=True):
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
+            # Release the pid only when the bound group is empty; a surviving member keeps the
+            # pid and its fingerprint recorded so the next sweep can still see and stop it.
+            pid_clear = "NULL" if group["group_empty"] else "worker_pid"
+            started_clear = "NULL" if group["group_empty"] else "worker_started_at"
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+                f"claim_expires = NULL, worker_pid = {pid_clear}, worker_started_at = {started_clear}, "
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",

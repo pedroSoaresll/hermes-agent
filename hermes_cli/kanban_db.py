@@ -3133,6 +3133,10 @@ def block_task(
     toward the loop breaker so a forever-flaky task escalates. True on any
     transition.
 
+    A ``running`` card's worker process group is stopped BEFORE its pid is cleared
+    (``kanban_db_dispatch.stop_run_process_group``): clearing the pid while the worker kept
+    running left an orphan making calls. The signal is sent outside the write transaction.
+
     An already-``blocked`` card that the failure breaker parked UNTYPED
     (``block_kind IS NULL``, no live run) is classified in place when *kind*
     is supplied: ``block_kind``/``block_recurrences`` are set and a ``blocked``
@@ -3142,6 +3146,7 @@ def block_task(
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
+    group_empty = _stop_live_run_group(conn, task_id, expected_run_id)
     with write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
@@ -3158,10 +3163,30 @@ def block_task(
         if cur_row["status"] == "blocked":
             if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
                 return False
+            # The failure breaker parks a card ``blocked`` and leaves its run open with the claim held,
+            # but the card is no longer ``running``. Refuse unless the recorded worker is provably gone.
+            # A held claim with no recorded worker pid, a live worker, an UNVERIFIED fingerprint, or any
+            # identity doubt keeps the card as it is. Only the dangling run pointer is closed here; the
+            # claim belongs to the reclaim path.
+            worker = conn.execute(
+                "SELECT claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,),
+            ).fetchone()
+            if worker is not None and worker["claim_lock"] is not None and worker["worker_pid"] is None:
+                return False
+            if worker is not None and worker["worker_pid"] is not None:
+                from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _worker_alive
+
+                started_at = worker["worker_started_at"]
+                if started_at == UNVERIFIED_WORKER_FINGERPRINT or _worker_alive(
+                        int(worker["worker_pid"]), started_at):
+                    return False
+            _reclaim_dangling_run(
+                conn, task_id, statuses=("blocked",), now=int(time.time()),
+                note="invariant recovery on operator block",
+            )
             classified = conn.execute(
-                "UPDATE tasks SET block_kind = ?, block_recurrences = 1 "
-                "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL "
-                "AND current_run_id IS NULL",
+                "UPDATE tasks SET block_kind = ?, block_recurrences = 1, current_run_id = NULL "
+                "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL",
                 (kind, task_id),
             ).rowcount
             if classified != 1:
@@ -3192,7 +3217,7 @@ def block_task(
                    SET status        = '{new_status}',
                        claim_lock    = NULL,
                        claim_expires = NULL,
-                       worker_pid    = NULL,
+                       worker_pid    = {'NULL' if group_empty else 'worker_pid'},
                        {set_sql}
                  WHERE id = ?
                    AND status IN ('running', 'ready')
@@ -3210,6 +3235,30 @@ def block_task(
         blocked_task = get_task(conn, task_id)
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
     return True
+
+
+def _stop_live_run_group(
+    conn: sqlite3.Connection, task_id: str, expected_run_id: Optional[int],
+) -> bool:
+    """Stop the worker process group of the card's live run before it is blocked. True when the
+    run's group is empty afterwards (or there was nothing to stop), so the caller may clear the
+    run's ``worker_pid``; False when a member survived and the pid must stay recorded.
+
+    Only a ``running`` card with a live run is stopped, and only the run the caller asserts
+    (``expected_run_id``) when one is given, so a stale caller never stops a newer attempt's group.
+    The signal is sent here, outside the caller's write transaction."""
+    row = conn.execute(
+        "SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None or row["status"] != "running" or row["current_run_id"] is None:
+        return True
+    run_id = int(row["current_run_id"])
+    if expected_run_id is not None and int(expected_run_id) != run_id:
+        return True
+    from hermes_cli.kanban_db_dispatch import stop_run_process_group
+
+    report = stop_run_process_group(conn, task_id, run_id, reason="block")
+    return bool(report["group_empty"])
 
 
 def _route_block(
