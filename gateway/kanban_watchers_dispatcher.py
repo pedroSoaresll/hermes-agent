@@ -289,7 +289,7 @@ class _KanbanDispatcher:
         from hermes_cli import kanban_db as _kb
 
         try:
-            with _kbc().connect(board=slug) as conn:
+            with _kbc().connect_closing(board=slug) as conn:
                 return _kb.is_loop_held(conn, tid)
         except Exception as exc:
             logger.debug("kanban auto-decompose: loop-hold read failed for %s on %s (%s)", tid, slug, exc)
