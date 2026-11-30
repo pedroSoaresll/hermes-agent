@@ -365,8 +365,84 @@ def test_nonabsorb_latest_run_timed_out(board, profiles, status):
     assert _count_alert_cards(board, FP) == 2
 
 
+def _trip_breaker_on_crash(conn, task_id: str) -> None:
+    """The state a crash-path breaker trip leaves, then an operator unblock.
+
+    The dispatcher appends ``gave_up`` with run_id NULL and leaves the latest run closed
+    as ``crashed``. Nothing closes the run as ``gave_up`` on this path, so the run
+    outcome alone cannot see the trip. The card is unblocked back to ready afterwards,
+    so the gave_up event is the only thing that can keep it from absorbing.
+    """
+    _add_closed_run(conn, task_id, "crashed")
+    kb._append_event(conn, task_id, "gave_up", {"trigger_outcome": "crashed"}, run_id=None)
+    conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (task_id,))
+    kb._append_event(conn, task_id, "unblocked", None, run_id=None)
+    conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (task_id,))
+    conn.commit()
+
+
+def _reclaim_with_open_run(conn, task_id: str) -> None:
+    """The dispatcher claims the unblocked card again: a new run is open and the card runs."""
+    conn.execute(
+        "INSERT INTO task_runs (task_id, profile, status, started_at) "
+        "VALUES (?, ?, 'running', strftime('%s','now') + 3)",
+        (task_id, KNOWN),
+    )
+    conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task_id,))
+    conn.commit()
+
+
+def _trip_breaker_on_spawn_failure(conn, task_id: str) -> None:
+    """The state a spawn-failure trip leaves, then an operator unblock.
+
+    The run is closed as ``gave_up`` and the ``gave_up`` event is recorded on that run.
+    """
+    conn.execute(
+        "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at) "
+        "VALUES (?, ?, 'gave_up', 'gave_up', strftime('%s','now') + 1, strftime('%s','now') + 2)",
+        (task_id, KNOWN),
+    )
+    run_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    kb._append_event(conn, task_id, "gave_up", {"trigger_outcome": "spawn_failed"}, run_id=run_id)
+    conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (task_id,))
+    kb._append_event(conn, task_id, "unblocked", None, run_id=None)
+    conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (task_id,))
+    conn.commit()
+
+
+# Open contract item (recorded in the PR): a gave_up event that an unblocked event
+# followed is still read as dead here. This is the conservative reading, pending the
+# contract owner. The state is "tripped, then unblocked back to ready", so the only
+# thing that can exclude the card is the gave_up event.
+@pytest.mark.parametrize(
+    "trip", [_trip_breaker_on_crash, _trip_breaker_on_spawn_failure],
+    ids=["crash-trip", "spawn-failure-trip"],
+)
+@pytest.mark.parametrize("status", ["ready", "todo", "running"])
+def test_nonabsorb_card_that_tripped_the_breaker(board, profiles, trip, status):
+    """Each case is otherwise absorbable: ready or running, or todo with a done parent and
+    a claimable assignee. Only the breaker trip differs. The running case is reclaimed
+    after the unblock, so its latest run is open and only the gave_up event can exclude it."""
+    parent = _create_alert(board, fingerprint=OTHER_FP)
+    _set_status(board, parent, "done")
+    first = _create_alert(board, parents=(parent,))
+    trip(board, first)
+    if status == "running":
+        _reclaim_with_open_run(board, first)
+    else:
+        _set_status(board, first, status)
+
+    second = _create_alert(board, starts_at=STARTS_2)
+
+    assert second != first
+    assert _count_alert_cards(board, FP) == 2
+    assert f"new card was created: {second}" in _comment_bodies(board, first)[-1]
+
+
 @pytest.mark.parametrize("status", ["ready", "running"])
-def test_nonabsorb_latest_run_gave_up(board, profiles, status):
+def test_nonabsorb_latest_run_outcome_gave_up_without_event(board, profiles, status):
+    """Run-outcome check on its own (defense in depth). The dispatcher writes a gave_up run
+    outcome together with the gave_up event, so no current path produces this state."""
     first = _create_alert(board)
     _add_closed_run(board, first, "gave_up")
     _set_status(board, first, status)
@@ -374,6 +450,19 @@ def test_nonabsorb_latest_run_gave_up(board, profiles, status):
     second = _create_alert(board, starts_at=STARTS_2)
 
     assert second != first
+    assert _count_alert_cards(board, FP) == 2
+
+
+def test_gave_up_on_an_older_card_does_not_block_its_successor(board, profiles):
+    """The exclusion reads each card's own events: a tripped card does not poison the card after it."""
+    first = _create_alert(board)
+    _trip_breaker_on_crash(board, first)  # first is back to ready, so only its gave_up event excludes it
+    second = _create_alert(board, starts_at=STARTS_2)
+    assert second != first  # would fail if the exclusion were missing: first would absorb
+
+    again = _create_alert(board, starts_at=STARTS_3)
+
+    assert again == second
     assert _count_alert_cards(board, FP) == 2
 
 

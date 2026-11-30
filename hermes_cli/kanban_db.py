@@ -1405,6 +1405,16 @@ _ALERT_ABSORB_STATUSES = frozenset({"running", "ready", "todo"})
 _ALERT_STUCK_RUN_OUTCOMES = frozenset({"timed_out", "gave_up"})
 
 
+def _alert_has_gave_up_event(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when the breaker tripped on this card. The trip writes a ``gave_up`` event
+    with run_id NULL and leaves the latest run closed as ``crashed``, so the run outcome
+    alone does not see it. Read the card's own events, joined on card id."""
+    return conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'gave_up' LIMIT 1",
+        (task_id,),
+    ).fetchone() is not None
+
+
 def _alert_assignee_claimable(assignee: Optional[str]) -> bool:
     """True only when the dispatcher would claim this assignee.
 
@@ -1432,6 +1442,8 @@ def _alert_absorb_target(conn: sqlite3.Connection, fingerprint: str) -> Optional
     """
     for row in _alert_open_cards_for_fingerprint(conn, fingerprint):
         if row["status"] not in _ALERT_ABSORB_STATUSES:
+            continue
+        if _alert_has_gave_up_event(conn, row["id"]):
             continue
         latest = conn.execute(
             "SELECT outcome FROM task_runs WHERE task_id = ? "
