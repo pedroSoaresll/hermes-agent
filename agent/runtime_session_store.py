@@ -16,6 +16,7 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import time
 from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
@@ -44,7 +45,53 @@ def apply_row_annotations(messages, annotations):
                 message[key] = value
 
 class WorkerPersistenceError(RuntimeError):
-    pass
+    # Set by ``WorkerRPC`` alone, on a failure that is the host's slowness (the owner answered too late
+    # or not at all): the card did nothing wrong, so ``managed_worker.failure_cause`` may say so.
+    host_condition = False
+
+
+def _host_error(token):
+    exc = WorkerPersistenceError(token)
+    exc.host_condition = True
+    return exc
+
+
+# The owner did not answer inside a budget (a starved host answers late, then fine). Each entry is
+# journaled with its sequence and ``worker.persist`` settles an exact retry to the stored receipt, so
+# one more send is safe; any other failure is not retried.
+_LATE_OWNER = frozenset({'worker_receipt_timeout', 'owner_unavailable', 'timed out'})
+# Fixed answer budgets (seconds) the worker gives the owner per call.
+OWNER_DISCOVERY_TIMEOUT_S = 5
+OWNER_IDENTIFY_TIMEOUT_S = 10
+OWNER_RECEIPT_TIMEOUT_S = 12  # two of these fit the total, so a late first answer still gets its retry
+# One persist, retry included, stays inside the owner's Stop acknowledgement window
+# (``STOP_ACK_SECONDS`` = 30): the agent thread that must answer a Stop can be inside this call.
+OWNER_PERSIST_TOTAL_S = 25
+_persist_deadline = contextvars.ContextVar('persist_deadline', default=None)
+
+
+@contextlib.contextmanager
+def _one_budget():
+    """Open this persist's total budget unless a caller already did: nested steps share one deadline."""
+    if _persist_deadline.get() is not None:
+        yield
+        return
+    token = _persist_deadline.set(time.monotonic() + OWNER_PERSIST_TOTAL_S)
+    try:
+        yield
+    finally:
+        _persist_deadline.reset(token)
+
+
+def _budget(phase_s):
+    """``phase_s`` capped by what is left of the current persist's total budget."""
+    deadline = _persist_deadline.get()
+    if deadline is None:
+        return phase_s
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _host_error('owner_unavailable')  # nothing is sent past the budget
+    return min(phase_s, left)
 
 
 def _caller_summary(limit=8):
@@ -140,24 +187,30 @@ class WorkerRPC:
         from websockets.sync.client import connect
         # A served secondary has no socket; its multiplexer's descriptor names it.
         from hermes_cli.gateway_runtime import discover_gateway_endpoint
-        discovery = discover_gateway_endpoint(self.home, timeout=5)
+        discovery = discover_gateway_endpoint(self.home, timeout=_budget(OWNER_DISCOVERY_TIMEOUT_S))
         if discovery.state == 'ready' and discovery.endpoint is not None:
             self.endpoint = discovery.endpoint
         elif discovery.state != 'draining' or self.endpoint is None:
-            raise WorkerPersistenceError('owner_unavailable')
+            raise _host_error('owner_unavailable')
         from hermes_cli.gateway_runtime import control_home_for
         endpoint = self.endpoint
-        descriptor = query_identify(control_home_for(self.home, endpoint), timeout=5)
+        descriptor = query_identify(control_home_for(self.home, endpoint), timeout=_budget(OWNER_IDENTIFY_TIMEOUT_S))
         if descriptor.get('pid') == os.getpid():
             raise WorkerPersistenceError('synchronous_self_rpc')
-        ticket = _session_ticket(self.home, endpoint, purpose='worker-adoption')
+        ticket = _session_ticket(self.home, endpoint, purpose='worker-adoption', timeout=_budget(5))
         url, protocols = gateway_ws_target(endpoint, ticket)
         # The owner is loopback, like connect_gateway's peer: an inherited HTTPS_PROXY must not carry it.
         # No library keepalive: its pong deadline would run independently of (and could fail) a call
         # inside its receipt budget; that budget and the observed close are the liveness checks.
-        self.link = _OwnerLink(connect(url, subprotocols=protocols, open_timeout=5, close_timeout=1,
+        self.link = _OwnerLink(connect(url, subprotocols=protocols, open_timeout=_budget(5), close_timeout=1,
                                        max_size=8 * 1024 * 1024, proxy=None, ping_interval=None))
         return self.link
+
+    def _dial(self):
+        try:
+            return self._connection()
+        except TimeoutError as exc:  # identify/connect deadline: nothing was sent, so a retry is safe
+            raise _host_error('owner_unavailable') from exc
 
     def _drop(self):
         link, self.link = self.link, None
@@ -184,7 +237,8 @@ class WorkerRPC:
             request_id = self.request_id
             message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
             try:
-                link = self._connection()
+                _budget(0)  # a retry past the persist's total budget is refused before anything is sent
+                link = self._dial()
                 try:
                     link.send(request_id, message)
                 except ConnectionClosed:
@@ -192,12 +246,15 @@ class WorkerRPC:
                     # on entry, or the socket write failed): the owner closed the link after the idle
                     # check and never saw this request, so redial and send it once more.
                     self._drop()
-                    link = self._connection()
+                    link = self._dial()
                     link.send(request_id, message)
-                response = link.receive(20)
-            except BaseException:
-                # Outcome unknown once sent: surface the error and never resend; the next call redials.
+                response = link.receive(_budget(OWNER_RECEIPT_TIMEOUT_S))
+            except BaseException as exc:
+                # Outcome unknown once sent: this call never resends by itself (the store's journal
+                # resends the same sequence, which the owner settles idempotently); the next call redials.
                 self._drop()
+                if isinstance(exc, TimeoutError):
+                    exc.host_condition = True  # only the receipt wait reaches here: dial timeouts were converted
                 raise
             if 'error' in response:
                 raise WorkerPersistenceError(response['error'].get('message', 'persistence_failed'))
@@ -312,10 +369,31 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         if session_id != self.scope['session_id']:
             raise WorkerPersistenceError('permission_denied')
 
+    def _failure_error(self):
+        error = WorkerPersistenceError(self.failure)
+        error.host_condition = self.failure in _LATE_OWNER
+        return error
+
+    def _recover_late_owner(self):
+        """Resend the journal once when the last failure was only a late owner answer."""
+        if self.failure in _LATE_OWNER:
+            with _one_budget():
+                self.retry_pending()
+
+    def _retry_once_if_late(self):
+        with _one_budget():
+            try:
+                return self.retry_pending()
+            except Exception as exc:  # health: allow BLE001 -- re-raised unless it was only a late owner answer
+                if str(exc) not in _LATE_OWNER:
+                    raise
+                return self.retry_pending()
+
     def _apply(self, operation, payload):
-        with self.lock:
+        with self.lock, _one_budget():
+            self._recover_late_owner()
             if self.failure:
-                raise WorkerPersistenceError(self.failure)
+                raise self._failure_error()
             if self.journal['pending']:
                 raise WorkerPersistenceError('pending_receipt')
             entry = {'sequence': self.journal['next_sequence'], 'operation': operation, 'payload': payload}
@@ -325,10 +403,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             try:
                 self._save(candidate)
             except Exception as exc:
-                self.failure = str(exc)
+                self.failure = str(exc) or type(exc).__name__
                 raise
             self.journal = candidate
-            return self.retry_pending()[0]
+            return self._retry_once_if_late()[0]
 
     def retry_pending(self):
         with self.lock:
@@ -344,7 +422,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     self.journal = candidate
                     results.append(result)
             except Exception as exc:
-                self.failure = str(exc)
+                self.failure = str(exc) or type(exc).__name__  # '' would read as healthy
                 raise
             self.failure = None
             return results
@@ -409,9 +487,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self._apply('usage.auxiliary', dict(usage, task=task))
 
     def flush_token_counts(self, timeout=5.0):
-        with self.lock:
+        with self.lock, _one_budget():
+            self._recover_late_owner()
             if self.failure:
-                raise WorkerPersistenceError(self.failure)
+                raise self._failure_error()
             if self.journal['pending']:
                 raise WorkerPersistenceError('pending_receipt')
             return True

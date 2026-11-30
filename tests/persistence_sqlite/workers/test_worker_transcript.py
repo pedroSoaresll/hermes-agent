@@ -60,3 +60,31 @@ def test_a_process_killed_inside_the_receipt_transaction_rolls_back_then_replays
         rows, tokens = landed()
         assert (rows, tokens) == ((1, tokens) if operation == "append" else (0, 11))
         assert (execution(store).last_sequence, revision(path)) == (1, before + 1)
+
+
+def test_a_late_owner_answer_resent_by_the_worker_lands_exactly_once(backend, scope_a, tmp_path):
+    """The owner committed the receipt but its answer came after the worker's budget: the worker's
+    one resend of the same sequence returns the stored receipt and writes no second row."""
+    from agent.runtime_session_store import RuntimeSessionStore
+
+    path = store_path(scope_a)
+    store = backend.open(scope_a)
+    epoch = seed_store(store)
+    sent = []
+
+    def rpc(method: str, **params: Any) -> dict[str, Any]:
+        sent.append(params["sequence"])
+        result = store.worker_executions.append_transcript(
+            **ident(params["epoch"], params["sequence"]), messages=params["payload"]["messages"],
+            turn_lease_holder=params["payload"]["turn_lease_holder"])
+        if len(sent) == 1:
+            raise TimeoutError("worker_receipt_timeout")  # committed, answer lost
+        return {"count": result.count, "annotations": [a.as_wire() for a in result.annotations]}
+
+    scope = {"epoch": epoch, "execution_id": EXECUTION, "session_id": SESSION, "generation": 0}
+    client = RuntimeSessionStore(rpc, scope, tmp_path / "outbox")
+    assert client.append_messages_batch(SESSION, [{"role": "user", "content": "once"}]) == 1
+    assert sent == [1, 1]
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT count(*) FROM messages WHERE session_id=? AND content=?",
+                            (SESSION, "once")).fetchone()[0] == 1

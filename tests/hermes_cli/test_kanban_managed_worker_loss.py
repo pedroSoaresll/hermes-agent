@@ -69,7 +69,7 @@ class _Board:
         self, tid: str = "t_lost", *, worker_pid=None, record_worker_pid: bool = True,
         claim_expires_in: int = 900, heartbeat_age=None, owner: bool = True,
         admission=("terminal", "interrupted"), worker_lost=None, dead_seconds: int = 120,
-        owner_pid=None,
+        owner_pid=None, lost_cause=None,
     ) -> int:
         """A ``running`` card whose managed worker was lost."""
         worker_pid = _absent_pid() if worker_pid is None else int(worker_pid)
@@ -102,7 +102,8 @@ class _Board:
         if worker_lost:
             self.event(tid, run_id, "worker_lost",
                        {"reason": worker_lost, "claim_lock": lock, "run_id": run_id,
-                        "pid": worker_pid, "bound": False}, started + 24)
+                        "pid": worker_pid, "bound": False, **({"cause": lost_cause} if lost_cause else {})},
+                       started + 24)
         self.conn.commit()
         return run_id
 
@@ -306,3 +307,167 @@ def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):
     board.conn.commit()
     record_worker_loss(policy, "managed_worker_failed", pid=1234, bound=False)
     assert count() == 1
+
+
+# --- host-condition losses: requeued with backoff, never charged to the card ----------------------
+# A worker the owner answered too late (CPU steal) carries a fixed ``cause`` in its worker_lost note;
+# a host cause books the run but not ``consecutive_failures`` and spaces the retry (60 s * 2^n, cap
+# 30 min, 8 in a row then it counts again); a real failure ('other') still gives up at the limit.
+
+
+def _meta(board, run_id):
+    return json.loads(board.run(run_id)["metadata"])
+
+
+def test_a_host_condition_loss_is_not_charged_to_the_card(board):
+    run_id = board.running("t_host", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="managed_worker_failed", lost_cause="worker_receipt_timeout")
+    board.tick()
+    state = board.state("t_host")
+    assert state["consecutive_failures"] == 0
+    assert state["status"] == "ready"
+    run = board.run(run_id)
+    assert run["outcome"] == "crashed"
+    assert "worker_receipt_timeout" in run["metadata"]
+    assert not board.conn.execute("SELECT 1 FROM task_events WHERE kind='gave_up'").fetchone()
+
+
+def test_repeated_host_losses_never_give_up_and_back_off_exponentially(board):
+    backoffs = []
+    for _ in range(4):
+        run_id = board.running("t_loop", claim_expires_in=900, heartbeat_age=30,
+                               worker_lost="managed_worker_failed", lost_cause="owner_unavailable")
+        board.tick()
+        meta = _meta(board, run_id)
+        backoffs.append(meta["requeue_backoff_seconds"])
+        board.conn.execute("DELETE FROM tasks WHERE id='t_loop'")  # the next attempt re-seeds the card
+        board.conn.commit()
+    assert backoffs == [60, 120, 240, 480]
+
+
+def test_the_backoff_is_capped_and_the_ninth_consecutive_host_loss_counts(board):
+    run_id = board.running("t_cap", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="managed_worker_failed", lost_cause="timeout")
+    board.conn.execute(
+        "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at, metadata) "
+        "VALUES ('t_cap', 'fan', 'crashed', 'crashed', ?, ?, ?)",
+        (NOW - 300, NOW - 200, '{"host_requeue": 7, "requeue_backoff_seconds": 1800}'))
+    board.conn.commit()
+    board.tick()
+    meta = _meta(board, run_id)
+    assert meta["host_requeue"] == 8 and meta["requeue_backoff_seconds"] == 1800
+    assert board.state("t_cap")["consecutive_failures"] == 0
+
+    run_id = board.running("t_cap2", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="managed_worker_failed", lost_cause="timeout")
+    board.conn.execute(
+        "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at, metadata) "
+        "VALUES ('t_cap2', 'fan', 'crashed', 'crashed', ?, ?, ?)",
+        (NOW - 300, NOW - 200, '{"host_requeue": 8, "requeue_backoff_seconds": 1800}'))
+    board.conn.commit()
+    board.tick()
+    assert board.state("t_cap2")["consecutive_failures"] == 1  # the loop is bounded: it counts again
+
+
+def test_a_real_failure_still_counts_and_gives_up_at_the_limit(board):
+    board.running("t_code", claim_expires_in=900, heartbeat_age=30,
+                  worker_lost="managed_worker_failed", lost_cause="other")
+    board.conn.execute("UPDATE tasks SET consecutive_failures = ? WHERE id = 't_code'",
+                       (kbd.DEFAULT_FAILURE_LIMIT - 1,))
+    board.conn.commit()
+    board.tick()
+    assert board.state("t_code")["consecutive_failures"] == kbd.DEFAULT_FAILURE_LIMIT
+    assert board.state("t_code")["status"] == "blocked"
+    assert board.conn.execute("SELECT 1 FROM task_events WHERE kind='gave_up'").fetchone()
+
+
+def test_a_host_loss_at_the_edge_of_the_limit_does_not_give_up(board):
+    board.running("t_edge", claim_expires_in=900, heartbeat_age=30,
+                  worker_lost="managed_worker_failed", lost_cause="worker_receipt_timeout")
+    board.conn.execute("UPDATE tasks SET consecutive_failures = ? WHERE id = 't_edge'",
+                       (kbd.DEFAULT_FAILURE_LIMIT - 1,))
+    board.conn.commit()
+    board.tick()
+    assert board.state("t_edge")["status"] == "ready"
+    assert board.state("t_edge")["consecutive_failures"] == kbd.DEFAULT_FAILURE_LIMIT - 1
+    assert not board.conn.execute("SELECT 1 FROM task_events WHERE kind='gave_up'").fetchone()
+
+
+def test_a_burst_of_host_losses_in_one_tick_is_not_a_systemic_trip(board):
+    """Three identical error fingerprints in a tick trip the breaker at 1; a steal episode produces
+    exactly that, so host requeues must not feed the fingerprint count."""
+    for n in range(3):
+        board.running(f"t_burst{n}", claim_expires_in=900, heartbeat_age=30,
+                      worker_lost="managed_worker_failed", lost_cause="worker_receipt_timeout")
+    board.tick()
+    for n in range(3):
+        assert board.state(f"t_burst{n}")["status"] == "ready"
+        assert board.state(f"t_burst{n}")["consecutive_failures"] == 0
+
+
+def test_a_requeued_card_waits_out_its_backoff_before_it_is_spawned_again(board):
+    run_id = board.running("t_wait", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="managed_worker_failed", lost_cause="worker_receipt_timeout")
+    board.tick()
+    assert kbd.check_respawn_guard(board.conn, "t_wait") == "host_requeue_backoff"
+    board.conn.execute("UPDATE task_runs SET ended_at=ended_at-61 WHERE id=?", (run_id,))
+    board.conn.commit()
+    assert kbd.check_respawn_guard(board.conn, "t_wait") is None
+
+
+def test_the_owner_puts_the_cause_in_the_worker_lost_payload(board):
+    from types import SimpleNamespace
+    from gateway.session_kanban import record_worker_loss
+    run_id = board.running("t_payload", claim_expires_in=900, heartbeat_age=30)
+    policy = SimpleNamespace(kanban_json=json.dumps({
+        "task_id": "t_payload", "db": str(kb.kanban_db_path()), "run_id": run_id,
+        "claim_lock": board.state("t_payload")["claim_lock"], "board": None}))
+    record_worker_loss(policy, "managed_worker_failed", pid=1, bound=False, cause="worker_receipt_timeout")
+    row = board.conn.execute("SELECT payload FROM task_events WHERE kind='worker_lost'").fetchone()
+    assert json.loads(row[0])["cause"] == "worker_receipt_timeout"
+
+
+def test_the_ninth_host_loss_keeps_the_streak_so_the_tenth_counts_too(board):
+    """The charged run carries ``host_requeue`` (not incremented), so the streak is not reset by it."""
+    for tid in ("t_streak", "t_streak2"):
+        run_id = board.running(tid, claim_expires_in=900, heartbeat_age=30,
+                               worker_lost="managed_worker_failed", lost_cause="timeout")
+        board.conn.execute(
+            "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at, metadata) "
+            "VALUES (?, 'fan', 'crashed', 'crashed', ?, ?, ?)",
+            (tid, NOW - 300, NOW - 200, '{"host_requeue": 8, "requeue_backoff_seconds": 1800}'))
+        board.conn.commit()
+        board.tick()
+        assert _meta(board, run_id)["host_requeue"] == 8 and "requeue_backoff_seconds" not in _meta(board, run_id)
+        assert board.state(tid)["consecutive_failures"] == 1
+
+
+def test_an_unrelated_failure_is_charged_and_feeds_the_systemic_trip(board):
+    """``other`` is a code failure: three identical ones in a tick still trip the breaker at 1."""
+    for n in range(3):
+        board.running(f"t_code{n}", claim_expires_in=900, heartbeat_age=30,
+                      worker_lost="managed_worker_failed", lost_cause="other")
+    board.tick()
+    assert all(board.state(f"t_code{n}")["status"] == "blocked" for n in range(3))
+
+
+def test_a_stale_claim_reclaim_does_not_charge_a_host_loss(board):
+    """``release_stale_claims`` runs before the crash sweep and used to book ``reclaimed`` failures."""
+    run_id = board.running("t_stale_host", claim_expires_in=CLAIM_LAPSED, heartbeat_age=None,
+                           worker_lost="managed_worker_failed", lost_cause="worker_receipt_timeout")
+    board.tick()
+    assert board.run(run_id)["outcome"] == "reclaimed"
+    assert board.state("t_stale_host")["status"] == "ready"
+    assert board.state("t_stale_host")["consecutive_failures"] == 0
+    assert _meta(board, run_id)["requeue_backoff_seconds"] == 60
+    assert kbd.check_respawn_guard(board.conn, "t_stale_host") == "host_requeue_backoff"
+    assert "worker_receipt_timeout" in (board.state("t_stale_host")["last_failure_error"] or "") or \
+        "managed worker lost" in (board.state("t_stale_host")["last_failure_error"] or "")
+    assert not board.conn.execute("SELECT 1 FROM task_events WHERE kind='gave_up'").fetchone()
+
+
+def test_a_stale_claim_reclaim_still_charges_a_real_failure(board):
+    board.running("t_stale_code", claim_expires_in=CLAIM_LAPSED, heartbeat_age=None,
+                  worker_lost="managed_worker_failed", lost_cause="other")
+    board.tick()
+    assert board.state("t_stale_code")["consecutive_failures"] == 1

@@ -215,6 +215,97 @@ def reclaim_error(conn, task_id, claim_lock) -> str:
     return f"stale_lock={claim_lock}" + (f" [{note}]" if note else "")
 
 
+# A worker lost to the HOST (the owner answered its fixed budgets too late under CPU steal) says
+# nothing about the card: its run is booked but not charged to the breaker, and the next spawn waits
+# 60 s * 2^n (n = the card's consecutive host requeues so far), capped. The streak is bounded: past
+# HOST_REQUEUE_LIMIT in a row a card counts again, so a card that always trips the host still gives up.
+HOST_REQUEUE_LIMIT = 8
+HOST_REQUEUE_BASE_S = 60
+HOST_REQUEUE_CAP_S = 1800
+
+
+def _run_metadata(raw) -> dict:
+    try:
+        meta = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _host_streak(conn, task_id) -> int:
+    """The card's consecutive host requeues, read from its closed runs newest-first.
+
+    A clean exit (protocol violation) or a quota exit (rate limited) between two host losses is a
+    neutral run: it neither extends nor ends the streak. Reading only the newest run let an alternating
+    host-loss / clean-exit sequence restart the streak at 0 on every cycle, so the card requeued forever.
+    Any other closed run ends the streak. The scan is unbounded on purpose: a row cap would let a long
+    run of neutral runs reset the streak."""
+    rows = conn.execute("SELECT outcome, error, metadata FROM task_runs WHERE task_id=? AND ended_at IS NOT NULL "
+                        "ORDER BY ended_at DESC, id DESC", (task_id,)).fetchall()
+    for row in rows:
+        meta = _run_metadata(row["metadata"])
+        streak = meta.get("host_requeue")
+        if isinstance(streak, int) and streak > 0:
+            return streak
+        if (row["outcome"] or "") == "rate_limited" or _is_protocol_violation(row):
+            continue
+        return 0
+    return 0
+
+
+def _is_protocol_violation(row) -> bool:
+    """A run the dispatcher booked as a protocol violation: its ``protocol_violation`` metadata marker.
+
+    The marker is the durable record the dispatcher writes on the clean-exit path. The error text
+    is not used: a real crash can quote the phrase, and matching it would skip that crash as neutral.
+    """
+    marker = _run_metadata(row["metadata"]).get("protocol_violation")
+    return (row["outcome"] or "") == "crashed" and bool(marker)
+
+
+def host_requeue_payload(conn, task_id, lost=None) -> dict:
+    """Run metadata for a loss the owner attributes to the HOST, ``{}`` for any other loss.
+
+    A requeue carries ``requeue_backoff_seconds`` (the respawn guard waits it out) and an incremented
+    ``host_requeue`` streak. Once the streak is at the limit the loss is charged like any crash, but
+    its run still carries ``host_requeue`` (unchanged), so the next one is charged too until a run that
+    is not a host loss resets it."""
+    from agent.managed_worker import HOST_CONDITION_CAUSES
+    lost = _latest_run_event(conn, task_id, "worker_lost") if lost is None else lost
+    cause = lost.get("cause")
+    if cause not in HOST_CONDITION_CAUSES:
+        return {}
+    prior = _host_streak(conn, task_id)
+    if prior >= HOST_REQUEUE_LIMIT:
+        return {"host_requeue": prior, "cause": cause}
+    return {"host_requeue": prior + 1, "cause": cause,
+            "requeue_backoff_seconds": min(HOST_REQUEUE_BASE_S * 2 ** prior, HOST_REQUEUE_CAP_S)}
+
+
+def stamp_host_requeue_error(conn, task_id, error) -> None:
+    """``last_failure_error`` for a host requeue that never reaches ``_record_task_failure`` (which stamps it)."""
+    from hermes_cli import kanban_db as kb
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?", (error[:500], task_id))
+
+
+def mark_host_requeue(conn, task_id, lost, dead) -> None:
+    """Fold ``host_requeue_payload`` into ``dead``; it is not charged to the breaker when it requeues."""
+    payload = {} if dead.rate_limited or dead.terminal_provider else host_requeue_payload(conn, task_id, lost)
+    dead.event_payload.update(payload)
+    dead.host_requeue = "requeue_backoff_seconds" in payload
+
+
+def host_requeue_cooling(latest_run, now) -> bool:
+    """True while ``latest_run`` (the card's newest ended run) is a host requeue still inside its backoff."""
+    if latest_run is None or latest_run["outcome"] not in ("crashed", "reclaimed"):
+        return False
+    from hermes_cli import kanban_db as kb
+    backoff = _run_metadata(latest_run["metadata"]).get("requeue_backoff_seconds")
+    ended = kb._to_epoch(latest_run["ended_at"])
+    return isinstance(backoff, int) and ended is not None and now - ended < backoff
+
+
 def apply_attempt_note(conn, task_id, pid, dead) -> None:
     """Fold the owner's own record of how the attempt ended into ONE dead worker's booking.
 
@@ -230,6 +321,7 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     dead.event_payload["attempt_note"] = note
     if lost:
         dead.event_payload["worker_lost"] = lost
+        mark_host_requeue(conn, task_id, lost, dead)
         if dead.protocol_violation:
             from hermes_cli.kanban_db_dispatch import _PROTOCOL_VIOLATION_ERROR
             dead.protocol_violation = False

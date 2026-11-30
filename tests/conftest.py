@@ -471,6 +471,8 @@ def _neutralize_kanban_memory_guard(request, monkeypatch):
     except Exception:
         return
     monkeypatch.setattr(_kbd_mod, "_system_memory_sample", dict, raising=False)
+    # Same for the CPU-pressure guard: a loaded CI runner must not make dispatch tests spawn nothing.
+    monkeypatch.setattr("gateway.lifecycle_ledger.sample_cpu_pressure", lambda root=None: None, raising=False)
 
 
 @pytest.fixture(autouse=True)
