@@ -344,6 +344,7 @@ def test_group_stop_rechecks_worker_alive_before_the_first_term(board, tmp_path,
         )
         assert sent == [], "a leader that is no longer ours must not be signalled"
         assert report["signals"] == [], report
+        assert "refused" not in report, report
         assert leader.poll() is None
     finally:
         _cleanup(leader)
@@ -475,8 +476,10 @@ def _spawn_group_with_member(tmp_path: Path):
 
 def _orphaned_group_member(tmp_path: Path):
     """A group whose leader exits on its own while a member keeps running. The leader is reaped by
-    this test; the member is the only occupant. Returns ``(leader_pgid, member_pid)``. A group KILL
-    would reach the member too, so the leader exits normally instead of being signalled."""
+    this test; the member is the only occupant. Returns ``(leader, member_pid, member_fingerprint)``.
+    The fingerprint is read while the member is alive, so a later cleanup can prove the pid is still
+    this member before it signals (a pid reused after the member exits is never signalled). A group
+    KILL would reach the member too, so the leader exits normally instead of being signalled."""
     marker = tmp_path / "member.pid"
     code = (
         "import subprocess, sys\n"
@@ -492,39 +495,43 @@ def _orphaned_group_member(tmp_path: Path):
         start_new_session=True,
     )
     leader.wait(timeout=10)
-    return leader, _wait_for(marker)
+    member_pid = _wait_for(marker)
+    member_fingerprint = kbd._process_fingerprint(member_pid)
+    assert member_fingerprint is not None, "fingerprint must be readable for a live member"
+    return leader, member_pid, member_fingerprint
 
 
 @pytest.mark.live_system_guard_bypass  # orphaned member reparented out of the test subtree (see module doc)
 def test_group_probe_is_occupied_while_a_member_runs_after_the_leader_exits(tmp_path):
     """Review F3/F1: a group whose leader exited but whose member still runs is occupied. The leader's
     identity alone never decides the group is empty."""
-    leader, member_pid = _orphaned_group_member(tmp_path)
+    leader, member_pid, member_fp = _orphaned_group_member(tmp_path)
     try:
         assert kbd._pid_alive(member_pid) is True
         assert kbd._group_has_members(leader.pid) is True
     finally:
-        _cleanup_pid(member_pid)
+        _cleanup_pid(member_pid, member_fp)
 
 
 @pytest.mark.live_system_guard_bypass  # orphaned member reparented out of the test subtree (see module doc)
 def test_group_probe_is_empty_once_every_member_is_gone(tmp_path):
     """The probe reports empty only when no member is left (no false 'empty' for a live member)."""
-    leader, member_pid = _orphaned_group_member(tmp_path)
+    leader, member_pid, member_fp = _orphaned_group_member(tmp_path)
     try:
-        _cleanup_pid(member_pid)
+        _cleanup_pid(member_pid, member_fp)
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline and kbd._pid_alive(member_pid):
             time.sleep(0.05)
         assert kbd._group_has_members(leader.pid) is False
     finally:
-        _cleanup_pid(member_pid)
+        _cleanup_pid(member_pid, member_fp)
 
 
-def _cleanup_pid(pid: int) -> None:
-    """Stop one process this test started (the orphaned member), and only that process. A member
-    that already exited may have had its number reused, so it is signalled only while still alive."""
-    if not kb._pid_alive(pid):
+def _cleanup_pid(pid: int, fingerprint: str) -> None:
+    """Stop one process this test started (the orphaned member), and only that process. The pid is
+    signalled only while it is still alive AND still the fingerprinted member: a pid reused after the
+    member exits is a stranger, and is never signalled."""
+    if not kb._pid_alive(pid) or kbd._process_fingerprint(pid) != fingerprint:
         return
     try:
         os.kill(

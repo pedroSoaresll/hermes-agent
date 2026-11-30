@@ -291,8 +291,8 @@ class _KanbanDispatcher:
         try:
             with _kbc().connect_closing(board=slug) as conn:
                 return _kb.is_loop_held(conn, tid)
-        except (sqlite3.Error, OSError) as exc:
-            logger.warning("kanban auto-decompose: loop-hold read failed for %s on %s (%s); held this tick", tid, slug, exc)
+        except Exception as exc:  # health: allow BLE001 -- per-card isolation: a failed read must not abort the tick for every other card; this card is held for the tick
+            logger.warning("kanban auto-decompose: loop-hold read failed for %s on %s (%s); held this tick", tid, slug, exc, exc_info=True)
             return True
 
     @staticmethod
