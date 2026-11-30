@@ -685,6 +685,12 @@ def stop_run_process_group(
     # group it signals; production uses os.killpg.
     group_kill = group_signal_fn or (lambda g, s: os.killpg(g, s))  # windows-footgun: ok — POSIX path, returned above
     for sig_name, sig in (("SIGTERM", signal.SIGTERM), ("SIGKILL", getattr(signal, "SIGKILL", signal.SIGTERM))):
+        if sig_name == "SIGTERM":
+            # The group is identified above (_group_of_leader), but the leader may exit or its number
+            # be recycled before the first TERM. Re-verify immediately before the signal: the leader
+            # must still be ours and must still lead this group. Otherwise nothing is signalled.
+            if not _worker_alive(pid, started_at) or _group_of_leader(pid) != pgid:
+                break
         if sig_name == "SIGKILL":
             # KILL only the still-live group, re-verified just before the signal: the leader must
             # still be ours (identity) and the group must still exist.

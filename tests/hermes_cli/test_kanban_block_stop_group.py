@@ -199,16 +199,16 @@ def test_group_stop_refuses_the_dispatcher_own_group(board, tmp_path):
         },
         run_id=run_id,
     )
-    sent = []
+    group_sent = []
     report = kbd.stop_run_process_group(
         conn,
         tid,
         run_id,
         reason="block",
-        signal_fn=lambda pid, sig: sent.append((pid, sig)),
+        group_signal_fn=lambda pgid, sig: group_sent.append((pgid, sig)),
     )
-    assert sent == [], "the dispatcher's own process must never be signalled"
-    assert report["refused"] == "not_own_group_leader" or report["signals"] == []
+    assert group_sent == [], "the dispatcher's own group must never be signalled"
+    assert report["refused"] == "not_own_group_leader"
     assert report["group_empty"] is False
 
 
@@ -233,17 +233,66 @@ def test_group_stop_refuses_an_unverified_or_recycled_bound_pid(board, tmp_path)
             },  # a fingerprint that cannot match this process
             run_id=run_id,
         )
+        group_sent = []
+        report = kbd.stop_run_process_group(
+            conn,
+            tid,
+            run_id,
+            reason="block",
+            group_signal_fn=lambda pgid, sig: group_sent.append((pgid, sig)),
+        )
+        assert group_sent == [], "a recycled bound pid's group is never signalled"
+        assert leader.poll() is None
+        assert report["signals"] == []
+    finally:
+        _cleanup(leader)
+
+
+def test_group_stop_rechecks_identity_before_the_first_term(board, tmp_path, monkeypatch):
+    """The first TERM is preceded by a fresh identity check. Here the leader passes the probe that
+    picks the group, then stops leading it before the signal. The recheck must refuse: nothing is
+    signalled, and the report carries no TERM."""
+    marker = tmp_path / "member.pid"
+    leader = _group_leader_with_child(str(marker))
+    _wait_for(marker)
+    try:
+        conn = board
+        tid = kb.create_task(conn, title="recheck before term", assignee="coder")
+        kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        run_id = kb._current_run_id(conn, tid)
+        started_at = kbd._process_fingerprint(leader.pid)
+        kb._append_event(
+            conn,
+            tid,
+            "worker_bound",
+            {
+                "pid": leader.pid,
+                "claim_lock": kb.get_task(conn, tid).claim_lock,
+                "started_at": started_at,
+            },
+            run_id=run_id,
+        )
+        real = kbd._group_of_leader
+        calls = []
+
+        def leader_then_lost(pid):
+            # The first call (the probe that picks the group) sees the leader; every later call
+            # (the recheck before TERM) sees it as no longer a group leader.
+            calls.append(pid)
+            return real(pid) if len(calls) == 1 else None
+
+        monkeypatch.setattr(kbd, "_group_of_leader", leader_then_lost)
         sent = []
         report = kbd.stop_run_process_group(
             conn,
             tid,
             run_id,
             reason="block",
-            signal_fn=lambda pid, sig: sent.append((pid, sig)),
+            group_signal_fn=lambda pgid, sig: sent.append((pgid, sig)),
         )
-        assert sent == [], "a recycled bound pid is never signalled"
+        assert sent == [], "the recheck before the first TERM must refuse the signal"
+        assert report["signals"] == [], report
         assert leader.poll() is None
-        assert report["signals"] == []
     finally:
         _cleanup(leader)
 
