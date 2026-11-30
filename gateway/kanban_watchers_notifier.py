@@ -74,7 +74,7 @@ def diagnostic_event(ev) -> bool:
 # unattended gate where a false drop means silent work pileup.
 MAX_SEND_FAILURES = 12
 
-_LOCAL_PATH_RE = re.compile(r"(?<![\w:/])(?:/(?:Users|home|private|tmp|var|etc|workspace)/[^\s,;]+|" r"[A-Za-z]:\\[^\s,;]+)")
+from gateway.path_scrub import LOCAL_PATH_RE as _LOCAL_PATH_RE
 
 
 def _safe_review_reason(value: Any, limit: int = 160) -> str:

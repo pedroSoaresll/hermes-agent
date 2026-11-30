@@ -2083,6 +2083,19 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 return self._truthy_config(value)
         return False
 
+    def native_task_cards_todo_plan_enabled(self) -> bool:
+        """Return whether the task card renders the agent's todo plan (needs native task cards)."""
+        if not self.native_task_cards_enabled():
+            return False
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        streaming = extra.get("streaming")
+        progress = streaming.get("progress") if isinstance(streaming, dict) else None
+        for scope in (extra, progress if isinstance(progress, dict) else {}):
+            value = scope.get("native_task_cards_todo_plan", scope.get("nativeTaskCardsTodoPlan"))
+            if value is not None:
+                return self._truthy_config(value)
+        return False
+
     def _native_task_card_key(
         self, chat_id: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]]
     ) -> Optional[tuple[str, str, str]]:

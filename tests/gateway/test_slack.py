@@ -5763,3 +5763,22 @@ class TestNonConversationalSubtypeAllowlist:
         for event in events:
             accepted = await adapter._prefilter_inbound(event, None)
             assert accepted is not None and accepted[0]["channel"] == "C_FREE", event.get("subtype")
+
+
+class TestNativeTaskCardsTodoPlanFlag:
+    def test_default_is_off(self, adapter):
+        adapter.config.extra = {"native_task_cards": True}
+        assert adapter.native_task_cards_todo_plan_enabled() is False
+
+    def test_on_when_set_with_cards(self, adapter):
+        adapter.config.extra = {"native_task_cards": True, "native_task_cards_todo_plan": "true"}
+        assert adapter.native_task_cards_todo_plan_enabled() is True
+
+    def test_off_when_cards_off(self, adapter):
+        adapter.config.extra = {"native_task_cards_todo_plan": True}
+        assert adapter.native_task_cards_todo_plan_enabled() is False
+
+    def test_nested_progress_scope(self, adapter):
+        adapter.config.extra = {"native_task_cards": True,
+            "streaming": {"progress": {"native_task_cards_todo_plan": True}}}
+        assert adapter.native_task_cards_todo_plan_enabled() is True

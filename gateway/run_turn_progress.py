@@ -629,6 +629,24 @@ class GatewayTurnProgressMixin:
         # Snapshot of the last published state; None until the first publish (declared, not dynamic).
         published_snapshot: Optional[tuple] = None
         anonymous_seq: int = 0
+        # Todo-plan mode (``native_task_cards_todo_plan``): the gate is fixed when the state is built.
+        todo_plan: bool = False
+        plan_mode: bool = False
+        plan_title: Optional[str] = None
+        plan_revision: int = -1
+
+        @staticmethod
+        def _plan_label(text: Any) -> str:
+            """A todo item as a shared-card label: no commands, URLs, secrets or local paths, 60 chars.
+            ``force=True``: ``security.redact_secrets: false`` must not disable redaction here."""
+            from agent.redact import redact_sensitive_text
+            from gateway.path_scrub import scrub_local_paths
+
+            value = re.sub(r"`[^`]*`", "", str(text or ""))
+            value = re.sub(r"https?://\S+", "", value)
+            value = redact_sensitive_text(value, force=True, redact_url_credentials=True)
+            value = re.sub(r"\s+", " ", scrub_local_paths(value)).strip()
+            return value if len(value) <= 60 else value[:57].rstrip() + "..."
 
         @staticmethod
         def _compact(value: Any, limit: int = 120) -> str:
@@ -640,7 +658,7 @@ class GatewayTurnProgressMixin:
 
         def snapshot(self) -> tuple:
             """Comparable state of the visible card: changed means a publish is owed."""
-            return tuple(
+            return (self.plan_title,) + tuple(
                 (t["id"], t["title"], t["status"]) for t in self.visible_tasks()
             )
 
@@ -664,7 +682,7 @@ class GatewayTurnProgressMixin:
                 )
                 for task in self.visible_tasks()
             ]
-            return t("gateway.progress.task_card_title") + "\n" + "\n".join(lines)
+            return (self.plan_title or t("gateway.progress.task_card_title")) + "\n" + "\n".join(lines)
 
         def _upsert(self, call_id: str, title: str) -> dict[str, str]:
             if call_id not in self.tasks:
@@ -684,9 +702,60 @@ class GatewayTurnProgressMixin:
             verb = get_tool_verb(tool_name)
             return self._compact(verb or tool_name, 60)
 
+        def _apply_todo_update(self, raw: dict) -> bool:
+            if not self.todo_plan:
+                return False
+            try:
+                revision = int(raw.get("revision", 0))
+            except (TypeError, ValueError):
+                revision = 0
+            if revision < self.plan_revision:
+                return False  # stale (for example a compaction re-injection)
+            self.plan_revision = revision
+            todos = raw.get("todos")
+            items = [
+                i for i in (todos if isinstance(todos, list) else [])
+                if isinstance(i, dict) and not i.get("parent")
+            ]
+            if not items:
+                # Cleared plan: leave plan mode; the next tool events render verb rows again.
+                self.plan_mode = False
+                self.plan_title = None
+                self.tasks.clear()
+                self.task_order.clear()
+                return False
+            # The Slack task_update chunk only accepts in_progress/complete/error (adapter coerces
+            # anything else to in_progress), so a not-yet-started todo maps to in_progress by design.
+            status_map = {
+                "pending": "in_progress",
+                "in_progress": "in_progress",
+                "completed": "complete",
+                "cancelled": "error",
+            }
+            self.plan_mode = True
+            self.tasks.clear()
+            self.task_order.clear()
+            for index, item in enumerate(items):
+                row_id = f"todo:{item.get('id', index)}"
+                self.task_order.append(row_id)
+                self.tasks[row_id] = {
+                    "id": row_id,
+                    "title": self._plan_label(item.get("content")),
+                    "status": status_map.get(str(item.get("status")), "in_progress"),
+                }
+            current = [i for i in items if i.get("status") == "in_progress"]
+            done = [i for i in items if i.get("status") == "completed"]
+            pick = current[-1] if current else (done[-1] if done else None)
+            self.plan_title = self._plan_label(pick.get("content")) if pick else None
+            return self.snapshot() != self.published_snapshot
+
         def apply_event(self, raw: Any) -> bool:
             event_type = raw.get("type") if isinstance(raw, dict) else None
+            if event_type == "todo.updated":
+                return self._apply_todo_update(raw)
             if event_type not in {"tool.started", "tool.completed"}:
+                return False
+            if self.plan_mode:
                 return False
             call_id = str(raw.get("tool_call_id") or "")
             if not call_id:
@@ -771,7 +840,7 @@ class GatewayTurnProgressMixin:
             send_kwargs = dict(
                 chat_id=ctx.source.chat_id,
                 tasks=st.visible_tasks(),
-                title=t("gateway.progress.task_card_title"),
+                title=st.plan_title or t("gateway.progress.task_card_title"),
                 reply_to=ctx._progress_reply_to,
                 metadata=ctx._progress_metadata,
                 fallback_text=st.fallback_text(),
@@ -917,7 +986,10 @@ class GatewayTurnProgressMixin:
         See #29483.
         """
         ctx = self._ctx
-        st = self._TaskCardState(adapter)
+        todo_plan_gate = getattr(adapter, "native_task_cards_todo_plan_enabled", None)
+        st = self._TaskCardState(
+            adapter, todo_plan=bool(callable(todo_plan_gate) and todo_plan_gate())
+        )
         try:
             while ctx._run_still_current():
                 try:
@@ -1523,6 +1595,11 @@ class GatewayTurnProgressMixin:
                 "is_error": bool(is_error),
             }
         )
+        from gateway import local_viewer_events
+
+        todo = local_viewer_events.todo_state(name, result)
+        if todo is not None:
+            self._ctx.progress_queue.put({"type": "todo.updated", **todo})
 
     def combined_tool_start_callback(self, call_id, tool_name, args):
         """Compose the voice ack + native task-card start consumers."""
