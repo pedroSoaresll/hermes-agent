@@ -291,8 +291,8 @@ class _KanbanDispatcher:
         try:
             with _kbc().connect_closing(board=slug) as conn:
                 return _kb.is_loop_held(conn, tid)
-        except Exception as exc:
-            logger.debug("kanban auto-decompose: loop-hold read failed for %s on %s (%s)", tid, slug, exc)
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("kanban auto-decompose: loop-hold read failed for %s on %s (%s); held this tick", tid, slug, exc)
             return True
 
     @staticmethod

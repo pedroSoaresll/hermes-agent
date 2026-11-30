@@ -933,7 +933,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         try:
             group = stop_run_process_group(conn, tid, _kb._current_run_id(conn, tid), reason="timeout",
                                            expected_started_at=started_at)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- per-task isolation: one failed group stop must not abort the timeout sweep; logged with traceback, pid kept for retry
             _kb._log.warning("kanban: task %s group stop failed on timeout; pid kept for retry",
                              tid, exc_info=True)
             continue

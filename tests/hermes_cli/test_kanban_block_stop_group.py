@@ -292,6 +292,58 @@ def test_group_stop_rechecks_identity_before_the_first_term(board, tmp_path, mon
         )
         assert sent == [], "the recheck before the first TERM must refuse the signal"
         assert report["signals"] == [], report
+        # The probe passed (the group was picked), so no probe refusal exists; the recheck alone stopped
+        # the TERM. A probe refusal would set refused to "not_own_group_leader" instead.
+        assert "refused" not in report, report
+        assert leader.poll() is None
+    finally:
+        _cleanup(leader)
+
+
+def test_group_stop_rechecks_worker_alive_before_the_first_term(board, tmp_path, monkeypatch):
+    """The pre-TERM recheck has two clauses. This drives the liveness clause alone: the leader still
+    leads its group, but the identity check (_worker_alive) fails at the recheck. Nothing is
+    signalled."""
+    marker = tmp_path / "member.pid"
+    leader = _group_leader_with_child(str(marker))
+    _wait_for(marker)
+    try:
+        conn = board
+        tid = kb.create_task(conn, title="recheck liveness before term", assignee="coder")
+        kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        run_id = kb._current_run_id(conn, tid)
+        started_at = kbd._process_fingerprint(leader.pid)
+        kb._append_event(
+            conn,
+            tid,
+            "worker_bound",
+            {
+                "pid": leader.pid,
+                "claim_lock": kb.get_task(conn, tid).claim_lock,
+                "started_at": started_at,
+            },
+            run_id=run_id,
+        )
+        real_alive = kbd._worker_alive
+        alive_calls = []
+
+        def alive_then_gone(pid, fingerprint):
+            # Every call sees the leader as ours while it is probed to pick the group; the recheck
+            # that follows the group probe sees it gone. Only the liveness clause can refuse.
+            alive_calls.append(pid)
+            return real_alive(pid, fingerprint) if len(alive_calls) == 1 else False
+
+        monkeypatch.setattr(kbd, "_worker_alive", alive_then_gone)
+        sent = []
+        report = kbd.stop_run_process_group(
+            conn,
+            tid,
+            run_id,
+            reason="block",
+            group_signal_fn=lambda pgid, sig: sent.append((pgid, sig)),
+        )
+        assert sent == [], "a leader that is no longer ours must not be signalled"
+        assert report["signals"] == [], report
         assert leader.poll() is None
     finally:
         _cleanup(leader)
@@ -470,7 +522,10 @@ def test_group_probe_is_empty_once_every_member_is_gone(tmp_path):
 
 
 def _cleanup_pid(pid: int) -> None:
-    """Stop one process this test started (the orphaned member), and only that process."""
+    """Stop one process this test started (the orphaned member), and only that process. A member
+    that already exited may have had its number reused, so it is signalled only while still alive."""
+    if not kb._pid_alive(pid):
+        return
     try:
         os.kill(
             pid, 9
