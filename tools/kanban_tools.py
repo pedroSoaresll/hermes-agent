@@ -1147,6 +1147,7 @@ def _handle_create(args: dict, **kw) -> str:
         if project_id is None and workspace_kind is None and workspace_path is None:
             if self_task is not None and self_task.project_id:
                 project_id, project_source_task_id = self_task.project_id, self_task.id
+        reuse: list = []
         new_tid = kb.create_task(
             conn, title=_redact(str(title).strip()), body=_redact_opt(args.get("body")),
             assignee=str(assignee),
@@ -1164,11 +1165,18 @@ def _handle_create(args: dict, **kw) -> str:
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
             initial_status=str(args.get("initial_status") or "running"),
-            created_by=_persisted_identity(), session_id=session_id)
+            created_by=_persisted_identity(), session_id=session_id,
+            on_reuse=lambda tid, reason: reuse.append((tid, reason)))
         landed = _fields(kb.get_task(conn, new_tid), _CREATED_FIELDS)
         wait = [e for e in kb.list_events(conn, new_tid) if e.kind == "dependency_wait"]
         gate = {"gated": True, "gated_by": wait[-1].payload["parent"]} if wait else {"gated": False}
-        return _ok(task_id=new_tid, **landed, **gate,
+        reason = reuse[-1][1] if reuse else None
+        if reason == "absorbed":
+            # An alert re-fire folded into an existing card: the creating route session
+            # already holds that card's subscription, so a second would double every notice.
+            return _ok(task_id=new_tid, **landed, **gate, created=False,
+                       absorbed_into=new_tid, subscribed=False)
+        return _ok(task_id=new_tid, **landed, **gate, created=reason is None,
                    subscribed=_maybe_auto_subscribe(conn, new_tid))
 
 
