@@ -198,3 +198,21 @@ def test_cancelled_item_renders_as_error_row():
         {"id": "2", "content": "Try B", "status": "in_progress"},
     ])])
     assert calls[-1][2] == ["error", "in_progress"]
+
+
+def test_todo_tool_completion_queues_todo_updated():
+    runner = _Runner(_Ctx([]))
+    runner._native_card_gate = lambda: True
+    result = json.dumps({
+        "todos": [{"id": "1", "content": "Plan", "status": "in_progress"}],
+        "revision": 3,
+    })
+    runner.native_tool_complete_callback("c1", "todo", {}, result)
+    first, second = runner._ctx.progress_queue.get_nowait(), runner._ctx.progress_queue.get_nowait()
+    assert first["type"] == "tool.completed"
+    assert second["type"] == "todo.updated"
+    assert second["revision"] == 3
+    assert [i["content"] for i in second["todos"]] == ["Plan"]
+    runner.native_tool_complete_callback("c2", "terminal", {}, "ok")
+    assert runner._ctx.progress_queue.get_nowait()["type"] == "tool.completed"
+    assert runner._ctx.progress_queue.empty()

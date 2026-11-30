@@ -1593,6 +1593,11 @@ class GatewayTurnProgressMixin:
                 "is_error": bool(is_error),
             }
         )
+        from gateway import local_viewer_events
+
+        todo = local_viewer_events.todo_state(name, result)
+        if todo is not None:
+            self._ctx.progress_queue.put({"type": "todo.updated", **todo})
 
     def combined_tool_start_callback(self, call_id, tool_name, args):
         """Compose the voice ack + native task-card start consumers."""
