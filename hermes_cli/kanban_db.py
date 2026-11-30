@@ -2003,6 +2003,25 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     return bool(trip) and bool(_json_dict(trip["payload"]).get("sticky"))
 
 
+def is_loop_held(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when a triage card was routed to triage by the block-loop breaker and is still there.
+
+    The breaker sets ``block_recurrences`` to ``BLOCK_RECURRENCE_LIMIT`` on the same route that parks
+    the card in triage. Only a human ``specify``/``decompose`` leaves triage, and only ``complete``
+    clears the counter, so the hold lasts exactly as long as the reason stands. The automatic
+    decomposer must not re-process such a card: on 2026-11-29 it moved a held alert card back to
+    ``ready`` (t_4982a09e, 11:38Z and 11:51Z).
+    """
+    row = conn.execute(
+        "SELECT status, block_recurrences FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    return (
+        row is not None
+        and row["status"] == "triage"
+        and int(row["block_recurrences"] or 0) >= BLOCK_RECURRENCE_LIMIT
+    )
+
+
 def _latest_event(
     conn: sqlite3.Connection, task_id: str, kind: str, run_id: Optional[int] = None,
 ) -> Optional[sqlite3.Row]:
