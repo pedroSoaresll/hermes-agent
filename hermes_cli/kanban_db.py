@@ -27,7 +27,7 @@ import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from toolsets import get_toolset_names
@@ -1168,6 +1168,7 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    on_reuse: Optional[Callable[[str, str], None]] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1181,6 +1182,9 @@ def create_task(
     dependency edges; an explicit ``session_id`` still wins.
     ``project_source_task_id``: cross-profile fallback when ``project_id`` is not
     in the active profile's projects.db — see ``_resolve_project_link``.
+    ``on_reuse(task_id, reason)``: called when an existing card is returned and nothing
+    is created — reason ``"absorbed"`` (alert re-fire folded into a card) or
+    ``"idempotent"`` (non-alert key repeat). Never called for a fresh insert.
     ``workspace_kind=None`` (omitted) inherits a project-scoped board's project;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
@@ -1223,14 +1227,22 @@ def create_task(
     skills_list = _normalize_task_skills(skills)
 
     # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
-    # race may insert twice, the next lookup stabilises on the newest.
-    if idempotency_key:
+    # race may insert twice, the next lookup stabilises on the newest. Alert keys
+    # never take this path, parseable body or not: a repeat of an alert key is
+    # decided by the fingerprint rule below, under the write lock (absorb into an
+    # open card, else a card done within 24 h; archived never), so a stale card
+    # cannot be returned silently.
+    is_alert_key = bool(idempotency_key) and idempotency_key.startswith(_ALERT_KEY_PREFIX)
+    alert_fingerprint = _alert_fingerprint(body) if is_alert_key else None
+    if idempotency_key and not is_alert_key:
         row = conn.execute(
             "SELECT id FROM tasks WHERE idempotency_key = ? "
             "AND status != 'archived' "
             "ORDER BY created_at DESC LIMIT 1", (idempotency_key,),
         ).fetchone()
         if row:
+            if on_reuse is not None:
+                on_reuse(row["id"], "idempotent")
             return row["id"]
 
     now = int(time.time())
@@ -1249,6 +1261,16 @@ def create_task(
             # allow_nested: graph builders compose create_task under one outer
             # commit so the dispatcher never sees a half-built graph.
             with write_txn(conn, allow_nested=True):
+                if alert_fingerprint:
+                    absorb_id = _alert_absorb_target(conn, alert_fingerprint)
+                    if absorb_id:
+                        _record_alert_refire(conn, absorb_id, alert_fingerprint, body, created_by)
+                        if on_reuse is not None:
+                            on_reuse(absorb_id, "absorbed")
+                        return absorb_id
+                    pointer_id = _alert_pointer_target(conn, alert_fingerprint)
+                else:
+                    pointer_id = None
                 task_status, tenant = initial_task_state(conn, parents, initial_status, triage, tenant)
                 # Project worktree: fresh dir under the repo + deterministic
                 # branch, instead of the random ``wt/<id>`` worker fallback.
@@ -1323,11 +1345,171 @@ def create_task(
                 # ACK-edge: the originating channel hears a child BLOCK, not just the fan-in.
                 inherit_creator_origin(conn, task_id, creator_task_id, created_at=now)
                 _inherit_notify_subs(conn, task_id, parents, created_at=now)
+                if pointer_id:
+                    add_comment(
+                        conn, pointer_id, created_by or "alertmanager-intake",
+                        f"Alert re-fired: fingerprint {alert_fingerprint}. No open card could take this "
+                        f"re-fire, so a new card was created: {task_id}.",
+                    )
             return task_id
         except sqlite3.IntegrityError:
             if attempt == 1:
                 raise
     raise RuntimeError("unreachable")
+
+
+_ALERT_KEY_PREFIX = "alert:"
+_ALERT_DATA_OPEN = "<<<DATA"
+_ALERT_DATA_CLOSE = "DATA>>>"
+_ALERT_FINGERPRINT_LINE = re.compile(r"fingerprint: ([0-9a-f]{16})")
+_ALERT_STARTS_AT_LINE = re.compile(r"startsAt: (\S+)")
+
+
+def _alert_data_lines(body: Optional[str]) -> Optional[list[str]]:
+    """Lines inside the single ``<<<DATA`` / ``DATA>>>`` block of an alert body, or None."""
+    if not body:
+        return None
+    lines = body.split("\n")
+    if lines.count(_ALERT_DATA_OPEN) != 1 or lines.count(_ALERT_DATA_CLOSE) != 1:
+        return None
+    start = lines.index(_ALERT_DATA_OPEN)
+    end = lines.index(_ALERT_DATA_CLOSE)
+    return lines[start + 1:end] if start < end else None
+
+
+def _alert_fingerprint(body: Optional[str]) -> Optional[str]:
+    """The alert fingerprint from an intake body, parsed strictly; None if absent or ambiguous."""
+    data = _alert_data_lines(body)
+    if data is None:
+        return None
+    found = [m.group(1) for line in data for m in [_ALERT_FINGERPRINT_LINE.fullmatch(line)] if m]
+    return found[0] if len(found) == 1 else None
+
+
+def _alert_starts_at(body: Optional[str]) -> Optional[str]:
+    data = _alert_data_lines(body) or []
+    found = [m.group(1) for line in data for m in [_ALERT_STARTS_AT_LINE.fullmatch(line)] if m]
+    return found[0] if len(found) == 1 else None
+
+
+def _alert_open_cards_for_fingerprint(conn: sqlite3.Connection, fingerprint: str) -> list[sqlite3.Row]:
+    """Open alert cards for this fingerprint, newest first (rowid breaks a same-second tie).
+
+    Open means not done and not archived, in any status. The SQL LIKE only narrows
+    the rows; the strict parse decides the match.
+    """
+    rows = conn.execute(
+        "SELECT rowid AS seq, id, body, status, assignee, created_at FROM tasks "
+        "WHERE idempotency_key LIKE ? AND status NOT IN ('done', 'archived') "
+        "AND body LIKE ? ORDER BY created_at DESC, rowid DESC",
+        (_ALERT_KEY_PREFIX + "%", f"%fingerprint: {fingerprint}%"),
+    ).fetchall()
+    return [row for row in rows if _alert_fingerprint(row["body"]) == fingerprint]
+
+
+# A blocked, triage, review or scheduled card absorbs a re-fire only while its
+# ``created_at`` is younger than this; a done card only while its ``completed_at`` is.
+# Module constant, not a config key.
+_ALERT_ABSORB_MAX_AGE_SECONDS = 86400
+# Statuses a re-fire may fold into. ``done`` is a separate fallback and ``archived``
+# never absorbs.
+_ALERT_ABSORB_STATUSES = frozenset(
+    {"running", "ready", "todo", "blocked", "triage", "review", "scheduled"}
+)
+
+
+def _alert_recent_done_cards_for_fingerprint(
+    conn: sqlite3.Connection, fingerprint: str
+) -> list[sqlite3.Row]:
+    """Done alert cards for this fingerprint, most recently completed first.
+
+    The SQL LIKE only narrows the rows; the strict parse decides the match.
+    """
+    rows = conn.execute(
+        "SELECT rowid AS seq, id, body, status, completed_at FROM tasks "
+        "WHERE idempotency_key LIKE ? AND status = 'done' "
+        "AND body LIKE ? ORDER BY completed_at DESC, rowid DESC",
+        (_ALERT_KEY_PREFIX + "%", f"%fingerprint: {fingerprint}%"),
+    ).fetchall()
+    return [row for row in rows if _alert_fingerprint(row["body"]) == fingerprint]
+
+
+def _alert_within_absorb_window(epoch_value: Any, now: int) -> bool:
+    """True when the timestamp is readable and strictly under the absorb bound."""
+    epoch = _to_epoch(epoch_value)
+    return epoch is not None and now - epoch < _ALERT_ABSORB_MAX_AGE_SECONDS
+
+
+def _alert_assignee_claimable(assignee: Optional[str]) -> bool:
+    """True only when the dispatcher would claim this assignee.
+
+    Fail closed: the dispatcher's predicate returns None when profiles cannot be
+    imported (it then trusts the assignee), and a re-fire must not be folded into a
+    card on that basis.
+    """
+    if not assignee:
+        return False
+    from hermes_cli.kanban_db_dispatch import _profile_exists_fn
+
+    predicate = _profile_exists_fn()
+    if predicate is None:
+        return False
+    return bool(predicate(assignee))
+
+
+def _alert_absorb_target(conn: sqlite3.Connection, fingerprint: str) -> Optional[str]:
+    """The card a re-fire of ``fingerprint`` may fold into, or None.
+
+    Absorb into the newest open card that is running; or ready with an assignee the
+    dispatcher would claim; or todo with at least one parent, every parent done, and a
+    claimable assignee; or blocked, triage, review or scheduled with ``created_at`` under
+    24 h old. With no open card qualifying, a done card whose ``completed_at`` is under
+    24 h old. The decision reads only the stored card and its parents, never the
+    re-fire's body.
+    """
+    now = int(time.time())
+    for row in _alert_open_cards_for_fingerprint(conn, fingerprint):
+        if row["status"] not in _ALERT_ABSORB_STATUSES:
+            continue
+        if row["status"] == "running":
+            return row["id"]
+        if row["status"] != "ready" and row["status"] != "todo":
+            if _alert_within_absorb_window(row["created_at"], now):
+                return row["id"]
+            continue
+        if not _alert_assignee_claimable(row["assignee"]):
+            continue
+        if row["status"] == "ready":
+            return row["id"]
+        parents = conn.execute(
+            "SELECT t.status AS status FROM tasks t "
+            "JOIN task_links l ON l.parent_id = t.id WHERE l.child_id = ?",
+            (row["id"],),
+        ).fetchall()
+        if parents and all(p["status"] == "done" for p in parents):
+            return row["id"]
+    for row in _alert_recent_done_cards_for_fingerprint(conn, fingerprint)[:1]:
+        if _alert_within_absorb_window(row["completed_at"], now):
+            return row["id"]
+    return None
+
+
+def _alert_pointer_target(conn: sqlite3.Connection, fingerprint: str) -> Optional[str]:
+    """The newest open card for ``fingerprint`` (any status), or None. Receives the pointer."""
+    rows = _alert_open_cards_for_fingerprint(conn, fingerprint)
+    return rows[0]["id"] if rows else None
+
+
+def _record_alert_refire(
+    conn: sqlite3.Connection, open_id: str, fingerprint: str, body: Optional[str], author: Optional[str],
+) -> None:
+    """Comment the re-fire's startsAt on the open card; the caller creates nothing."""
+    starts_at = _alert_starts_at(body) or "not in intake body"
+    add_comment(
+        conn, open_id, author or "alertmanager-intake",
+        f"Alert re-fired: fingerprint {fingerprint}, startsAt {starts_at}. "
+        "No new card was created; this open card stays the single card for the fingerprint.",
+    )
 
 
 def _board_meta_for(board: Optional[str]) -> dict:
