@@ -52,6 +52,7 @@ from gateway.platforms.base_log_safety import safe_url_for_log
 from gateway.platforms.helpers import MessageDeduplicator, clarify_text_with_choices, inline_document_text
 from plugins.platforms.slack.adapter_config_readers import (
     _extra_or_env_channel_set_getter, _extra_or_env_flag_getter)
+from plugins.platforms.slack.code_channels import CodeChannelService, code_channels_enabled
 from gateway.platforms.base import (
     gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt,
     SendResult, SUPPORTED_DOCUMENT_TYPES, SUPPORTED_VIDEO_TYPES, _TEXT_INJECT_EXTENSIONS,
@@ -1122,6 +1123,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Native progress streams; each owns a lock so concurrent start/append/stop
         # can't create duplicates or append after finalization.
         self._native_task_card_streams: dict[tuple[str, str, str], _NativeTaskCardStream] = {}
+        # Slack Code channels (one per task). Built only when the opt-in flag is on; with it off
+        # no code path here calls Slack (see plugins/platforms/slack/code_channels.py).
+        self._code_channels_on = code_channels_enabled(self.config.extra)
+        self._code_channel_store = None
+        if self._code_channels_on:
+            from hermes_constants import get_hermes_home
+            from plugins.platforms.slack.code_channels import TaskChannelMap
+            self._code_channel_store = TaskChannelMap(get_hermes_home() / "slack-code-channels.json")
         # Guard: set the Slack AI thread title once per DM thread, not per reply.
         self._titled_assistant_threads: set = set()
         # Slash-command contexts so send() can route the first reply ephemerally. Keyed
@@ -2098,6 +2107,23 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     ) -> bool:
         """Placement eligibility independent of connection/stream availability."""
         return self._native_task_card_key(chat_id, reply_to, metadata) is not None
+
+    async def open_code_channel(
+        self, chat_id: str, *, request_text: str, origin_message_ts: str,
+        origin_thread_ts: str, team_id: Optional[str] = None,
+        is_private: Optional[bool] = None) -> Any:
+        """Open (or resume) the one code channel for this task, started from the request message.
+
+        Returns the stored ``CodeChannelRecord``. Raises ``RuntimeError`` while the opt-in flag is
+        off, so a caller cannot reach Slack by accident.
+        """
+        if not self._code_channels_on or self._code_channel_store is None:
+            raise RuntimeError("Slack code channels are off (platforms.slack.extra.code_channels.enabled)")
+        service = CodeChannelService(self._get_client(chat_id, team_id=team_id), self._code_channel_store)
+        return await service.open_or_resume(
+            request_text=request_text, origin_channel_id=chat_id,
+            origin_message_ts=origin_message_ts, origin_thread_ts=origin_thread_ts,
+            is_private=is_private)
 
     async def send_native_task_card_progress(
         self, chat_id: str, tasks: list[dict[str, str]], *, title: Optional[str] = None,

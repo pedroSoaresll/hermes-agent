@@ -5763,3 +5763,70 @@ class TestNonConversationalSubtypeAllowlist:
         for event in events:
             accepted = await adapter._prefilter_inbound(event, None)
             assert accepted is not None and accepted[0]["channel"] == "C_FREE", event.get("subtype")
+
+
+class TestCodeChannelsDefaultOff:
+    """Code channels ship default-off: no store, and no Slack call, unless the flag is true."""
+
+    def test_flag_off_builds_no_store(self):
+        adapter = SlackAdapter(PlatformConfig(enabled=True, token="xoxb-fake-token"))
+        assert adapter._code_channels_on is False
+        assert adapter._code_channel_store is None
+
+    @pytest.mark.asyncio
+    async def test_flag_off_open_raises_and_calls_no_slack(self):
+        adapter = SlackAdapter(PlatformConfig(enabled=True, token="xoxb-fake-token"))
+        client = AsyncMock()
+        adapter._get_client = MagicMock(return_value=client)
+        with pytest.raises(RuntimeError, match="code channels are off"):
+            await adapter.open_code_channel(
+                "C1", request_text="fix", origin_message_ts="1.1", origin_thread_ts="1.1")
+        client.agents_conversations_create.assert_not_awaited()
+
+    def test_flag_on_builds_the_store_under_hermes_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        config = PlatformConfig(
+            enabled=True, token="xoxb-fake-token",
+            extra={"code_channels": {"enabled": True}})
+        adapter = SlackAdapter(config)
+        assert adapter._code_channels_on is True
+        assert adapter._code_channel_store is not None
+        assert adapter._code_channel_store._path.parent == tmp_path
+
+
+class TestCodeChannelConcurrentPickup:
+    """Two simultaneous pickups of one thread through the adapter must create one channel.
+
+    The adapter builds a new service per call, so the lock must live on the shared store. A test
+    that shares one service instance cannot see this (advisor finding: the lock was per-service).
+    """
+
+    @pytest.mark.asyncio
+    async def test_two_concurrent_pickups_through_the_adapter_create_once(self, tmp_path, monkeypatch):
+        import asyncio as _asyncio
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        config = PlatformConfig(
+            enabled=True, token="***", extra={"code_channels": {"enabled": True}})
+        adapter = SlackAdapter(config)
+
+        class _SlowClient:
+            def __init__(self):
+                self.creates = 0
+
+            async def agents_conversations_create(self, **kwargs):
+                self.creates += 1
+                await _asyncio.sleep(0.05)  # suspend, so the second pickup can enter
+                return {"ok": True, "channel_id": f"C{self.creates:04d}"}
+
+        client = _SlowClient()
+        adapter._get_client = MagicMock(return_value=client)
+
+        async def pickup():
+            return await adapter.open_code_channel(
+                "C-ORIGIN", request_text="Fix flaky login test",
+                origin_message_ts="1717171717.123456", origin_thread_ts="1717171717.123456")
+
+        first, second = await _asyncio.gather(pickup(), pickup())
+        assert client.creates == 1, f"two concurrent adapter pickups made {client.creates} creates"
+        assert first.channel_id == second.channel_id == "C0001"
