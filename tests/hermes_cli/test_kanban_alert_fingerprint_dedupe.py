@@ -783,3 +783,37 @@ def test_refire_comment_without_startsat_still_records_the_fingerprint(board, pr
     )
     assert again == first
     assert "startsAt not in intake body" in _comment_bodies(board, first)[0]
+
+
+# --- on_reuse: callers learn why create_task returned an existing card --------------
+
+
+def test_on_reuse_reports_absorbed(board, profiles):
+    first = _create_alert(board)
+    _set_status(board, first, "running")
+    calls: list = []
+
+    again = kb.create_task(
+        board,
+        title="alert: refire",
+        body=_alert_body(FP, STARTS_2),
+        assignee=KNOWN,
+        idempotency_key=f"alert:AlertmanagerFailedToSendAlerts:{FP}:{STARTS_2}",
+        created_by="alertmanager-intake",
+        on_reuse=lambda tid, reason: calls.append((tid, reason)),
+    )
+
+    assert again == first
+    assert calls == [(first, "absorbed")]
+
+    fresh = kb.create_task(
+        board,
+        title="alert: other",
+        body=_alert_body(OTHER_FP, STARTS_1),
+        assignee=KNOWN,
+        idempotency_key=f"alert:AlertmanagerFailedToSendAlerts:{OTHER_FP}:{STARTS_1}",
+        created_by="alertmanager-intake",
+        on_reuse=lambda tid, reason: calls.append((tid, reason)),
+    )
+    assert fresh != first
+    assert calls == [(first, "absorbed")]
