@@ -35,8 +35,10 @@ def _claimed_running(conn, *, pid: int, started_at, max_runtime=None) -> str:
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET worker_started_at = ?, started_at = ?, claim_expires = ? WHERE id = ?",
                      (started_at, old, old, tid))
-        conn.execute("UPDATE task_runs SET started_at = ? WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)",
-                     (old, tid))
+        # Production writes the run and task fingerprints together (_set_worker_pid); the timeout
+        # group stop reads the run row, so a foreign fingerprint must be set on both.
+        conn.execute("UPDATE task_runs SET started_at = ?, worker_started_at = ? "
+                     "WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)", (old, started_at, tid))
     return tid
 
 
@@ -98,6 +100,8 @@ def test_same_pid_and_start_tick_on_another_boot_is_foreign(board, monkeypatch):
     other_boot = "deadbeef-boot:1|" + live_fingerprint.split("|", 1)[1]
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET worker_started_at = ? WHERE id = ?", (other_boot, tid))
+        conn.execute("UPDATE task_runs SET worker_started_at = ? WHERE id = "
+                     "(SELECT current_run_id FROM tasks WHERE id = ?)", (other_boot, tid))
     assert kbd._worker_alive(os.getpid(), other_boot) is False
     assert tid in kbd.enforce_max_runtime(conn, signal_fn=lambda pid, sig: killed.append((pid, sig)))
     assert killed == []
