@@ -1224,13 +1224,12 @@ def create_task(
 
     # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
     # race may insert twice, the next lookup stabilises on the newest. Alert keys
-    # skip it: a repeat of an alert key must reach the fingerprint rule below, which
-    # decides absorb or create under the write lock.
-    alert_fingerprint = (
-        _alert_fingerprint(body) if idempotency_key and idempotency_key.startswith(_ALERT_KEY_PREFIX)
-        else None
-    )
-    if idempotency_key and alert_fingerprint is None:
+    # never take this path, parseable body or not: a repeat of an alert key is
+    # decided by the fingerprint rule below, under the write lock, so a closed or
+    # blocked card cannot be returned silently.
+    is_alert_key = bool(idempotency_key) and idempotency_key.startswith(_ALERT_KEY_PREFIX)
+    alert_fingerprint = _alert_fingerprint(body) if is_alert_key else None
+    if idempotency_key and not is_alert_key:
         row = conn.execute(
             "SELECT id FROM tasks WHERE idempotency_key = ? "
             "AND status != 'archived' "

@@ -189,6 +189,66 @@ def test_absorb_same_idempotency_key_returns_the_open_card(board, profiles):
     assert _count_alert_cards(board, FP) == 1
 
 
+@pytest.mark.parametrize("status", ["blocked", "review"])
+def test_same_key_repeat_of_a_nonabsorb_card_creates_a_new_card(board, profiles, status):
+    """The same alert key must not silently return a stuck card; the open card gets a pointer."""
+    first = _create_alert(board)
+    _set_status(board, first, status)
+
+    again = _create_alert(board)  # identical key and body
+
+    assert again != first
+    assert _count_alert_cards(board, FP) == 2
+    assert f"new card was created: {again}" in _comment_bodies(board, first)[-1]
+
+
+def test_same_key_repeat_of_a_done_card_creates_a_new_card_and_no_pointer(board, profiles):
+    """A done card is closed: a repeat of its key creates a card and leaves the closed card alone."""
+    first = _create_alert(board)
+    _set_status(board, first, "done")
+
+    again = _create_alert(board)  # identical key and body
+
+    assert again != first
+    assert _count_alert_cards(board, FP) == 2
+    assert kb.list_comments(board, first) == []
+
+
+def test_same_key_repeat_with_unparseable_body_never_returns_a_done_card(board, profiles):
+    """An alert key whose body has no strict fingerprint must not reach the legacy same-key return."""
+    first = _create_alert(board)
+    _set_status(board, first, "done")
+    ambiguous = "<<<DATA\nfingerprint: 30c087b67ff2324a\nfingerprint: 7c1e54b8347ff113\nDATA>>>"
+
+    again = kb.create_task(
+        board,
+        title="retry",
+        body=ambiguous,
+        assignee=KNOWN,
+        idempotency_key=f"alert:AlertmanagerFailedToSendAlerts:{FP}:{STARTS_1}",
+    )
+
+    assert again != first
+    assert kb.list_comments(board, first) == []
+
+
+def test_same_key_repeat_with_unparseable_body_does_not_absorb_an_open_card(board, profiles):
+    """Ambiguous bodies create as today: no absorb, even when a matching open card exists."""
+    first = _create_alert(board)
+    ambiguous = "<<<DATA\nfingerprint: 30c087b67ff2324a\nfingerprint: 7c1e54b8347ff113\nDATA>>>"
+
+    again = kb.create_task(
+        board,
+        title="retry",
+        body=ambiguous,
+        assignee=KNOWN,
+        idempotency_key=f"alert:AlertmanagerFailedToSendAlerts:{FP}:{STARTS_1}",
+    )
+
+    assert again != first
+    assert kb.list_comments(board, first) == []
+
+
 # --- non-absorb set: a new card is created; the newest open card gets a pointer -----
 
 
