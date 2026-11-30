@@ -1,10 +1,19 @@
-"""One open alert card per fingerprint, enforced in ``create_task``.
+"""One open alert card per fingerprint, enforced in ``create_task`` (contract rev 2).
 
-The intake key carries the earliest startsAt, so a re-fire of a firing alert gets a
-new key and used to create a new card. The rule: a create whose body names a
-fingerprint that already has a non-done, non-archived alert card comments the new
-startsAt on that card and creates nothing. Every test runs against a fresh local
-fixture database; no test touches the production board or the intake.
+The intake key carries the earliest startsAt, so a re-fire of a firing alert gets a new
+key and used to create a new card. A re-fire of a fingerprint folds into an existing
+open card only when that card can still be dispatched:
+
+  absorb  : running; or ready with an assignee the dispatcher claims; or todo with at
+            least one parent, every parent done, and an assignee the dispatcher claims.
+  create  : anything else (blocked, scheduled, review, triage, a todo with an open or no
+            parent, a ready or todo card without a claimable assignee, a latest run that
+            ended timed_out or gave_up). The new card gets a comment that names its id on
+            the newest open card for the fingerprint.
+
+Every test runs against a fresh local fixture database. The dispatcher's profile
+predicate is stubbed, so no test reads the host's profiles or touches the live board
+or the intake.
 """
 
 from __future__ import annotations
@@ -18,11 +27,14 @@ from hermes_cli import kanban_db_connect as kbc
 
 FP = "30c087b67ff2324a"
 OTHER_FP = "7c1e54b8347ff113"
+KNOWN = "default"  # the predicate stub reports this profile as existing
+UNKNOWN = "no-such-profile"  # the predicate stub reports this profile as missing
+STARTS_1 = "2026-11-29T23:13:00Z"
+STARTS_2 = "2026-11-29T23:23:00Z"
+STARTS_3 = "2026-11-29T23:33:00Z"
 
 
-def _alert_body(
-    fingerprint: str = FP, starts_at: str = "2026-11-29T23:13:00Z", extra: str = ""
-) -> str:
+def _alert_body(fingerprint: str = FP, starts_at: str = STARTS_1, extra: str = "") -> str:
     return (
         "Origin: alertmanager route. Run the alert-triage skill.\n\n"
         "<<<DATA\n"
@@ -38,13 +50,20 @@ def _alert_body(
 
 
 def _create_alert(
-    conn, *, fingerprint: str = FP, starts_at: str = "2026-11-29T23:13:00Z", body=None
+    conn,
+    *,
+    fingerprint: str = FP,
+    starts_at: str = STARTS_1,
+    body=None,
+    assignee: str | None = KNOWN,
+    parents=(),
 ) -> str:
     return kb.create_task(
         conn,
         title=f"alert: AlertmanagerFailedToSendAlerts {fingerprint}",
         body=body if body is not None else _alert_body(fingerprint, starts_at),
-        assignee="default",
+        assignee=assignee,
+        parents=parents,
         idempotency_key=f"alert:AlertmanagerFailedToSendAlerts:{fingerprint}:{starts_at}",
         created_by="alertmanager-intake",
     )
@@ -62,6 +81,25 @@ def _count_alert_cards(conn, fingerprint: str) -> int:
     )
 
 
+def _set_status(conn, task_id: str, status: str) -> None:
+    conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, task_id))
+    conn.commit()
+
+
+def _add_closed_run(conn, task_id: str, outcome: str) -> None:
+    """Record a closed run with ``outcome`` as the task's newest run."""
+    conn.execute(
+        "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at) "
+        "VALUES (?, ?, ?, ?, strftime('%s','now') + 1, strftime('%s','now') + 2)",
+        (task_id, KNOWN, outcome, outcome),
+    )
+    conn.commit()
+
+
+def _comment_bodies(conn, task_id: str) -> list[str]:
+    return [c.body for c in kb.list_comments(conn, task_id)]
+
+
 @pytest.fixture
 def board(tmp_path, monkeypatch):
     """A fresh local board in a temp HERMES_HOME. Never the live board."""
@@ -77,56 +115,237 @@ def board(tmp_path, monkeypatch):
         conn.close()
 
 
-# --- the rule ------------------------------------------------------------------
+@pytest.fixture
+def profiles(monkeypatch):
+    """The dispatcher's profile predicate: KNOWN exists, UNKNOWN does not."""
+    import hermes_cli.profiles_run_elsewhere as elsewhere
+
+    monkeypatch.setattr(elsewhere, "profile_exists_here", lambda name: name == KNOWN)
 
 
-def test_refire_with_open_card_comments_and_creates_nothing(board):
-    first = _create_alert(board, starts_at="2026-11-29T23:13:00Z")
-    before = _count_alert_cards(board, FP)
+@pytest.fixture
+def unverifiable_profiles(monkeypatch):
+    """The dispatcher's predicate is None (profiles unimportable): nothing is claimable."""
+    import hermes_cli.kanban_db_dispatch as dispatch
 
-    again = _create_alert(board, starts_at="2026-11-29T23:23:00Z")
+    monkeypatch.setattr(dispatch, "_profile_exists_fn", lambda: None)
+
+
+# --- absorb set: a re-fire folds into the existing card -----------------------------
+
+
+def test_absorb_running_card(board, profiles):
+    first = _create_alert(board)
+    _set_status(board, first, "running")
+
+    again = _create_alert(board, starts_at=STARTS_2)
 
     assert again == first
-    assert _count_alert_cards(board, FP) == before == 1
-    comments = kb.list_comments(board, first)
-    assert len(comments) == 1
-    assert "startsAt 2026-11-29T23:23:00Z" in comments[0].body
-    assert f"fingerprint {FP}" in comments[0].body
-
-
-def test_repeated_refires_add_one_comment_each_and_still_one_card(board):
-    first = _create_alert(board, starts_at="2026-11-29T23:13:00Z")
-    for minute in ("23", "33", "43"):
-        assert _create_alert(board, starts_at=f"2026-11-29T23:{minute}:00Z") == first
     assert _count_alert_cards(board, FP) == 1
-    assert len(kb.list_comments(board, first)) == 3
+    assert "startsAt 2026-11-29T23:23:00Z" in _comment_bodies(board, first)[0]
 
 
-@pytest.mark.parametrize(
-    "status", ["ready", "blocked", "running", "todo", "scheduled", "review"]
-)
-def test_every_open_status_blocks_a_second_card(board, status):
-    first = _create_alert(board)
-    board.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, first))
-    board.commit()
+def test_absorb_ready_card_with_claimable_assignee(board, profiles):
+    first = _create_alert(board)  # created ready, assignee KNOWN
 
-    assert _create_alert(board, starts_at="2026-11-29T23:23:00Z") == first
+    again = _create_alert(board, starts_at=STARTS_2)
+
+    assert again == first
+    assert _count_alert_cards(board, FP) == 1
+    assert len(kb.list_comments(board, first)) == 1
+
+
+def test_absorb_todo_card_whose_parents_are_all_done(board, profiles):
+    parent = _create_alert(board, fingerprint=OTHER_FP)
+    _set_status(board, parent, "done")
+    first = _create_alert(board, parents=(parent,))
+    _set_status(board, first, "todo")
+
+    again = _create_alert(board, starts_at=STARTS_2)
+
+    assert again == first
     assert _count_alert_cards(board, FP) == 1
 
 
-@pytest.mark.parametrize("status", ["done", "archived"])
-def test_closed_card_does_not_block_a_new_card(board, status):
+def test_absorb_repeated_refires_add_one_comment_each_and_one_card(board, profiles):
     first = _create_alert(board)
-    board.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, first))
-    board.commit()
+    for starts_at in (STARTS_2, STARTS_3):
+        assert _create_alert(board, starts_at=starts_at) == first
+    assert _count_alert_cards(board, FP) == 1
+    assert len(kb.list_comments(board, first)) == 2
 
-    second = _create_alert(board, starts_at="2026-11-29T23:23:00Z")
+
+def test_absorb_same_idempotency_key_returns_the_open_card(board, profiles):
+    """A repeat of an open alert key returns the same card. It creates nothing."""
+    first = _create_alert(board)
+    again = kb.create_task(
+        board,
+        title="retry",
+        body=_alert_body(),
+        assignee=KNOWN,
+        idempotency_key=f"alert:AlertmanagerFailedToSendAlerts:{FP}:{STARTS_1}",
+    )
+    assert again == first
+    assert _count_alert_cards(board, FP) == 1
+
+
+# --- non-absorb set: a new card is created; the newest open card gets a pointer -----
+
+
+@pytest.mark.parametrize("status", ["blocked", "scheduled", "review", "triage"])
+def test_nonabsorb_status_creates_a_new_card_and_points_to_it(board, profiles, status):
+    first = _create_alert(board)
+    _set_status(board, first, status)
+
+    second = _create_alert(board, starts_at=STARTS_2)
+
+    assert second != first
+    assert _count_alert_cards(board, FP) == 2
+    assert f"new card was created: {second}" in _comment_bodies(board, first)[-1]
+
+
+@pytest.mark.parametrize("status", ["blocked", "scheduled", "review", "triage"])
+def test_nonabsorb_status_is_refused_even_with_done_parent_and_claimable_assignee(
+    board, profiles, status
+):
+    """The status allow-list is the only guard here: parents are done and the assignee is claimable."""
+    parent = _create_alert(board, fingerprint=OTHER_FP)
+    _set_status(board, parent, "done")
+    first = _create_alert(board, parents=(parent,))
+    _set_status(board, first, status)
+
+    second = _create_alert(board, starts_at=STARTS_2)
 
     assert second != first
     assert _count_alert_cards(board, FP) == 2
 
 
-def test_different_fingerprint_gets_its_own_card(board):
+@pytest.mark.parametrize("status", ["done", "archived"])
+def test_closed_card_does_not_absorb_and_gets_no_pointer(board, profiles, status):
+    first = _create_alert(board)
+    _set_status(board, first, status)
+
+    second = _create_alert(board, starts_at=STARTS_2)
+
+    assert second != first
+    assert _count_alert_cards(board, FP) == 2
+    assert _comment_bodies(board, first) == []
+
+
+def test_nonabsorb_ready_card_without_assignee(board, profiles):
+    first = _create_alert(board, assignee=None)
+
+    second = _create_alert(board, starts_at=STARTS_2, assignee=None)
+
+    assert second != first
+    assert _count_alert_cards(board, FP) == 2
+
+
+def test_nonabsorb_ready_card_with_unknown_assignee(board, profiles):
+    first = _create_alert(board, assignee=UNKNOWN)
+
+    second = _create_alert(board, starts_at=STARTS_2)
+
+    assert second != first
+    assert _count_alert_cards(board, FP) == 2
+
+
+def test_nonabsorb_ready_card_when_predicate_is_unverifiable(board, unverifiable_profiles):
+    """Fail closed: the predicate returns None, so a ready card with a name does not absorb."""
+    first = _create_alert(board)
+
+    second = _create_alert(board, starts_at=STARTS_2)
+
+    assert second != first
+    assert _count_alert_cards(board, FP) == 2
+
+
+def test_nonabsorb_todo_card_with_open_parent(board, profiles):
+    parent = _create_alert(board, fingerprint=OTHER_FP)  # ready, so not done
+    first = _create_alert(board, parents=(parent,))
+    _set_status(board, first, "todo")
+
+    second = _create_alert(board, starts_at=STARTS_2)
+
+    assert second != first
+    assert _count_alert_cards(board, FP) == 2
+
+
+def test_nonabsorb_todo_card_with_done_parent_but_unknown_assignee(board, profiles):
+    parent = _create_alert(board, fingerprint=OTHER_FP)
+    _set_status(board, parent, "done")
+    first = _create_alert(board, parents=(parent,), assignee=UNKNOWN)
+    _set_status(board, first, "todo")
+
+    second = _create_alert(board, starts_at=STARTS_2)
+
+    assert second != first
+    assert _count_alert_cards(board, FP) == 2
+
+
+def test_nonabsorb_parentless_todo_card(board, profiles):
+    first = _create_alert(board)
+    _set_status(board, first, "todo")
+
+    second = _create_alert(board, starts_at=STARTS_2)
+
+    assert second != first
+    assert _count_alert_cards(board, FP) == 2
+
+
+@pytest.mark.parametrize("status", ["ready", "running"])
+def test_nonabsorb_latest_run_timed_out(board, profiles, status):
+    first = _create_alert(board)
+    _add_closed_run(board, first, "timed_out")
+    _set_status(board, first, status)
+
+    second = _create_alert(board, starts_at=STARTS_2)
+
+    assert second != first
+    assert _count_alert_cards(board, FP) == 2
+
+
+@pytest.mark.parametrize("status", ["ready", "running"])
+def test_nonabsorb_latest_run_gave_up(board, profiles, status):
+    first = _create_alert(board)
+    _add_closed_run(board, first, "gave_up")
+    _set_status(board, first, status)
+
+    second = _create_alert(board, starts_at=STARTS_2)
+
+    assert second != first
+    assert _count_alert_cards(board, FP) == 2
+
+
+def test_card_created_for_a_nonabsorb_is_the_next_absorb_target(board, profiles):
+    first = _create_alert(board)
+    _set_status(board, first, "blocked")
+    second = _create_alert(board, starts_at=STARTS_2)
+
+    third = _create_alert(board, starts_at=STARTS_3)
+
+    assert third == second
+    assert _count_alert_cards(board, FP) == 2
+
+
+def test_pointer_goes_only_to_the_newest_open_card(board, profiles):
+    """Two open non-absorbable cards: the pointer lands on the newest one only."""
+    older = _create_alert(board)
+    _set_status(board, older, "blocked")
+    newer = _create_alert(board, starts_at=STARTS_2)
+    _set_status(board, newer, "review")
+
+    created = _create_alert(board, starts_at=STARTS_3)
+
+    assert created not in (older, newer)
+    assert f"new card was created: {created}" in _comment_bodies(board, newer)[-1]
+    assert not any(created in body for body in _comment_bodies(board, older))
+
+
+# --- unchanged behaviour -------------------------------------------------------------
+
+
+def test_different_fingerprint_gets_its_own_card(board, profiles):
     a = _create_alert(board, fingerprint=FP)
     b = _create_alert(board, fingerprint=OTHER_FP)
     assert a != b
@@ -134,58 +353,43 @@ def test_different_fingerprint_gets_its_own_card(board):
     assert _count_alert_cards(board, OTHER_FP) == 1
 
 
-def test_first_firing_with_no_open_card_creates_as_today(board):
+def test_first_firing_with_no_open_card_creates_as_today(board, profiles):
     tid = _create_alert(board)
     row = board.execute(
         "SELECT status, idempotency_key, body FROM tasks WHERE id = ?", (tid,)
     ).fetchone()
-    assert (
-        row["idempotency_key"]
-        == f"alert:AlertmanagerFailedToSendAlerts:{FP}:2026-11-29T23:13:00Z"
-    )
+    assert row["idempotency_key"] == f"alert:AlertmanagerFailedToSendAlerts:{FP}:{STARTS_1}"
     assert kb._alert_fingerprint(row["body"]) == FP
     assert kb.list_comments(board, tid) == []
 
 
-def test_same_idempotency_key_still_returns_the_existing_card(board):
-    first = _create_alert(board)
-    again = kb.create_task(
-        board,
-        title="retry",
-        body=_alert_body(),
-        assignee="default",
-        idempotency_key=f"alert:AlertmanagerFailedToSendAlerts:{FP}:2026-11-29T23:13:00Z",
-    )
-    assert again == first
-    assert _count_alert_cards(board, FP) == 1
-
-
-def test_non_alert_key_is_not_deduplicated(board):
+def test_non_alert_key_is_not_deduplicated(board, profiles):
     """Only ``alert:`` keys carry the fingerprint rule; other keys behave as before."""
     a = kb.create_task(
-        board,
-        title="x",
-        body=_alert_body(),
-        assignee="default",
-        idempotency_key="other:1",
+        board, title="x", body=_alert_body(), assignee=KNOWN, idempotency_key="other:1"
     )
     b = kb.create_task(
-        board,
-        title="x",
-        body=_alert_body(),
-        assignee="default",
-        idempotency_key="other:2",
+        board, title="x", body=_alert_body(), assignee=KNOWN, idempotency_key="other:2"
     )
     assert a != b
 
 
-def test_unkeyed_create_is_not_deduplicated(board):
-    a = kb.create_task(board, title="x", body=_alert_body(), assignee="default")
-    b = kb.create_task(board, title="x", body=_alert_body(), assignee="default")
+def test_unkeyed_create_is_not_deduplicated(board, profiles):
+    a = kb.create_task(board, title="x", body=_alert_body(), assignee=KNOWN)
+    b = kb.create_task(board, title="x", body=_alert_body(), assignee=KNOWN)
     assert a != b
 
 
-# --- strict fingerprint parse --------------------------------------------------
+def test_non_alert_key_with_an_open_alert_fingerprint_does_not_absorb(board, profiles):
+    first = _create_alert(board)
+    other = kb.create_task(
+        board, title="x", body=_alert_body(), assignee=KNOWN, idempotency_key="other:9"
+    )
+    assert other != first
+    assert kb.list_comments(board, first) == []
+
+
+# --- strict fingerprint parse --------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -199,7 +403,7 @@ def test_unkeyed_create_is_not_deduplicated(board):
         "fingerprint: 30c087b67ff2324a\n<<<DATA\nstatus: firing\nDATA>>>",
         # two fingerprints inside the block: ambiguous, so no match
         "<<<DATA\nfingerprint: 30c087b67ff2324a\nfingerprint: 7c1e54b8347ff113\nDATA>>>",
-        # not 16 hex characters
+        # not 16 lowercase hex characters
         "<<<DATA\nfingerprint: 30C087B67FF2324A\nDATA>>>",
         "<<<DATA\nfingerprint: 30c087b67ff2324\nDATA>>>",
         "<<<DATA\nfingerprint: 30c087b67ff2324a extra\nDATA>>>",
@@ -215,28 +419,24 @@ def test_strict_parse_reads_the_data_block_fingerprint():
     assert kb._alert_fingerprint(_alert_body()) == FP
 
 
-def test_ambiguous_body_creates_as_today(board):
+def test_ambiguous_body_creates_as_today(board, profiles):
     """A body whose fingerprint cannot be parsed strictly never triggers the dedupe."""
-    ambiguous = (
-        "<<<DATA\nfingerprint: 30c087b67ff2324a\nfingerprint: 7c1e54b8347ff113\nDATA>>>"
-    )
+    ambiguous = "<<<DATA\nfingerprint: 30c087b67ff2324a\nfingerprint: 7c1e54b8347ff113\nDATA>>>"
     a = _create_alert(board, body=ambiguous)
-    b = _create_alert(board, body=ambiguous, starts_at="2026-11-29T23:23:00Z")
+    b = _create_alert(board, body=ambiguous, starts_at=STARTS_2)
     assert a != b
     assert kb.list_comments(board, a) == []
 
 
-def test_refire_comment_without_startsat_still_records_the_fingerprint(board):
+def test_refire_comment_without_startsat_still_records_the_fingerprint(board, profiles):
     first = _create_alert(board)
     body = "<<<DATA\nfingerprint: 30c087b67ff2324a\nDATA>>>"
-    assert (
-        kb.create_task(
-            board,
-            title="refire",
-            body=body,
-            assignee="default",
-            idempotency_key="alert:AlertmanagerFailedToSendAlerts:no-start",
-        )
-        == first
+    again = kb.create_task(
+        board,
+        title="refire",
+        body=body,
+        assignee=KNOWN,
+        idempotency_key="alert:AlertmanagerFailedToSendAlerts:no-start",
     )
-    assert "startsAt not in intake body" in kb.list_comments(board, first)[0].body
+    assert again == first
+    assert "startsAt not in intake body" in _comment_bodies(board, first)[0]
