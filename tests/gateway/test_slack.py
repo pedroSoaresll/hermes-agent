@@ -4719,6 +4719,85 @@ class TestNativeTaskCardProgress:
         ).native_task_cards_enabled() is False
 
     @pytest.mark.asyncio
+    async def test_timeline_mode_starts_a_single_task_card_without_plan_update(self, adapter):
+        # One action is one task card: chat.startStream in timeline mode, and no plan_update chunk
+        # (doc 45 §16.3: a single step is not a plan of one row).
+        team_client = AsyncMock()
+        team_client.api_call.side_effect = [{"ts": "stream-tl"}, {"ok": True}]
+        adapter._team_clients["T1"] = team_client
+        metadata = {"thread_id": "thread-tl", "slack_team_id": "T1"}
+        tasks = [{"id": "call-1", "title": "Searching the web", "status": "in_progress"}]
+
+        result = await adapter.send_native_task_card_progress(
+            "C1", tasks, metadata=metadata, task_display_mode="timeline")
+
+        assert result.success
+        start, append = team_client.api_call.await_args_list
+        assert start.args[0] == "chat.startStream"
+        assert start.kwargs["json"]["task_display_mode"] == "timeline"
+        chunks = append.kwargs["json"]["chunks"]
+        assert [c["type"] for c in chunks] == ["task_update"]
+        assert chunks[0]["title"] == "Searching the web"
+
+    @pytest.mark.asyncio
+    async def test_plan_mode_is_the_default_and_keeps_plan_update(self, adapter):
+        team_client = AsyncMock()
+        team_client.api_call.side_effect = [{"ts": "stream-pl"}, {"ok": True}]
+        adapter._team_clients["T1"] = team_client
+        metadata = {"thread_id": "thread-pl", "slack_team_id": "T1"}
+        tasks = [
+            {"id": "a", "title": "Searching the web", "status": "complete"},
+            {"id": "b", "title": "Reading file", "status": "in_progress"},
+        ]
+
+        await adapter.send_native_task_card_progress("C1", tasks, metadata=metadata)
+
+        start, append = team_client.api_call.await_args_list
+        assert start.kwargs["json"]["task_display_mode"] == "plan"
+        assert append.kwargs["json"]["chunks"][0]["type"] == "plan_update"
+
+    @pytest.mark.asyncio
+    async def test_unknown_mode_falls_back_to_plan(self, adapter):
+        team_client = AsyncMock()
+        team_client.api_call.side_effect = [{"ts": "stream-x"}, {"ok": True}]
+        adapter._team_clients["T1"] = team_client
+        tasks = [{"id": "a", "title": "Reading file", "status": "in_progress"}]
+
+        await adapter.send_native_task_card_progress(
+            "C1", tasks, metadata={"thread_id": "thread-x", "slack_team_id": "T1"},
+            task_display_mode="bogus")
+
+        assert team_client.api_call.await_args_list[0].kwargs["json"]["task_display_mode"] == "plan"
+
+    @pytest.mark.asyncio
+    async def test_expiry_reopen_keeps_the_stream_mode(self, adapter):
+        # A sealed stream reopens in the mode it started with, so a timeline card stays one card.
+        team_client = AsyncMock()
+
+        async def api_call(method, *, json):
+            if method == "chat.startStream":
+                return {"ts": f"stream-{json['thread_ts']}"}
+            if method == "chat.appendStream" and api_call.first_append:
+                api_call.first_append = False
+                raise _StreamExpiredError(
+                    "expired", {"ok": False, "error": "message_not_in_streaming_state"})
+            return {"ok": True}
+
+        api_call.first_append = True
+        team_client.api_call.side_effect = api_call
+        adapter._team_clients["T1"] = team_client
+        tasks = [{"id": "a", "title": "Searching the web", "status": "in_progress"}]
+
+        result = await adapter.send_native_task_card_progress(
+            "C1", tasks, metadata={"thread_id": "thread-ex", "slack_team_id": "T1"},
+            task_display_mode="timeline")
+
+        assert result.success
+        starts = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.startStream"]
+        assert len(starts) == 2
+        assert all(c.kwargs["json"]["task_display_mode"] == "timeline" for c in starts)
+
+    @pytest.mark.asyncio
     async def test_native_updates_are_serialized_and_workspace_scoped(self, adapter):
         team_client = AsyncMock()
         start_count = 0

@@ -278,6 +278,7 @@ class NativeTaskCardAdapter(ProgressCaptureAdapter):
         reply_to=None,
         metadata=None,
         fallback_text=None,
+        task_display_mode="plan",
     ) -> SendResult:
         self.native_updates.append(
             {
@@ -285,6 +286,7 @@ class NativeTaskCardAdapter(ProgressCaptureAdapter):
                 "tasks": [dict(task) for task in tasks],
                 "metadata": dict(metadata or {}),
                 "fallback_text": fallback_text,
+                "task_display_mode": task_display_mode,
             }
         )
         return SendResult(success=True, message_id="native-stream-1")
@@ -1165,15 +1167,16 @@ async def test_slack_native_progress_correlates_concurrent_duplicate_tools_by_id
     )
     assert second_completed["metadata"]["recipient_team_id"] == "T1"
     assert second_completed["metadata"]["recipient_user_id"] == "U1"
+    # Verb-only titles (doc 45 §2/§16.3): the query argument never reaches the card.
     assert adapter.native_updates[-1]["tasks"] == [
         {
             "id": "call-a",
-            "title": "web_search - alpha",
+            "title": "Searching the web",
             "status": "complete",
         },
         {
             "id": "call-b",
-            "title": "web_search - beta",
+            "title": "Searching the web",
             "status": "error",
         },
     ]
@@ -1201,11 +1204,11 @@ async def test_slack_native_failure_keeps_editing_one_live_text_fallback(
     assert result["final_response"] == "done"
     assert len(adapter.native_updates) == 1
     assert len(adapter.sent) == 1
-    assert adapter.sent[0]["content"].endswith("web_search - alpha - running")
+    assert adapter.sent[0]["content"].endswith("Searching the web - running")
     assert len(adapter.edits) >= 2
     assert {edit["message_id"] for edit in adapter.edits} == {"progress-1"}
-    assert adapter.edits[-1]["content"].endswith("web_search - beta - error")
-    assert "web_search - alpha - complete" in adapter.edits[-1]["content"]
+    assert adapter.edits[-1]["content"].endswith("Searching the web - error")
+    assert "Searching the web - complete" in adapter.edits[-1]["content"]
     assert adapter.native_stops == 1
 
 
@@ -1366,7 +1369,8 @@ async def test_slack_explicit_all_in_unsupported_card_destination_falls_back_to_
     assert len(adapter.native_updates) == 1
     assert len(adapter.sent) == 1
     assert adapter.edits
-    assert "web_search" in adapter.edits[-1]["content"]
+    assert "Searching the web" in adapter.edits[-1]["content"]
+    assert "alpha" not in adapter.edits[-1]["content"]  # the query argument stays out of shared text
 
 
 @pytest.mark.asyncio
