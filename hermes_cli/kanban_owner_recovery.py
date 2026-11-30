@@ -254,11 +254,13 @@ def _host_streak(conn, task_id) -> int:
 
 
 def _is_protocol_violation(row) -> bool:
-    """A run closed by the protocol-violation budget: the same test the violation streak applies."""
-    from hermes_cli.kanban_db_dispatch import WORKER_OUTPUT_SEP
-    meta = _run_metadata(row["metadata"])
-    head = (row["error"] or "").partition(WORKER_OUTPUT_SEP)[0]
-    return (row["outcome"] or "") == "crashed" and bool(meta.get("protocol_violation") or "protocol violation" in head)
+    """A run the dispatcher booked as a protocol violation: its ``protocol_violation`` metadata marker.
+
+    The marker is the durable record the dispatcher writes on the clean-exit path. The error text
+    is not used: a real crash can quote the phrase, and matching it would skip that crash as neutral.
+    """
+    marker = _run_metadata(row["metadata"]).get("protocol_violation")
+    return (row["outcome"] or "") == "crashed" and bool(marker)
 
 
 def host_requeue_payload(conn, task_id, lost=None) -> dict:
