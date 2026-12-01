@@ -26,6 +26,16 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 logger = logging.getLogger("gateway.run")
 
 
+def goal_notice_allowed(mode: str, decision: dict) -> bool:
+    """``goals.status_notices``: ``all`` posts every verdict notice, ``final_only`` only when the loop stops (done,
+    paused, blocked, budget spent), ``off`` none. An unknown value behaves like ``all``."""
+    if mode == "off":
+        return False
+    if mode == "final_only":
+        return not decision.get("should_continue")
+    return True
+
+
 class GatewayGoalsMixin:
     """Goal/heartbeat continuation, post-turn hooks and loop-wakeup watcher methods for GatewayRunner."""
 
@@ -46,6 +56,13 @@ class GatewayGoalsMixin:
             return int(goals_cfg.get("max_turns", 20) or 20)
         except Exception:
             return 20
+
+    def _goal_status_notices_from_config(self) -> str:
+        try:
+            from hermes_cli.config import load_config
+            return str(((load_config() or {}).get("goals") or {}).get("status_notices", "all") or "all")
+        except Exception:
+            return "all"
 
     async def _warm_goals_session_db(self, label: str) -> None:
         """Warm the goals SessionDB cache off-loop (best-effort): a cold cache runs the state.db
@@ -211,6 +228,10 @@ class GatewayGoalsMixin:
                 await asyncio.sleep(POLL_SECONDS)
                 from gateway.run_heartbeat_restore import restore_heartbeat_watches
                 await restore_heartbeat_watches(self)
+                from gateway.run_goal_rekick import SCAN_EVERY_SECONDS, rekick_stalled_goals
+                if time.time() - getattr(self, "_goal_rekick_scanned_at", 0.0) >= SCAN_EVERY_SECONDS:
+                    self._goal_rekick_scanned_at = time.time()
+                    await rekick_stalled_goals(self)
                 watch = getattr(self, "_heartbeat_watch", None)
                 if watch:
                     await self._heartbeat_poll_once(watch)
@@ -343,7 +364,7 @@ class GatewayGoalsMixin:
         )
         msg = decision.get("message") or ""
         # Deferred until the visible final response is delivered, else "✓ Goal achieved" precedes it.
-        if msg and source is not None:
+        if msg and source is not None and goal_notice_allowed(self._goal_status_notices_from_config(), decision):
             await self._defer_goal_status_notice_after_delivery(
                 source, msg, run_generation=run_generation)
         prompt = decision.get("continuation_prompt") or ""
