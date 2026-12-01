@@ -1517,6 +1517,8 @@ class GatewayStartupMixin:
         from gateway.run_heartbeat_restore import restore_heartbeat_watches
         self._start_heartbeat_poller()  # Keep retrying even when the first scan is empty.
         await restore_heartbeat_watches(self)
+        from gateway.run_goal_rekick import rekick_stalled_goals
+        await rekick_stalled_goals(self)  # resume /goal loops a restart left active (plan 2026-12-01, audit R5)
         hook_count = len(self.hooks.loaded_hooks)
         if hook_count:
             logger.info("%s hook(s) loaded", hook_count)
