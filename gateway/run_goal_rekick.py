@@ -16,6 +16,7 @@ logger = logging.getLogger("gateway.run")
 
 STALE_AFTER_SECONDS = 600.0
 SCAN_EVERY_SECONDS = 300.0
+MAX_FUTILE_REKICKS = 3  # resumes with no turn counted in between: the turn itself keeps failing
 
 
 def is_stalled(state: Any, now: float, stale_after: float = STALE_AFTER_SECONDS) -> bool:
@@ -50,6 +51,7 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
     now = time.time() if now is None else now
     store = runner.session_store
     kicked = runner.__dict__.setdefault("_goal_rekicked", {})
+    futile = runner.__dict__.setdefault("_goal_rekick_futile", {})  # sid -> (kicks, turns_used at last kick)
 
     def scan():
         found = []
@@ -64,8 +66,17 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
 
             for entry in rekick_candidates(store.list_sessions(), lambda sid: GoalManager(sid).state, now,
                                            is_busy=busy):
-                prompt = GoalManager(entry.session_id).next_continuation_prompt()
+                mgr = GoalManager(entry.session_id)
+                count, last_turns = futile.get(entry.session_id, (0, None))
+                turns = getattr(mgr.state, "turns_used", 0)
+                count = count + 1 if turns == last_turns else 1
+                if count > MAX_FUTILE_REKICKS:
+                    mgr.pause(f"rekick-cap: {MAX_FUTILE_REKICKS} resumes made no progress")
+                    futile.pop(entry.session_id, None)
+                    continue
+                prompt = mgr.next_continuation_prompt()
                 if prompt:
+                    futile[entry.session_id] = (count, turns)
                     found.append((entry, runner._restored_source(entry), prompt))
         return found
 

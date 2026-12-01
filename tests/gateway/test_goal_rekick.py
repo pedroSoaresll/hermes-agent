@@ -103,8 +103,16 @@ def _entry(sid):
 
 
 class FakeManager:
+    paused = []
+    turns_used = 0
+
     def __init__(self, session_id, **_kw):
-        self.state = state()
+        self.sid = session_id
+        paused = any(sid == session_id for sid, _ in FakeManager.paused)
+        self.state = state(turns_used=FakeManager.turns_used, status="paused" if paused else "active")
+
+    def pause(self, reason="user-paused"):
+        FakeManager.paused.append((self.sid, reason))
 
     def is_active(self):
         return True
@@ -113,10 +121,10 @@ class FakeManager:
         return "[Continuing toward your standing goal]\nGoal: x"
 
 
-def _run(runner):
+def _run(runner, now=NOW):
     with patch("gateway.run_goal_rekick.GoalManager", FakeManager), \
          patch("gateway.run._profile_runtime_scope", lambda home: nullcontext()):
-        return asyncio.run(rekick_stalled_goals(runner, now=NOW))
+        return asyncio.run(rekick_stalled_goals(runner, now=now))
 
 
 def test_rekick_enqueues_one_continuation_per_stalled_goal():
@@ -134,3 +142,22 @@ def test_rekick_skips_a_session_with_a_turn_in_flight():
 def test_rekick_does_not_double_kick_within_the_stale_window():
     r = FakeRunner([_entry("a")])
     assert _run(r) == 1 and _run(r) == 0
+
+
+def test_rekick_pauses_a_goal_whose_turns_keep_failing():
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0
+    r = FakeRunner([_entry("a")])
+    kicks = [_run(r, NOW + i * 700) for i in range(5)]
+    assert kicks == [1, 1, 1, 0, 0]
+    assert FakeManager.paused == [("a", "rekick-cap: 3 resumes made no progress")]
+
+
+def test_rekick_budget_resets_when_the_goal_made_progress():
+    FakeManager.paused.clear()
+    r = FakeRunner([_entry("a")])
+    total = 0
+    for i in range(6):
+        FakeManager.turns_used = i  # a turn ran between kicks
+        total += _run(r, NOW + i * 700)
+    assert total == 6 and FakeManager.paused == []
