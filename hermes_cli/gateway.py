@@ -1140,20 +1140,21 @@ def _systemctl_show(properties: tuple[str, ...], *, system: bool) -> dict[str, s
 
 
 def _unit_environment_value(unit_path: Path, name: str) -> str | None:
-    """``NAME``'s value in the unit file's ``Environment=`` lines, with systemd's ``\\"``/``\\\\``/``%%``
-    quoting undone; None when the file or the key is absent."""
+    """Value of one ``Environment="NAME=…"`` directive in the unit file at *unit_path*, with
+    systemd's ``\\"``/``\\\\``/``%%`` quoting undone; None when the file or the key is absent."""
     try:
         text = unit_path.read_text(encoding="utf-8-sig")
     except OSError:
         return None
     for line in text.splitlines():
-        directive, _, body = line.strip().partition("=")
-        try:  # a line may hold several assignments, quoted or not (hand-written units: ``A=1 B=2``)
-            assignments = dict(item.partition("=")[::2] for item in shlex.split(body)) if directive == "Environment" else {}
-        except ValueError:  # an unbalanced quote: systemd ignores the line too
+        body = line.strip()
+        if not body.startswith("Environment="):
             continue
-        if name in assignments:
-            return assignments[name].replace("%%", "%").strip() or None
+        body = body[len("Environment=") :].strip()
+        if body.startswith('"') and body.endswith('"'):
+            body = body[1:-1].replace('\\"', '"').replace("\\\\", "\\").replace("%%", "%")
+        if body.startswith(f"{name}="):
+            return body.split("=", 1)[1].strip() or None
     return None
 
 

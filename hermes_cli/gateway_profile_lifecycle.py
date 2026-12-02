@@ -54,9 +54,13 @@ def restart_all_verb_scope(owner):
     plain stop and every home channel stays silent — #142515's gap, on every OS. Yields the stamp
     for the caller to run once the old host is gone and before the start: a marker written while the
     old host still drains can be replayed and unlinked by it, and the new host then boots silent.
+    A host root an installed system unit pins is refused before anything is stopped: its kill and
+    replacement would race that unit's manager (``refuse_restart_beside_pinning_system_unit``).
     """
     from gateway.restart_notice import write_planned_restart_marker
+    from hermes_cli.gateway_supervised_restart import refuse_restart_beside_pinning_system_unit
     with host_scope_for_all_verb(owner):
+        refuse_restart_beside_pinning_system_unit(get_hermes_home())
         yield write_planned_restart_marker
 
 

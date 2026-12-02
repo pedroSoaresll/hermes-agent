@@ -114,14 +114,16 @@ def refuse_restart_of_service_managed_gateway(pid: int | None) -> None:
     stop + in-process ``run_gateway`` SIGKILLed a live service-managed gateway and spawned an
     unsupervised orphan in the caller's cgroup while the unit flapped against the stolen lock
     (#126474). Reuses the dashboard's MainPID-verified lookup: a bare ``.service`` cgroup alone
-    (the caller itself started under some unit) never proves ownership.
+    (the caller itself started under some unit) never proves ownership. With no such owner, a home
+    an installed system unit pins is refused all the same (``refuse_restart_beside_pinning_system_unit``):
+    between that unit's restarts there is no live PID to look up.
     """
-    if not pid or pid <= 1:
-        return
     from hermes_cli import main_dashboard as _dash
+    from hermes_constants import get_hermes_home
 
-    owner = _dash._systemd_owner_for_pid(pid)
+    owner = _dash._systemd_owner_for_pid(pid) if pid and pid > 1 else None
     if owner is None:
+        refuse_restart_beside_pinning_system_unit(get_hermes_home())
         return
     unit, scope = owner
     cmds = _dash._systemd_restart_commands(unit, scope)
@@ -136,6 +138,38 @@ def refuse_restart_of_service_managed_gateway(pid: int | None) -> None:
         *(f"    {c}" for c in cmds),
         "  (Pre-convention `hermes.service` installs: `hermes gateway migrate-legacy`",
         "  removes the legacy unit so the canonical one can own the gateway.)",
+    )
+    sys.exit(1)
+
+
+def refuse_restart_beside_pinning_system_unit(home: Path) -> None:
+    """Refuse to stop or start a gateway for a home the installed system ``hermes-gateway.service`` pins.
+
+    The service account's lifecycle naming never sees that unit (``_bare_unit_pinned_home`` reads only
+    its own user unit), so ``gateway restart`` and ``restart --all`` treated the home as unit-less: with
+    the unit between restarts they started an unmanaged gateway outside its cgroup and secrets, which
+    held the instance lock while ``Restart=always`` crash-looped against it, and ``--all`` also killed
+    the unit's live gateway to race its manager with a replacement. That manager owns this home's
+    restarts; an installed bare system unit whose manager does not answer in time is refused too.
+    A caller whose own naming sees the unit (root's ``_bare_unit_pinned_home``) restarts it itself.
+    """
+    import subprocess
+    import time
+    from hermes_cli import gateway as gw
+    from hermes_cli.gateway_runtime_service import pinned_by_system_unit
+    try:
+        pinned = pinned_by_system_unit(home, deadline=time.monotonic() + 10)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        pinned = True
+    if not pinned or gw._installed_service_kind() is not None:
+        return
+    unit = f"{gw._SERVICE_BASE}.service"
+    gw._print_lines(
+        "",
+        f"✗ This home's gateway belongs to the system unit {unit}.",
+        "  Restarting it from here would start an unsupervised gateway beside the unit,",
+        "  which then keeps failing against the stolen lock. Restart it through its unit:",
+        f"    sudo systemctl restart {unit}",
     )
     sys.exit(1)
 
