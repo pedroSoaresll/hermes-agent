@@ -1,11 +1,19 @@
-"""Per-task worker log rotation, split out of ``hermes_cli.kanban_db_dispatch``."""
+"""Per-task worker log: rotation, per-run sections and the exit trailer, split out of
+``hermes_cli.kanban_db_dispatch``."""
 
 from __future__ import annotations
 
 import contextlib
 import os
+import re
 from pathlib import Path
 from typing import Optional
+
+from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+
+EXIT_TRAILER_RE = re.compile(
+    r"^" + re.escape(KANBAN_WORKER_EXIT_TRAILER) + r"(\d+)\s*$", re.MULTILINE,
+)
 
 DEFAULT_LOG_ROTATE_BYTES = 2 * 1024 * 1024   # 2 MiB
 DEFAULT_LOG_BACKUP_COUNT = 1
@@ -87,6 +95,47 @@ def open_worker_log(log_path: Path):
     return os.fdopen(fd, "ab")
 
 
+# Opens each run's section of the append-mode task log, so a dead run is never read through an
+# earlier run's exit trailer or output.
+RUN_LOG_HEADER = "[kanban-worker-run] id="
+
+
+def write_run_header(log_f, run_id) -> None:
+    """Mark where run ``run_id``'s output starts. Written to the fd itself, before the worker
+    inherits it, so nothing sits in a buffer behind the worker's own output."""
+    os.write(log_f.fileno(), f"\n{RUN_LOG_HEADER}{run_id}\n".encode())
+
+
+def latest_run_section(raw: str) -> str:
+    """``raw`` from after the newest run header; all of it when the tail holds none (the newest
+    run's output is longer than the tail, or the log predates the header)."""
+    start = raw.rfind(f"\n{RUN_LOG_HEADER}")
+    if start == -1:
+        if not raw.startswith(RUN_LOG_HEADER):
+            return raw
+        start = 0
+    else:
+        start += 1
+    return raw[start:].partition("\n")[2]
+
+
+def worker_log_exit_code(task_id: str, board: Optional[str] = None) -> Optional[int]:
+    """Exit code from the trailer the worker CLI wrote to its own log; None when absent.
+
+    The durable twin of the dispatcher's reaped-exit registry: written by the worker itself
+    (``hermes_cli.quiet_single_query.exit_single_query``), so it is there whether
+    or not the process running this sweep ever reaped the worker. Only the newest
+    run's section counts (the log is append-mode across re-runs); last trailer wins.
+    """
+    from hermes_cli import kanban_db as _kb
+    try:
+        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
+    except Exception:  # health: allow BLE001 -- moved best-effort read: one unreadable log must not abort the crash sweep
+        return None
+    matches = EXIT_TRAILER_RE.findall(latest_run_section(raw or ""))
+    return int(matches[-1]) if matches else None
+
+
 def open_task_worker_log(task, board: Optional[str]):
     """Append-mode per-task log (a re-run on unblock appends, never overwrites),
     rotated first. Anchored at the board root (not the shared kanban root) so
@@ -95,4 +144,7 @@ def open_task_worker_log(task, board: Optional[str]):
     from hermes_cli import kanban_db as _kb
     log_path = _kb.worker_log_path(task.id, board=board)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    return open_worker_log(log_path)
+    log_f = open_worker_log(log_path)
+    if getattr(task, "current_run_id", None) is not None:
+        write_run_header(log_f, task.current_run_id)
+    return log_f
