@@ -47,7 +47,9 @@ def service_suffix(home: Path) -> str:
     Same rule as ``hermes_cli.gateway._profile_suffix``: only the platform-native
     default home owns the bare unit name; ``<root>/profiles/<name>`` yields the
     profile name; any other root (Docker, a temp harness) yields a path hash so a
-    custom root can never resolve to the production ``hermes-gateway`` unit.
+    custom root can never resolve to the production ``hermes-gateway`` unit, unless
+    the installed system ``hermes-gateway.service`` pins exactly that root
+    (:func:`_pinned_by_system_unit`).
     """
     from hermes_constants import account_default_hermes_home
     from hermes_cli.gateway import _profile_name_from_home
@@ -62,7 +64,30 @@ def service_suffix(home: Path) -> str:
         name = _profile_name_from_home(home, root)
         if name:
             return name
+    if _pinned_by_system_unit(home):
+        return ""
     return hashlib.sha256(str(home).encode()).hexdigest()[:8]
+
+
+def _pinned_by_system_unit(home: Path) -> bool:
+    """Whether the installed system ``hermes-gateway.service`` pins exactly root home *home*.
+
+    A unit run as a service account whose HOME is the root it pins (``/var/lib/hermes``) serves a
+    root that is not that account's default ``.hermes``. Discovery must still find it, or a client
+    that sees the gateway down while systemd restarts it spawns an unmanaged owner that crash-loops
+    the unit. Unlike ``gateway._bare_unit_pinned_home`` this reads the system unit unprivileged: it
+    names only that exact root, never a ``profiles/<name>`` home (the alias that guard is for), and
+    only for discovery, not the lifecycle verbs. Linux only, like that guard.
+    """
+    from hermes_cli import gateway as gw
+    from hermes_constants import named_profile_home
+    if not gw.is_linux() or named_profile_home(home) is not None:
+        return False
+    pinned = gw._hermes_home_pinned_by_unit(gw._SYSTEM_UNIT_DIR / f"{gw._SERVICE_BASE}.service")
+    try:
+        return bool(pinned) and Path(pinned).expanduser().resolve() == home.resolve()
+    except (RuntimeError, ValueError):  # hand-edited unit: ``~nouser`` or an embedded NUL
+        return False
 
 
 @dataclass(frozen=True)
@@ -70,6 +95,9 @@ class ExistingService:
     backend: str
     start_argv: tuple[str, ...]
     running: bool = False
+    # A system unit pinned to this home (``_pinned_by_system_unit``): its manager restarts it, so a
+    # start this client is refused is a wait for that manager, not a final answer.
+    supervised: bool = False
 
 
 def _run(argv: list[str] | tuple[str, ...], deadline: float, *, encoding: str | None = "utf-8"):
@@ -113,7 +141,7 @@ def _systemd(home: Path, deadline: float) -> ExistingService | None:
         raise RuntimeStartError("external_supervisor")
     suffix = service_suffix(home)
     unit = f"hermes-gateway{'-' + suffix if suffix else ''}.service"
-    paths = (Path.home() / ".config/systemd/user" / unit, Path("/etc/systemd/system") / unit)
+    paths = (Path.home() / ".config/systemd/user" / unit, gw._SYSTEM_UNIT_DIR / unit)
     # On non-systemd hosts there is no manager to own transient units. Installed
     # definitions still count: a broken manager is not permission to bypass one.
     # Every Hermes entrypoint ensures the gateway, so a host with no installed unit must not
@@ -122,8 +150,14 @@ def _systemd(home: Path, deadline: float) -> ExistingService | None:
     installed = (*paths, Path("/usr/lib/systemd/system") / unit, Path("/lib/systemd/system") / unit)
     if not any(_exists(p) for p in installed):
         return None
+    # A system unit pinned to exactly this home is its manager's (``Restart=``): an unprivileged
+    # client can neither read its root-only EnvironmentFile nor start it. What this client cannot
+    # verify or start there, a failed unit included, is a wait for that manager (``starting``, which
+    # clients retry), never permission to spawn an unmanaged owner beside it.
+    supervised = _pinned_by_system_unit(home)
     found = []
     for system in (False, True):
+        held: RuntimeState = "starting" if system and supervised else "inaccessible"
         command = gw._systemctl_cmd(system)
         result = _run([*command, "show", unit, "--no-pager", "--all",
                        "--property=LoadState,ActiveState,SubState,UnitFileState," + ",".join(SYSTEMD_IDENTITY_PROPERTIES)], deadline)
@@ -142,10 +176,10 @@ def _systemd(home: Path, deadline: float) -> ExistingService | None:
         if state not in {"inactive", "active", "activating", "reloading", "failed"}:
             raise RuntimeStartError("service_state_unknown")
         if state == "failed":
-            raise RuntimeStartError("service_failed")
+            raise RuntimeStartError("service_failed", held)
         environment = _run([*command, "show-environment"], deadline)
         if environment.returncode:
-            raise RuntimeStartError("service_identity_unverified", detail=_child_failure(
+            raise RuntimeStartError("service_identity_unverified", held, detail=_child_failure(
                 [*command, "show-environment"], environment.returncode, environment.stderr or environment.stdout))
         try:
             verify_systemd(props, environment.stdout, home, system=system)
@@ -158,9 +192,9 @@ def _systemd(home: Path, deadline: float) -> ExistingService | None:
             reason = str(exc)
             if reason in {"profile_mismatch", "service_account_mismatch"}:
                 raise RuntimeStartError(reason) from None
-            raise RuntimeStartError("service_identity_unverified", detail=_unverified_detail(exc)) from None
+            raise RuntimeStartError("service_identity_unverified", held, detail=_unverified_detail(exc)) from None
         found.append(ExistingService("systemd", tuple([*command, "--no-ask-password", "start", unit]),
-                                     state != "inactive"))
+                                     state != "inactive", system and supervised))
     if len(found) > 1:
         raise RuntimeStartError("service_scope_conflict", "conflict")
     return found[0] if found else None
@@ -339,4 +373,4 @@ def start_existing_gateway_service(service: ExistingService, *, deadline: float)
     except OSError as exc:
         raise RuntimeStartError("service_start_failed") from exc
     if result.returncode:
-        raise RuntimeStartError("service_start_failed")
+        raise RuntimeStartError("service_start_failed", "starting" if service.supervised else "inaccessible")
