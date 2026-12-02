@@ -47,25 +47,26 @@ WORKER_MARKER = "_HERMES_CRON_WORKER_BOOT"
 
 
 def worker_bootstrap() -> None:
-    """Run PM's dependency boot in the marked external worker (again after a relaunch)."""
+    """Run PM's dependency boot in the marked external worker (again after a relaunch), then yield
+    to the host before the package's imports can start a thread or a subprocess."""
     if not os.environ.get(WORKER_MARKER):
         return
     from pm.environments import activate_dependencies
 
     from hermes_cli._startup_fast import project_root_str
     activate_dependencies(Path(project_root_str()))
+    from agent.worker_priority import yield_to_host  # after the boot: ``agent`` needs dependencies
+
+    yield_to_host()
 
 
 def finish_worker_boot() -> None:
     """Run ``hermes_bootstrap`` before the worker reads its payload; may relaunch the worker.
-    The worker also yields to the host here, before it starts a thread or a subprocess.
 
     Not from ``worker_bootstrap()``: while ``-m cron.scheduler`` executes ``cron/__init__.py``,
     ``sys.argv[0]`` is still ``-m`` and ``__main__`` has no spec, so the relaunch command could
     not name the module to re-run. In ``__main__`` both are set.
     """
     import hermes_bootstrap
-    from agent.worker_priority import yield_to_host  # after the boot: ``agent`` needs dependencies
 
-    yield_to_host()
     os.environ.pop(WORKER_MARKER, None)
