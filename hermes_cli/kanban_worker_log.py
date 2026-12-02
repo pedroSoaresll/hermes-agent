@@ -49,9 +49,10 @@ def _rotated_log_path(log_path: Path, generation: int) -> Path:
 
 
 def _open_regular(path: Path, flags: int, mode: int = 0o660) -> int:
-    """``os.open`` that never goes through a link and only returns a regular file: the logs folder
-    is writable by more than the dispatcher, so a log name may be a planted link. Where
-    ``O_NOFOLLOW`` is missing, a creating open is made exclusive and the name is checked again."""
+    """``os.open`` that never goes through a link and only returns a regular file with no second
+    name: the logs folder is writable by more than the dispatcher, so a log name may be a planted
+    symbolic or hard link. Where ``O_NOFOLLOW`` is missing, a creating open is made exclusive and
+    the name is checked again."""
     try:
         before = os.lstat(path)
     except FileNotFoundError:
@@ -63,8 +64,11 @@ def _open_regular(path: Path, flags: int, mode: int = 0o660) -> int:
         flags |= os.O_EXCL
     fd = os.open(path, flags | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0), mode)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode) or not (nofollow or stat.S_ISREG(os.lstat(path).st_mode)):
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or not (nofollow or stat.S_ISREG(os.lstat(path).st_mode)):
             raise OSError(errno.ELOOP, "not a regular file", str(path))
+        if opened.st_nlink > 1:
+            raise OSError(errno.EMLINK, "file has more than one hard link", str(path))
         if hasattr(os, "set_blocking") and hasattr(os, "O_NONBLOCK"):
             os.set_blocking(fd, True)  # only the open must not wait (a FIFO); the worker inherits this fd
     except BaseException:
@@ -73,20 +77,31 @@ def _open_regular(path: Path, flags: int, mode: int = 0o660) -> int:
     return fd
 
 
+def _is_sole_name_of(path: Path, info) -> bool:
+    """True when ``path`` itself is still the file ``info`` describes and its only hard link."""
+    try:
+        named = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(named.st_mode) and named.st_nlink <= 1 and os.path.samestat(named, info)
+
+
 def _strip_other_bits(fd: int, path: Path) -> None:
     """Drop the world bits of the open file ``fd``, through the descriptor so a link swapped in at
-    ``path`` is not chmodded. Only a platform without ``fchmod`` goes by name."""
-    mode = os.fstat(fd).st_mode
-    if not mode & 0o007:
+    ``path`` is not chmodded. Only a platform without ``fchmod`` goes by name, and only while the
+    name is still that file and its only one."""
+    info = os.fstat(fd)
+    if not info.st_mode & 0o007:
         return
     if hasattr(os, "fchmod"):
-        os.fchmod(fd, mode & 0o7770)
-    elif not os.path.islink(path):
-        os.chmod(path, mode & 0o7770)
+        os.fchmod(fd, info.st_mode & 0o7770)
+    elif _is_sole_name_of(path, info):
+        os.chmod(path, info.st_mode & 0o7770)
 
 
 def open_log_for_read(path: Path):
-    """Binary reader of a log file; ``OSError`` when it is missing, a link or not a regular file."""
+    """Binary reader of a log file; ``OSError`` when it is missing, a symbolic or hard link or not a
+    regular file."""
     fd = _open_regular(path, os.O_RDONLY)
     return os.fdopen(fd, "rb")
 
@@ -101,8 +116,8 @@ def rotate_worker_log(
     """
     try:
         info = os.lstat(log_path)
-        if not stat.S_ISREG(info.st_mode) or info.st_size <= max_bytes:
-            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 or info.st_size <= max_bytes:
+            return  # a link or special file stays where it is: ``open_worker_log`` refuses it
         from hermes_cli.kanban_db_dispatch import _positive_int
         backup_count = _positive_int(backup_count, DEFAULT_LOG_BACKUP_COUNT, minimum=0)
         if backup_count == 0:
@@ -198,11 +213,13 @@ def _expected_account(info, folder) -> bool:
 def _move_log_to_new_file(log_path: Path) -> None:
     """Move the log to ``<log>.prev`` and carry its history into a new file. An earlier run's process
     that is still alive keeps its descriptor on the moved file, so its late output and exit trailer
-    cannot land in the new run's section. A link or special file is neither moved nor copied."""
+    cannot land in the new run's section. A symbolic or hard link or special file is neither moved nor
+    copied."""
     rotate_worker_log(log_path, *worker_log_rotation_config())
     previous = log_path.with_name(log_path.name + ".prev")
     try:
-        if not stat.S_ISREG(os.lstat(log_path).st_mode):
+        info = os.lstat(log_path)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
             return  # ``open_worker_log`` refuses it
         os.replace(log_path, previous)
     except OSError:
