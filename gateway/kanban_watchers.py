@@ -57,6 +57,20 @@ class GatewayKanbanWatchersMixin:
             await asyncio.sleep(min(1.0, interval - slept))
             slept += 1.0
 
+    def _kanban_spawn_hold(self) -> Optional[str]:
+        """Why the dispatcher must start no new worker now; None when it may.
+
+        A restart waits for the gateway to go idle and every worker is new work, so a steady queue
+        would postpone it without bound. Read live: a failed restart or a released drain resumes.
+        """
+        if getattr(self, "_restart_requested", False):
+            return "restart pending"
+        if getattr(self, "_draining", False):
+            return "gateway draining"
+        if getattr(self, "_external_drain_active", False):
+            return "external drain engaged"
+        return None
+
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
         """Poll ``kanban_notify_subs`` and deliver terminal events to users.
 
@@ -279,7 +293,8 @@ class GatewayKanbanWatchersMixin:
         bad_ticks = 0
         last_warn_at = 0
         results: Optional[list] = None
-        dispatcher = _KanbanDispatcher(_kb, settings)
+        spawns_held = False
+        dispatcher = _KanbanDispatcher(_kb, settings, self._kanban_spawn_hold)
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
         while self._running:
@@ -307,7 +322,16 @@ class GatewayKanbanWatchersMixin:
                         await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
                     results = await _to_thread_process_service(dispatcher.tick_once)
                     any_spawned = _log_spawn_results(results)
-                    ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
+                    hold = self._kanban_spawn_hold()
+                    if bool(hold) != spawns_held:  # log the edges, not every tick
+                        spawns_held = bool(hold)
+                        if hold:
+                            logger.info("kanban dispatcher: %s; holding new worker spawns (ready cards "
+                                        "stay queued, reclaim continues)", hold)
+                        else:
+                            logger.info("kanban dispatcher: hold cleared; resuming worker spawns")
+                    # A held queue is not a stuck one.
+                    ready_pending = not hold and await _to_thread_process_service(dispatcher.ready_nonempty)
                     bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:

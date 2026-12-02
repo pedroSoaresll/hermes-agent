@@ -2251,6 +2251,7 @@ def dispatch_once(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    spawn_hold: Optional[Callable[[], object]] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -2274,6 +2275,7 @@ def dispatch_once(
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
             reconcile_orphans=reconcile_orphans,
+            spawn_hold=spawn_hold,
         )
 
     try:
@@ -2291,7 +2293,7 @@ def dispatch_once(
             # Still under the dispatch lock: periodic PASSIVE WAL checkpoint.
             _kbc._maybe_checkpoint_wal(conn, db_path)
     # Lock released. Fire the tick observer strictly OUTSIDE the critical
-    # section: a slow subscriber must never stall a sibling dispatcher's tick.
+    # section (#56066, #64231): a slow subscriber must never stall a sibling dispatcher's tick.
     _kb._fire_dispatch_tick_hook(result, board=board, dry_run=dry_run)
     return result
 
@@ -2574,9 +2576,6 @@ def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
     return name
 
 
-# The dispatch lock has been released here. Fire the tick observer strictly OUTSIDE the single-writer
-# critical section (#56066 sweeper finding / #64231 disposition): a slow subscriber must never extend the
-# lock hold and stall a sibling dispatcher's tick.
 def _dispatch_once_locked(
     conn: sqlite3.Connection,
     *,
@@ -2591,17 +2590,22 @@ def _dispatch_once_locked(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    spawn_hold: Optional[Callable[[], object]] = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
     call ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording
     the PID so later ticks catch crashes before the TTL. Cap semantics:
-    :func:`_tick_spawn_budget`."""
+    :func:`_tick_spawn_budget`. While ``spawn_hold()`` is truthy (re-read per
+    row) reclaim and promotion run, but no ready/review row is claimed or written."""
     result = DispatchResult()
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    held = spawn_hold or bool  # ``bool()`` is False: nothing holds
+    if held():
+        return result
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2612,15 +2616,11 @@ def _dispatch_once_locked(
     # Review rows are enumerated up front so the budget split can see whether review work exists.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
     review_rows = hold_waiting_claims(conn, review_rows, result, dry_run=dry_run)
-    # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
+    # Per-profile cap (#21582). Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
     # review rows the lane loop would refuse this tick.
     per_profile_cap = max_in_progress_per_profile if (
-        # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
-        # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
-        # workloads from melting a single profile's local model / API quota / browser pool while leaving
-        # other profiles idle.
         isinstance(max_in_progress_per_profile, int)
         and max_in_progress_per_profile > 0
     ) else None
@@ -2650,7 +2650,7 @@ def _dispatch_once_locked(
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
     for row in ready_rows:
-        if ready_budget is not None and spawned >= ready_budget:
+        if held() or (ready_budget is not None and spawned >= ready_budget):
             break
         row_assignee = row["assignee"]
         if not row_assignee:
@@ -2665,7 +2665,7 @@ def _dispatch_once_locked(
     # checks the FULL shared ``spawn_budget`` — the reservation above caps the
     # ready lane, it grants no extra capacity here.
     for row in review_rows:
-        if spawn_budget is not None and spawned >= spawn_budget:
+        if held() or (spawn_budget is not None and spawned >= spawn_budget):
             break
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
