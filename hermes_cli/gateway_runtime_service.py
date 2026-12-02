@@ -76,8 +76,12 @@ def pinned_by_system_unit(home: Path, *, deadline: float) -> bool:
     not be able to read. Unlike ``gateway._bare_unit_pinned_home`` this asks about the system unit
     unprivileged: it answers only for that exact root, never a ``profiles/<name>`` home (the alias
     that guard is for) nor the account default (which already owns the bare name in both scopes),
-    and never renames the lifecycle verbs' units. A manager that does not answer, or answers in
-    C escapes, pins nothing. Linux only, like that guard.
+    and never renames the lifecycle verbs' units. Linux only, like that guard.
+
+    With that unit installed, a manager that answers pins only the home it names. One that cannot
+    say (a non-zero exit, no ``systemctl``, C escapes, a link loop) raises ``service_identity_unverified``
+    with ``starting``: cannot tell is a wait for that manager, never permission to spawn or restart
+    beside the unit. ``remaining()``'s ``TimeoutError`` and ``subprocess.TimeoutExpired`` propagate as-is.
     """
     from hermes_cli import gateway as gw
     from hermes_cli.gateway_runtime_service_identity import environment_pairs
@@ -87,14 +91,19 @@ def pinned_by_system_unit(home: Path, *, deadline: float) -> bool:
     if (not gw.is_linux() or named_profile_home(home) is not None
             or home == account_default_hermes_home().resolve() or not _exists(gw._SYSTEM_UNIT_DIR / unit)):
         return False
+    argv = [*gw._systemctl_cmd(True), "show", unit, "--property=Environment", "--value"]
     try:
-        result = _run([*gw._systemctl_cmd(True), "show", unit, "--property=Environment", "--value"], deadline)
-        pinned = environment_pairs(result.stdout.strip()).get("HERMES_HOME", "") if not result.returncode else ""
-        return Path(pinned).is_absolute() and Path(pinned).resolve() == home
-    except TimeoutError:  # an OSError too: a spent budget is the caller's verdict, not "unpinned"
+        result = _run(argv, deadline)
+        if not result.returncode:
+            pinned = environment_pairs(result.stdout.strip()).get("HERMES_HOME", "")
+            return Path(pinned).is_absolute() and Path(pinned).resolve() == home
+        detail = _child_failure(argv, result.returncode, result.stderr or result.stdout)
+    except TimeoutError:  # an OSError subclass, so caught first: a spent budget is not an answer
         raise
-    except (OSError, ValueError, RuntimeError):  # no systemctl, undecodable or C-escaped output, a link loop
-        return False
+    except (OSError, ValueError, RuntimeError) as exc:  # no systemctl, undecodable or C-escaped output, a link loop
+        detail = _unverified_detail(exc)
+    raise RuntimeStartError("service_identity_unverified", "starting",
+                            detail=f"cannot tell whether {unit} pins {home}: {detail}")
 
 
 @dataclass(frozen=True)

@@ -150,16 +150,17 @@ def refuse_restart_beside_pinning_system_unit(home: Path) -> None:
     the unit between restarts they started an unmanaged gateway outside its cgroup and secrets, which
     held the instance lock while ``Restart=always`` crash-looped against it, and ``--all`` also killed
     the unit's live gateway to race its manager with a replacement. That manager owns this home's
-    restarts; an installed bare system unit whose manager does not answer in time is refused too.
+    restarts; with the bare system unit installed, a manager that cannot say which home it pins (no
+    answer in time, an error, output this cannot read) is refused too: cannot tell is never permission.
     A caller whose own naming sees the unit (root's ``_bare_unit_pinned_home``) restarts it itself.
     """
     import subprocess
     import time
     from hermes_cli import gateway as gw
-    from hermes_cli.gateway_runtime_service import pinned_by_system_unit
+    from hermes_cli.gateway_runtime_service import RuntimeStartError, pinned_by_system_unit
     try:
         pinned = pinned_by_system_unit(home, deadline=time.monotonic() + 10)
-    except (subprocess.TimeoutExpired, TimeoutError):
+    except (subprocess.TimeoutExpired, TimeoutError, RuntimeStartError):
         pinned = True
     if not pinned or gw._installed_service_kind() is not None:
         return

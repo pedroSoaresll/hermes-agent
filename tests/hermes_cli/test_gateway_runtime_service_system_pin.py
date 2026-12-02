@@ -160,7 +160,7 @@ def test_discovery_takes_the_pin_from_the_manager_whatever_the_unit_file_says(ro
 
 
 @pytest.mark.parametrize("case", ["no_unit", "manager_pins_another_home", "overridden_first_line",
-                                  "harness_beside_pinned_root", "manager_refuses", "c_escaped_environment"])
+                                  "harness_beside_pinned_root"])
 def test_a_home_the_manager_does_not_pin_keeps_its_own_name(root, tmp_path, monkeypatch, case):
     home, other = root, tmp_path / "other"
     other.mkdir()
@@ -174,10 +174,6 @@ def test_a_home_the_manager_does_not_pin_keeps_its_own_name(root, tmp_path, monk
     if case == "harness_beside_pinned_root":
         home = tmp_path / "harness"
         home.mkdir()
-    if case == "manager_refuses":
-        supervisor["pin_rc"] = 1
-    if case == "c_escaped_environment":
-        supervisor["environment"] = f"HERMES_HOME={root} \"GREETING=a\\x20b\""
     calls = _supervise(tmp_path, monkeypatch, root, **supervisor)
 
     assert _discover(home) is None
@@ -185,6 +181,43 @@ def test_a_home_the_manager_does_not_pin_keeps_its_own_name(root, tmp_path, monk
     assert not [call for call in asked if "start" in call]
     if case == "no_unit":
         assert asked == [], "with no unit installed the service manager is never asked"
+
+
+def _manager_cannot_tell(tmp_path, monkeypatch, root, case, **unit_state):
+    """The system unit is installed, but its manager cannot say which home it pins."""
+    if case == "manager_refuses":
+        unit_state["pin_rc"] = 1
+    if case == "c_escaped_environment":
+        unit_state["environment"] = f"HERMES_HOME={root} \"GREETING=a\\x20b\""
+    calls = _supervise(tmp_path, monkeypatch, root, **unit_state)
+    if case == "manager_missing":
+        from hermes_cli import gateway as gw
+        missing = str(tmp_path / "no-such-supervisor")
+        monkeypatch.setattr(gw, "_systemctl_cmd", lambda system=False: [missing] + ([] if system else ["--user"]))
+    return calls
+
+
+PIN_UNKNOWN = ["manager_refuses", "c_escaped_environment", "manager_missing"]
+
+
+@pytest.mark.parametrize("home", ["root", "named_profile"])
+@pytest.mark.parametrize("case", PIN_UNKNOWN)
+def test_a_pin_the_manager_cannot_tell_is_waited_for_never_spawned(root, tmp_path, monkeypatch, case, home):
+    """Cannot tell is never permission: a spawn beside the unit would crash-loop it on the instance lock."""
+    from hermes_cli import gateway_runtime as runtime
+    from hermes_cli.gateway_client import GatewayUnavailableError
+    from hermes_cli.gateway_owner_restart import restartable
+    _install_system_unit(tmp_path, root)
+    calls = _manager_cannot_tell(tmp_path, monkeypatch, root, case, state="activating")
+    _no_unmanaged_spawn(monkeypatch)
+    requested = root / "profiles" / "coder" if home == "named_profile" else root
+    monkeypatch.setenv("HERMES_HOME", str(requested))
+
+    result = runtime.ensure_gateway_runtime(requested, timeout=2.0)
+
+    assert (result.state, result.reason_code) == ("starting", "service_identity_unverified")
+    assert restartable(GatewayUnavailableError("Gateway not ready", result.state, result.reason_code))
+    assert not [call for call in _calls(calls) if "start" in call]
 
 
 # What an unprivileged client gets from ensure while the system unit is not ready: a retryable
@@ -332,10 +365,11 @@ def _lifecycle_without_a_unit_it_can_name(monkeypatch, root):
     return gw
 
 
+@pytest.mark.parametrize("pin", ["answered", *PIN_UNKNOWN])
 @pytest.mark.parametrize("detach", [True, False], ids=["update_recovery_detach", "foreground"])
-def test_restart_never_replaces_the_gateway_a_system_unit_pins(root, tmp_path, monkeypatch, capsys, detach):
+def test_restart_never_replaces_the_gateway_a_system_unit_pins(root, tmp_path, monkeypatch, capsys, detach, pin):
     _install_system_unit(tmp_path, root)
-    _supervise(tmp_path, monkeypatch, root, state="activating", env_file=True)
+    _manager_cannot_tell(tmp_path, monkeypatch, root, pin, state="activating", env_file=True)
     gw = _lifecycle_without_a_unit_it_can_name(monkeypatch, root)
 
     with pytest.raises(SystemExit) as exited:
@@ -345,10 +379,12 @@ def test_restart_never_replaces_the_gateway_a_system_unit_pins(root, tmp_path, m
     assert "sudo systemctl restart hermes-gateway.service" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("pin", ["answered", "manager_refuses"])
 @pytest.mark.parametrize("host", ["running", "down"])
-def test_restart_all_never_kills_or_replaces_the_gateway_a_system_unit_pins(root, tmp_path, monkeypatch, capsys, host):
+def test_restart_all_never_kills_or_replaces_the_gateway_a_system_unit_pins(root, tmp_path, monkeypatch, capsys, host, pin):
     _install_system_unit(tmp_path, root)
-    _supervise(tmp_path, monkeypatch, root, state="active" if host == "running" else "activating", env_file=True)
+    _manager_cannot_tell(tmp_path, monkeypatch, root, pin,
+                         state="active" if host == "running" else "activating", env_file=True)
     gw = _lifecycle_without_a_unit_it_can_name(monkeypatch, root)
     owner = SimpleNamespace(pid=4242, profiles=["default", "coder"], home=root, describe=lambda: "host")
     monkeypatch.setattr(gw, "_host_multiplexer_for_all_verb", lambda: owner if host == "running" else None)
