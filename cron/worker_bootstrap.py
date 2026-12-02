@@ -58,11 +58,14 @@ def worker_bootstrap() -> None:
 
 def finish_worker_boot() -> None:
     """Run ``hermes_bootstrap`` before the worker reads its payload; may relaunch the worker.
+    The worker also yields to the host here, before it starts a thread or a subprocess.
 
     Not from ``worker_bootstrap()``: while ``-m cron.scheduler`` executes ``cron/__init__.py``,
     ``sys.argv[0]`` is still ``-m`` and ``__main__`` has no spec, so the relaunch command could
     not name the module to re-run. In ``__main__`` both are set.
     """
     import hermes_bootstrap
+    from agent.worker_priority import yield_to_host  # after the boot: ``agent`` needs dependencies
 
+    yield_to_host()
     os.environ.pop(WORKER_MARKER, None)
