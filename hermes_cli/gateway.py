@@ -3123,9 +3123,8 @@ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) 
         path_entries = [e for e in _target_node_entries if e not in path_entries] + path_entries
         user_home = Path(home_dir)
         identity_lines = f"User={username}\nGroup={group_name}\n"
-        # Restart-safe cron/Kanban workers cross `systemd-run --user`, which needs this user's manager;
-        # without the ordering the gateway and user@<uid>.service race at boot and the one-shot bus
-        # adoption in run_gateway() can miss (#104893).
+        # Restart-safe cron/Kanban workers cross `systemd-run --user`, which needs this user's manager; unordered,
+        # the gateway and user@<uid>.service race at boot and run_gateway()'s one-shot bus adoption misses (#104893).
         ordering_lines = f"After=user@{uid}.service\nWants=user@{uid}.service\n"
         env_lines = (
             f'Environment="HOME={home_dir}"\n'
@@ -3178,6 +3177,7 @@ SuccessExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}
 RestartPreventExitStatus={GATEWAY_FATAL_CONFIG_EXIT_CODE}
 KillMode=mixed
 KillSignal=SIGTERM
+OOMPolicy=continue
 ExecReload=/bin/kill -USR1 $MAINPID
 ExecStop=-{_systemd_command(stop_mark)}
 ExecStopPost=-{_systemd_command(cleanup)}

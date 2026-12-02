@@ -22,6 +22,8 @@ import sys
 import threading
 import time
 
+from agent.worker_priority import yield_to_host
+
 logger = logging.getLogger(__name__)
 
 # Why a worker's catch-all error frame was sent: fixed tokens only, because the frame crosses to
@@ -548,6 +550,7 @@ def hello():
 
 
 def main():
+    yield_to_host()  # first: threads and tool subprocesses inherit it
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     # This process's own stderr only, never the channel. The owner drains it into the profile's
