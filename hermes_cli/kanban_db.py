@@ -15,6 +15,7 @@ locks). Schema: tasks, task_links, task_comments, task_events, task_runs, attach
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import re
@@ -4306,14 +4307,12 @@ def read_worker_log(
     task_id: str, *, tail_bytes: Optional[int] = None, board: Optional[str] = None,
 ) -> Optional[str]:
     """Worker log text (last ``tail_bytes`` when set); None when the file is missing."""
-    path = worker_log_path(task_id, board=board)
-    if not path.exists():
-        return None
+    from hermes_cli.kanban_worker_log import open_log_for_read
     try:
-        if tail_bytes is None:
-            return path.read_text(encoding="utf-8-sig", errors="replace")
-        size = path.stat().st_size
-        with open(path, "rb") as f:
+        with open_log_for_read(worker_log_path(task_id, board=board)) as f:
+            if tail_bytes is None:
+                return io.TextIOWrapper(f, encoding="utf-8-sig", errors="replace").read()
+            size = os.fstat(f.fileno()).st_size
             if size > tail_bytes:
                 f.seek(size - tail_bytes)
                 # Skip the partial first line unless the window has no newline

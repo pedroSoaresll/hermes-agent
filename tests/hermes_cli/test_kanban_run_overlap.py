@@ -243,3 +243,40 @@ def test_an_exit_reaped_in_the_second_of_the_claim_does_not_settle_the_spawn(boa
     assert kbd.detect_crashed_workers(conn) == [tid]
 
     assert _events(conn, tid, "protocol_violation") == 0
+
+
+def test_a_deferred_review_card_does_not_withhold_the_only_spawn_slot(board, sleeper, monkeypatch):
+    conn = board
+    held = kb.create_task(conn, title="review still running", assignee="coder")
+    run_id = _claim(conn, held)
+    worker = sleeper()
+    kbd._set_worker_pid(conn, held, worker.pid, run_id=run_id)
+    _review_requested(conn, held, run_id)
+    ready = kb.create_task(conn, title="waiting for the slot", assignee="coder")
+    monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
+
+    result = kbd.dispatch_once(conn, spawn_fn=lambda _task, _workspace: None, max_spawn=1)
+
+    assert [spawned[0] for spawned in result.spawned] == [ready]
+    assert result.respawn_guarded == [(held, "claim_deferred")]
+    assert (_events(conn, held, "claim_deferred"), _events(conn, held, "respawn_guarded")) == (1, 0)
+
+
+@pytest.mark.parametrize("profiles", [None, lambda _name: True], ids=["no-profiles", "profiles"])
+@pytest.mark.parametrize("end_run, probe_name", [
+    (_self_blocked, "has_spawnable_ready"), (_review_requested, "has_spawnable_review")])
+def test_a_card_whose_claim_would_wait_is_not_spawnable(board, sleeper, monkeypatch, end_run, probe_name, profiles):
+    conn = board
+    tid = kb.create_task(conn, title="held", assignee="coder")
+    run_id = _claim(conn, tid)
+    worker = sleeper()
+    kbd._set_worker_pid(conn, tid, worker.pid, run_id=run_id)
+    end_run(conn, tid, run_id)
+    monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: profiles)
+    probe = getattr(kbd, probe_name)
+
+    assert probe(conn) is False
+    assert _events(conn, tid, "claim_deferred") == 0
+
+    _end(worker)
+    assert probe(conn) is True

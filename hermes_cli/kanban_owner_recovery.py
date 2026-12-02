@@ -415,12 +415,10 @@ def _executing_pid(conn, task_id, run) -> Optional[int]:
     return None
 
 
-def claim_waits_for_ended_run(conn, task_id, now) -> bool:
-    """True while a recently ended run of the card still executes (a worker that blocked, completed
-    or requested review keeps running for a while): claiming now would put two workers in one
-    workspace. Bounded by one claim TTL after the run ended, so a wedged process, or a reused pid
-    whose identity was never recorded, cannot hold the card forever. Writes one ``claim_deferred``
-    event per run and pid. Caller holds the write txn."""
+def _ended_run_still_executing(conn, task_id, now) -> Optional[tuple[int, int]]:
+    """``(run id, pid)`` of a recently ended run of the card whose process still executes, else
+    None. Bounded by one claim TTL after the run ended, so a wedged process, or a reused pid whose
+    identity was never recorded, cannot hold the card forever. Read-only."""
     from hermes_cli import kanban_db as kb
     runs = conn.execute(
         "SELECT id, worker_pid, worker_started_at, claim_lock FROM task_runs "
@@ -428,14 +426,48 @@ def claim_waits_for_ended_run(conn, task_id, now) -> bool:
         (task_id, now - kb.DEFAULT_CLAIM_TTL_SECONDS)).fetchall()
     for run in runs:
         pid = _executing_pid(conn, task_id, run)
-        if pid is None:
+        if pid is not None:
+            return run["id"], pid
+    return None
+
+
+def claim_waits_for_ended_run(conn, task_id, now) -> bool:
+    """True while a recently ended run of the card still executes (a worker that blocked, completed
+    or requested review keeps running for a while): claiming now would put two workers in one
+    workspace. Writes one ``claim_deferred`` event per run and pid. Caller holds the write txn."""
+    from hermes_cli import kanban_db as kb
+    waiting = _ended_run_still_executing(conn, task_id, now)
+    if waiting is None:
+        return False
+    run_id, pid = waiting
+    payload = {"reason": "ended_run_still_executing", "pid": pid}
+    last = kb._latest_event(conn, task_id, "claim_deferred", run_id=run_id)
+    if last is None or kb._json_dict(last["payload"]) != payload:
+        kb._append_event(conn, task_id, "claim_deferred", payload, run_id=run_id)
+    return True
+
+
+def rows_not_waiting(conn, rows) -> list:
+    """The ``rows`` (each with an ``id``) whose claim would not wait for an ended run. Read-only."""
+    now = int(time.time())
+    return [row for row in rows if _ended_run_still_executing(conn, row["id"], now) is None]
+
+
+def hold_waiting_claims(conn, rows, result, *, dry_run: bool) -> list:
+    """One lane's ``rows`` without those whose claim would wait, so none of them reserves or uses a
+    spawn slot. Each is listed in ``result.respawn_guarded`` and, outside a dry run, gets its
+    ``claim_deferred`` event."""
+    from hermes_cli import kanban_db as kb
+    free = rows_not_waiting(conn, rows)
+    free_ids = {row["id"] for row in free}
+    for row in rows:
+        if row["id"] in free_ids:
             continue
-        payload = {"reason": "ended_run_still_executing", "pid": pid}
-        last = kb._latest_event(conn, task_id, "claim_deferred", run_id=run["id"])
-        if last is None or kb._json_dict(last["payload"]) != payload:
-            kb._append_event(conn, task_id, "claim_deferred", payload, run_id=run["id"])
-        return True
-    return False
+        result.respawn_guarded.append((row["id"], "claim_deferred"))
+        if not dry_run:
+            with kb.write_txn(conn):
+                claim_waits_for_ended_run(conn, row["id"], int(time.time()))
+    return free
 
 
 # ``(board file, task id, run id) -> (pid, fingerprint, claim lock)`` of children that started while

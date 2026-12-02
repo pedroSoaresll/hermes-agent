@@ -28,7 +28,8 @@ from typing import TYPE_CHECKING
 
 from hermes_cli.kanban_worker_log import EXIT_TRAILER_RE as _EXIT_TRAILER_RE
 from hermes_cli._startup_fast import project_root_str
-from hermes_cli.kanban_owner_recovery import publish_worker_pid, record_unrecorded_worker_pids
+from hermes_cli.kanban_owner_recovery import (
+    hold_waiting_claims, publish_worker_pid, record_unrecorded_worker_pids, rows_not_waiting)
 from hermes_cli.kanban_worker_log import latest_run_section
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 from hermes_cli.kanban_worker_log import worker_log_exit_code as _worker_log_exit_code
@@ -142,7 +143,8 @@ class DispatchResult:
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
     (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
-    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment)."""
+    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment);
+    ``"claim_deferred"`` when an ended run of the card still executes."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -2049,11 +2051,9 @@ def dispatch_profile_allowlist_summary() -> str:
 
 
 def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
-    rows = conn.execute(
-        "SELECT DISTINCT assignee FROM tasks "
-        "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
-        (status,),
-    ).fetchall()
+    rows = rows_not_waiting(conn, conn.execute(
+        "SELECT id, assignee FROM tasks WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
+        (status,)).fetchall())
     if not rows:
         return False
     profile_exists = _profile_exists_fn()
@@ -2608,10 +2608,10 @@ def _dispatch_once_locked(
     if not may_spawn:
         return result
 
-    ready_rows = _lane_rows(conn, "ready")
-    # Review rows are enumerated up front so the budget split can see whether
-    # review work exists at all.
+    ready_rows = hold_waiting_claims(conn, _lane_rows(conn, "ready"), result, dry_run=dry_run)
+    # Review rows are enumerated up front so the budget split can see whether review work exists.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
+    review_rows = hold_waiting_claims(conn, review_rows, result, dry_run=dry_run)
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
