@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -136,15 +137,34 @@ def worker_log_exit_code(task_id: str, board: Optional[str] = None) -> Optional[
     return int(matches[-1]) if matches else None
 
 
+def _move_log_to_new_file(log_path: Path) -> None:
+    """Move the log to ``<log>.prev`` and carry its history into a new file. An earlier run's process
+    that is still alive keeps its descriptor on the moved file, so its late output and exit trailer
+    cannot land in the new run's section."""
+    rotate_worker_log(log_path, *worker_log_rotation_config())
+    previous = log_path.with_name(log_path.name + ".prev")
+    try:
+        os.replace(log_path, previous)
+    except OSError:
+        return  # no log yet, or it cannot be moved (Windows refuses while it is held open): append
+    with contextlib.suppress(OSError):  # another account's file in a shared-group home
+        previous.chmod(previous.stat().st_mode & 0o7770)
+    with open_worker_log(log_path) as fresh, open(previous, "rb") as history:
+        shutil.copyfileobj(history, fresh)
+
+
 def open_task_worker_log(task, board: Optional[str]):
-    """Append-mode per-task log (a re-run on unblock appends, never overwrites),
-    rotated first. Anchored at the board root (not the shared kanban root) so
+    """Per-task log (a re-run on unblock appends to its history, never overwrites), one file
+    per run so no earlier process writes into it, rotated first. Anchored at the board root (not the shared kanban root) so
     `hermes kanban log` reads its own file and boards sharing task ids don't
     collide. Reached as ``kanban_db_dispatch._open_worker_log``."""
     from hermes_cli import kanban_db as _kb
     log_path = _kb.worker_log_path(task.id, board=board)
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    run_id = getattr(task, "current_run_id", None)
+    if run_id is not None:
+        _move_log_to_new_file(log_path)
     log_f = open_worker_log(log_path)
-    if getattr(task, "current_run_id", None) is not None:
-        write_run_header(log_f, task.current_run_id)
+    if run_id is not None:
+        write_run_header(log_f, run_id)
     return log_f

@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 
 from hermes_cli.kanban_worker_log import EXIT_TRAILER_RE as _EXIT_TRAILER_RE
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.kanban_owner_recovery import publish_worker_pid, record_unrecorded_worker_pids
 from hermes_cli.kanban_worker_log import latest_run_section
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 from hermes_cli.kanban_worker_log import worker_log_exit_code as _worker_log_exit_code
@@ -259,6 +260,13 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
     return ("nonzero_exit", code)
+
+
+def _forget_exit_reaped_before(pid: int, spawned_at: float) -> None:
+    """A fresh child on a recycled pid: an exit reaped before its spawn is not its exit, even within
+    the same whole second as the run's start."""
+    if _recent_worker_exits.get(pid, (0, spawned_at))[1] < spawned_at:
+        _recent_worker_exits.pop(pid, None)
 
 
 def reap_worker_zombies() -> list[int]:
@@ -1741,14 +1749,14 @@ def _record_task_failure(
         return True
 
 
-def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int, *, run_id=None, claim_lock=None) -> None:
+def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int, *, run_id=None, claim_lock=None, started_at=None) -> None:
     """Publish the launcher only while this claim has no executing worker yet, together with its
     restart-stable fingerprint (``_process_fingerprint``); the ``spawned`` event carries both. The
     fingerprint is what lets every later liveness/kill decision tell OUR worker from a process that
     recycled the PID after a reboot. A failed capture is persisted as ``UNVERIFIED_WORKER_FINGERPRINT``,
     never NULL: NULL is the legacy pre-fingerprint row whose bare-PID kill authority a new spawn must
     not inherit."""
-    started_at = _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
+    started_at = started_at or _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
     with _kb.write_txn(conn):
         if run_id is None:
             run_id = _kb._current_run_id(conn, task_id)
@@ -2396,7 +2404,7 @@ def _dispatch_lane_task(
     try:
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
-            _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
+            publish_worker_pid(conn, claimed, int(pid))
         # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
         _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
         # consecutive_failures is deliberately NOT reset here: resetting on
@@ -2434,6 +2442,7 @@ def _run_reclaim_phase(
 ) -> None:
     """Reclaim stale/orphaned/crashed/timed-out running tasks, then promote."""
     reap_worker_zombies()
+    record_unrecorded_worker_pids(conn)  # before any reclaim judges a row with no pid
     result.reaped_terminal_workers = reap_terminal_workers(conn)
     result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
     if reconcile_orphans:
@@ -3050,7 +3059,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     cmd = _restart_safe_worker_argv(task, cmd)
     from tools.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
-    log_f = _open_worker_log(task, board)
+    log_f, spawned_at = _open_worker_log(task, board), time.time()
     try:
         proc = subprocess.Popen(
             cmd,
@@ -3068,6 +3077,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
             "`hermes` executable not found on PATH. "
             "Install Hermes Agent or activate its venv before running the kanban dispatcher."
         )
+    _forget_exit_reaped_before(proc.pid, spawned_at)
     # Intentionally NOT closing log_f: the child keeps writing after return;
     # the OS-level FD stays open in the child until it exits.
     if _kb._IS_WINDOWS:

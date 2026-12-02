@@ -2328,6 +2328,9 @@ def _claim_and_open_run(
 ) -> Optional[int]:
     """CAS ``source_status -> running`` (and still ``expect_assignee``'s, when given), open a run row, emit
     ``claimed``; None when the CAS lost. Resets the card's pid: an earlier run's would settle this one."""
+    from hermes_cli.kanban_owner_recovery import claim_waits_for_ended_run
+    if claim_waits_for_ended_run(conn, task_id, now):
+        return None
     cur = conn.execute(
         f"""
         UPDATE tasks
@@ -2373,11 +2376,8 @@ def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
 ) -> Optional[Task]:
-    """Atomically transition ``ready -> running``.
-
-    Returns the claimed ``Task`` on success, ``None`` if the task was
-    already claimed (or is not ``ready``, or no longer ``expect_assignee``'s).
-    """
+    """Atomically ``ready -> running``: the claimed ``Task``, or ``None`` when already claimed, not
+    ``ready``, no longer ``expect_assignee``'s, or an ended run of it still executes."""
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
