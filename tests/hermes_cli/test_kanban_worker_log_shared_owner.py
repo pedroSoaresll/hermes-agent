@@ -28,6 +28,7 @@ def _as_non_owner(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
     monkeypatch.setattr(kwl.os, "open", _open)
     monkeypatch.setattr(kwl.os, "chmod", _chmod)
+    monkeypatch.setattr(kwl.os, "fchmod", _chmod)
     monkeypatch.setattr(kwl, "worker_log_rotation_config", lambda: (1 << 20, 1))
     return opened
 

@@ -15,6 +15,7 @@ locks). Schema: tasks, task_links, task_comments, task_events, task_runs, attach
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import re
@@ -2326,14 +2327,17 @@ def _claim_and_open_run(
     conn: sqlite3.Connection, task_id: str, source_status: str, lock: str, expires: int, now: int,
     *, event_extra: Optional[dict] = None, expect_assignee: Optional[str] = None,
 ) -> Optional[int]:
-    """CAS ``source_status -> running`` (and still ``expect_assignee``'s, when given), open a
-    run row, emit ``claimed``; None when the CAS lost. Caller holds the txn."""
+    """CAS ``source_status -> running`` (and still ``expect_assignee``'s, when given), open a run row, emit
+    ``claimed``; None when the CAS lost. Resets the card's pid: an earlier run's would settle this one."""
+    from hermes_cli.kanban_owner_recovery import claim_waits_for_ended_run
+    if claim_waits_for_ended_run(conn, task_id, now):
+        return None
     cur = conn.execute(
         f"""
         UPDATE tasks
            SET status        = 'running',
                claim_lock    = ?,
-               claim_expires = ?,
+               claim_expires = ?, worker_pid = NULL, worker_started_at = NULL,
                started_at    = COALESCE(started_at, ?)
          WHERE id = ?
            AND status = '{source_status}'
@@ -2373,11 +2377,8 @@ def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
 ) -> Optional[Task]:
-    """Atomically transition ``ready -> running``.
-
-    Returns the claimed ``Task`` on success, ``None`` if the task was
-    already claimed (or is not ``ready``, or no longer ``expect_assignee``'s).
-    """
+    """Atomically ``ready -> running``: the claimed ``Task``, or ``None`` when already claimed, not
+    ``ready``, no longer ``expect_assignee``'s, or an ended run of it still executes."""
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
@@ -4306,14 +4307,12 @@ def read_worker_log(
     task_id: str, *, tail_bytes: Optional[int] = None, board: Optional[str] = None,
 ) -> Optional[str]:
     """Worker log text (last ``tail_bytes`` when set); None when the file is missing."""
-    path = worker_log_path(task_id, board=board)
-    if not path.exists():
-        return None
+    from hermes_cli.kanban_worker_log import open_log_for_read
     try:
-        if tail_bytes is None:
-            return path.read_text(encoding="utf-8-sig", errors="replace")
-        size = path.stat().st_size
-        with open(path, "rb") as f:
+        with open_log_for_read(worker_log_path(task_id, board=board)) as f:
+            if tail_bytes is None:
+                return io.TextIOWrapper(f, encoding="utf-8-sig", errors="replace").read()
+            size = os.fstat(f.fileno()).st_size
             if size > tail_bytes:
                 f.seek(size - tail_bytes)
                 # Skip the partial first line unless the window has no newline

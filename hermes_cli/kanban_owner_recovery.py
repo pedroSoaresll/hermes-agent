@@ -1,8 +1,15 @@
-"""Read-only canonical admission fences for dispatcher reclaim paths."""
+"""Fences that keep two attempts of one card from running side by side: canonical admission
+checks for the reclaim paths, the claim wait for an ended run whose process still executes, and
+spawned pids the board could not record yet."""
 import json
+import logging
+import os
 from pathlib import Path
 import time
+from typing import Optional
 import psutil
+
+_log = logging.getLogger(__name__)
 
 
 def _owner_receipt(conn, task_id):
@@ -390,3 +397,120 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
     result, bound = latest('worker_result'), latest('worker_bound')
     pids = {worker_pid, *([bound.get('pid')] if bound.get('claim_lock') == claim_lock else [])}
     return result.get('exit_code') if result.get('claim_lock') == claim_lock and result.get('pid') in pids else None
+
+
+def _executing_pid(conn, task_id, run) -> Optional[int]:
+    """The ended ``run``'s spawn pid or bound interpreter pid that is still that same process on
+    this host (``_worker_alive``: recorded start-time identity), else None. The caller's own pid
+    is skipped: nothing can wait for itself."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_dispatch import _worker_alive
+    row = kb._latest_event(conn, task_id, "worker_bound", run_id=run["id"])
+    bound = kb._json_dict(row["payload"]) if row else {}
+    for pid, fingerprint, lock in (
+            (run["worker_pid"], run["worker_started_at"], run["claim_lock"]),
+            (bound.get("pid"), bound.get("started_at"), bound.get("claim_lock"))):
+        if pid and int(pid) != os.getpid() and _host_local_lock(lock) and _worker_alive(int(pid), fingerprint):
+            return int(pid)
+    return None
+
+
+def _ended_run_still_executing(conn, task_id, now) -> Optional[tuple[int, int]]:
+    """``(run id, pid)`` of a recently ended run of the card whose process still executes, else
+    None. Bounded by one claim TTL after the run ended, so a wedged process, or a reused pid whose
+    identity was never recorded, cannot hold the card forever. Read-only."""
+    from hermes_cli import kanban_db as kb
+    runs = conn.execute(
+        "SELECT id, worker_pid, worker_started_at, claim_lock FROM task_runs "
+        "WHERE task_id = ? AND ended_at > ? ORDER BY id DESC",
+        (task_id, now - kb.DEFAULT_CLAIM_TTL_SECONDS)).fetchall()
+    for run in runs:
+        pid = _executing_pid(conn, task_id, run)
+        if pid is not None:
+            return run["id"], pid
+    return None
+
+
+def claim_waits_for_ended_run(conn, task_id, now) -> bool:
+    """True while a recently ended run of the card still executes (a worker that blocked, completed
+    or requested review keeps running for a while): claiming now would put two workers in one
+    workspace. Writes one ``claim_deferred`` event per run and pid. Caller holds the write txn."""
+    from hermes_cli import kanban_db as kb
+    waiting = _ended_run_still_executing(conn, task_id, now)
+    if waiting is None:
+        return False
+    run_id, pid = waiting
+    payload = {"reason": "ended_run_still_executing", "pid": pid}
+    last = kb._latest_event(conn, task_id, "claim_deferred", run_id=run_id)
+    if last is None or kb._json_dict(last["payload"]) != payload:
+        kb._append_event(conn, task_id, "claim_deferred", payload, run_id=run_id)
+    return True
+
+
+def rows_not_waiting(conn, rows) -> list:
+    """The ``rows`` (each with an ``id``) whose claim would not wait for an ended run. Read-only."""
+    now = int(time.time())
+    return [row for row in rows if _ended_run_still_executing(conn, row["id"], now) is None]
+
+
+def hold_waiting_claims(conn, rows, result, *, dry_run: bool) -> list:
+    """One lane's ``rows`` without those whose claim would wait, so none of them reserves or uses a
+    spawn slot. Each is listed in ``result.respawn_guarded`` and, outside a dry run, gets its
+    ``claim_deferred`` event."""
+    from hermes_cli import kanban_db as kb
+    free = rows_not_waiting(conn, rows)
+    free_ids = {row["id"] for row in free}
+    for row in rows:
+        if row["id"] in free_ids:
+            continue
+        result.respawn_guarded.append((row["id"], "claim_deferred"))
+        if not dry_run:
+            with kb.write_txn(conn):
+                claim_waits_for_ended_run(conn, row["id"], int(time.time()))
+    return free
+
+
+# ``(board file, task id, run id) -> (pid, fingerprint, claim lock)`` of children that started while
+# the board refused the write. Process-local: a one-shot dispatcher relies on the worker registering
+# itself (``adopt_worker_pid``).
+_unrecorded_pids: dict = {}
+
+
+def _board_file(conn) -> str:
+    return str(conn.execute("PRAGMA database_list").fetchone()[2])
+
+
+def publish_worker_pid(conn, task, pid: int) -> None:
+    """``_set_worker_pid`` for a child that is already running. A failed write (a locked board) must
+    not reach the spawn-failure path, which would release the claim beside that child: the claim is
+    kept and the write retried by ``record_unrecorded_worker_pids``. The fingerprint is captured
+    now, while the number is certainly the child's."""
+    from hermes_cli import kanban_db_dispatch as kbd
+    fingerprint = kbd._process_fingerprint(pid) or kbd.UNVERIFIED_WORKER_FINGERPRINT
+    try:
+        kbd._set_worker_pid(
+            conn, task.id, pid, run_id=task.current_run_id, claim_lock=task.claim_lock, started_at=fingerprint)
+    except Exception:  # health: allow BLE001 -- any escape here releases the claim beside a live child; logged with traceback
+        _log.warning("kanban: pid %s of %s not recorded; keeping its claim and retrying", pid, task.id, exc_info=True)
+        _unrecorded_pids[(_board_file(conn), task.id, task.current_run_id)] = (pid, fingerprint, task.claim_lock)
+
+
+def record_unrecorded_worker_pids(conn) -> None:
+    """Retry the pid writes ``publish_worker_pid`` could not make on this board. A run that ended in
+    the meantime still gets its pid, so the claim wait and the terminal-worker reap can see it."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as kbd
+    board_file = _board_file(conn)
+    for key in [key for key in _unrecorded_pids if key[0] == board_file]:
+        (_, task_id, run_id), (pid, fingerprint, claim_lock) = key, _unrecorded_pids[key]
+        try:
+            kbd._set_worker_pid(conn, task_id, pid, run_id=run_id, claim_lock=claim_lock, started_at=fingerprint)
+            with kb.write_txn(conn):
+                conn.execute(
+                    "UPDATE task_runs SET worker_pid = ?, worker_started_at = ? "
+                    "WHERE id = ? AND task_id = ? AND worker_pid IS NULL AND ended_at IS NOT NULL",
+                    (pid, fingerprint, run_id, task_id))
+        except Exception:  # health: allow BLE001 -- one failed retry must not abort the reclaim phase; logged with traceback
+            _log.warning("kanban: pid %s of %s still not recorded", pid, task_id, exc_info=True)
+            continue
+        del _unrecorded_pids[key]
