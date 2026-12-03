@@ -10,12 +10,13 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import time
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Optional
+from typing import BinaryIO, Optional
 from typing import TYPE_CHECKING
 import contextlib
 
@@ -894,13 +895,17 @@ def _resolve_declared(artifact: str, base: Optional[Path]) -> Optional[Path]:
         return None
 
 
-def _strictly_inside(path: Optional[Path], roots: list[Path]) -> bool:
-    """True iff *path* is a strict descendant of one of *roots*: a link escaping its root
+def _containing_root(path: Optional[Path], roots: list[Path]) -> Optional[Path]:
+    """The root *path* is a strict descendant of, else ``None``: a link escaping its root
     was already followed by ``_resolve_declared``, so it is never copied."""
-    return path is not None and any(path != root and path.is_relative_to(root) for root in roots)
+    if path is None:
+        return None
+    return next((root for root in roots if path != root and path.is_relative_to(root)), None)
 
 
-def _stage_artifact_copy(src: Path, artifact: str, attachment_dir: Path, used: set[Path]) -> Path:
+def _stage_artifact_copy(
+    src: Path, root: Path, artifact: str, attachment_dir: Path, used: set[Path],
+) -> Path:
     """Copy *src* to a fresh name in *attachment_dir*; the source is never touched."""
     problem = None
     if not src.is_file():
@@ -913,7 +918,7 @@ def _stage_artifact_copy(src: Path, artifact: str, attachment_dir: Path, used: s
     try:
         attachment_dir.mkdir(parents=True, exist_ok=True)
         dest = _unique_attachment_path(attachment_dir, src.name, used)
-        _copy_capped(src, dest, artifact)
+        _copy_capped(src, root, dest, artifact)
     except Exception as exc:
         if dest is not None:
             with contextlib.suppress(OSError):
@@ -952,14 +957,15 @@ def _persist_scratch_completion_artifacts(
         if not artifact:
             continue
         src = _resolve_declared(artifact, base)
-        attached = _strictly_inside(src, [attachment_dir.resolve()])
-        if attached or not _strictly_inside(src, roots):
+        attached = _containing_root(src, [attachment_dir.resolve()]) is not None
+        root = _containing_root(src, roots)
+        if attached or root is None:
             persisted.append(artifact)
             if not attached:
                 unpreserved.append(artifact)
             continue
         try:
-            dest = _stage_artifact_copy(src, artifact, attachment_dir, used)
+            dest = _stage_artifact_copy(src, root, artifact, attachment_dir, used)
         except _kb.ArtifactPreservationError:
             _discard_staged_copies(used, attachment_dir)
             raise
@@ -983,9 +989,50 @@ def _discard_staged_copies(copies: Iterable[Path], attachment_dir: Path) -> None
         attachment_dir.rmdir()
 
 
-def _copy_capped(src: Path, dest: Path, artifact: str) -> None:
+def _open_beneath(src: Path, root: Path) -> int:
+    """Descriptor for *src* walked down from *root* one component at a time without
+    following links: *src* was resolved earlier, so a link met now was swapped in by
+    whoever can write there. Non-blocking, so a swapped-in FIFO cannot hang the caller,
+    which holds the board write lock. Windows has neither ``O_DIRECTORY`` nor
+    ``dir_fd``, so only the final open is guarded there."""
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
+        flags |= getattr(os, name, 0)
+    if not hasattr(os, "O_DIRECTORY"):
+        return os.open(src, flags)
+    *parents, leaf = src.relative_to(root).parts
+    directory = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        for part in parents:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return os.open(leaf, flags, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
+@contextlib.contextmanager
+def _open_source(src: Path, root: Path, artifact: str) -> Iterator[BinaryIO]:
+    """*src* opened for copying, checked on the descriptor actually read: a regular file
+    with one name (a second hard link may be a file from outside every source root)."""
+    descriptor = _open_beneath(src, root)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise _kb.ArtifactPreservationError(
+                f"declared scratch artifact is not a regular file with a single link "
+                f"(copy it to a new file): {artifact}"
+            )
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            yield handle
+    finally:
+        os.close(descriptor)
+
+
+def _copy_capped(src: Path, root: Path, dest: Path, artifact: str) -> None:
     """Chunked copy that aborts if the file grows past the attachment cap mid-copy."""
-    with src.open("rb") as source_file, dest.open("xb") as destination_file:
+    with _open_source(src, root, artifact) as source_file, dest.open("xb") as destination_file:
         copied = 0
         while chunk := source_file.read(1024 * 1024):
             copied += len(chunk)
