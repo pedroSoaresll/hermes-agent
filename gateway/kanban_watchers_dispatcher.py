@@ -133,7 +133,7 @@ class _KanbanDispatcher:
     CORRUPT_BOARD_RETRY_AFTER_SECONDS = 300
 
     def __init__(self, kb: Any, settings: _DispatcherSettings,
-                 restart_pending: Callable[[], bool] = lambda: False) -> None:
+                 restart_pending: Callable[[], Optional[str]] = lambda: None) -> None:
         self.kb = kb
         self.settings = settings
         self.restart_pending = restart_pending
