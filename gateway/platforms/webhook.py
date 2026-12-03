@@ -40,7 +40,7 @@ from gateway.platforms._shared import secrets_match, timestamp_fresh
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.tcp_site import start_tcp_site
-from gateway.platforms.webhook_coalesce import WebhookCoalescer, validate_coalesce_config
+from gateway.platforms.webhook_coalesce import PendingEvent, WebhookCoalescer, validate_coalesce_config
 from gateway.platforms.webhook_filters import DEFAULT_SCRIPT_TIMEOUT_SECONDS, WebhookRouteProcessor
 from gateway.platforms.webhook_mcp_events import (
     handle_mcp_event_control, mcp_event_delivery_id, render_mcp_event_prompt)
@@ -53,6 +53,9 @@ logger = logging.getLogger(__name__)
 # distinct from None (no prefix / default).
 _PROFILE_REJECTED = object()
 _UNPARSEABLE = object()
+# Route keys a persisted coalesced delivery is bound to (``WebhookAdapter._route_fingerprint``).
+_FINGERPRINTED_ROUTE_KEYS = ("prompt", "events", "filters", "script", "skills", "mcp_event", "toolsets",
+                             "deliver", "deliver_extra", "mirror_to_session", "signature")
 
 # ``None`` → aiohttp binds BOTH address families. "0.0.0.0" is IPv4-only (unreachable on IPv6-only
 # networks such as Fly.io 6PN); "::" becomes IPv6-only where the kernel sets IPV6_V6ONLY=1, breaking
@@ -238,7 +241,9 @@ class WebhookAdapter(BasePlatformAdapter):
         self._script_timeout_seconds: int = int(extra.get("script_timeout_seconds", DEFAULT_SCRIPT_TIMEOUT_SECONDS))
         self._route_processor = WebhookRouteProcessor(script_timeout_seconds=self._script_timeout_seconds)
         # Opt-in per-route debounce of rapid same-entity events (route ``coalesce`` block). #92066
-        self._coalescer = WebhookCoalescer(dispatch=self._spawn_agent_run, render=self._render_prompt)
+        self._coalescer = WebhookCoalescer(dispatch=self._spawn_agent_run, render=self._render_prompt,
+                                           persist=self._persist_coalesced)
+        self._coalesce_home = None  # pinned at connect(): teardown may run in another scope
 
     @property
     def token(self):
@@ -302,8 +307,118 @@ class WebhookAdapter(BasePlatformAdapter):
         self._mark_connected(listener_base=listener_base_url(self._host, self._port))
         logger.info("[webhook] Listening on %s:%d — routes: %s", self._host or "* (all interfaces, IPv4+IPv6)",
                     self._port, ", ".join(self._routes.keys()) or "(none configured)")
+        self._restore_coalesced()
         self._wire_plugin_handlers(None)
         return True
+
+    def _coalesce_store(self):
+        from gateway.platforms.webhook_coalesce_store import CoalesceStore
+        from hermes_constants import get_hermes_home
+        return CoalesceStore(self._coalesce_home or get_hermes_home())
+
+    def _persist_coalesced(self, entry: PendingEvent) -> None:
+        """Write-ahead of a settling coalesced group (the secret-bearing route config stays out)."""
+        kwargs = entry.dispatch_kwargs
+        store = self._coalesce_store()
+        store.save({"route_name": kwargs["route_name"], "profile": kwargs["profile"],
+                    "event_type": kwargs["event_type"], "delivery_id": entry.delivery_id,
+                    "payload": entry.payload, "prompt": entry.prompt, "count": entry.count,
+                    "superseded": list(entry.superseded), "restores": entry.restores,
+                    "route_fingerprint": self._route_fingerprint(kwargs["route_config"])})
+        store.discard(kwargs["profile"], kwargs["route_name"], entry.superseded)
+
+    def _route_fingerprint(self, route_config: dict) -> Optional[str]:
+        """HMAC, keyed by the route's effective secret, of the route config that shaped a coalesced
+        delivery (prompt, profile binding, events, filters, script, skills, toolsets, delivery target,
+        signature pin). Keyed rather than a hash, so a low-entropy secret is not brute-forceable from the
+        file; a rotated secret changes it too. None without a usable secret."""
+        secret = route_config.get("secret", self._global_secret)
+        if not _is_usable_secret(secret):
+            return None
+        bound = {key: route_config.get(key) for key in _FINGERPRINTED_ROUTE_KEYS}
+        bound["profile"] = [("profile" in route_config), route_config.get("profile")]  # absent ≠ null
+        return _hex_hmac(secret, json.dumps(bound, sort_keys=True, separators=(",", ":"), default=str).encode())
+
+    def _restore_refusal(self, record: dict, route_config: Optional[dict]) -> Optional[str]:
+        """Why a persisted coalesced delivery may not be replayed on this boot (a fixed reason token), else
+        None: the gates a live POST passes in ``_resolve_route`` / ``_handle_webhook``, re-applied to the
+        route config of THIS boot, then the fingerprint of the config it was accepted under. Headers are
+        not persisted, so a ``headers.*`` filter fails closed here."""
+        route_name, profile = record["route_name"], record.get("profile")
+        event_type = record.get("event_type", "unknown")
+        if not route_config:
+            return "route_not_configured"
+        if route_config.get("enabled", True) is False:
+            return "route_disabled"
+        if not isinstance(route_config.get("coalesce"), dict):
+            return "route_not_coalesced"
+        if not self._route_allows_profile(route_config, profile):
+            return "profile_not_bound"
+        if profile is not None and self._served_request_profile(profile) != profile:
+            return "profile_not_served"
+        from gateway.platforms.webhook_ingress import parked_profile_refusal
+        if parked_profile_refusal(self.gateway_runner, profile, route_config,
+                                  lambda: self._admission_source(route_name, profile, record["delivery_id"])):
+            return "profile_refused"
+        allowed_events = route_config.get("events", [])
+        if allowed_events and event_type not in allowed_events:
+            return "event_not_allowed"
+        payload = record["payload"]
+        if not isinstance(payload, dict) or not self._route_processor.route_filters_match(
+                route_config, payload, event_type, {}):
+            return "filtered"
+        stored, current = record.get("route_fingerprint"), self._route_fingerprint(route_config)
+        if not isinstance(stored, str) or current is None or not hmac.compare_digest(stored, current):
+            return "route_config_changed"
+        return None
+
+    def _admission_withdrawn(self) -> bool:
+        """The gateway is draining: the handler is withdrawn or the runner refuses admission."""
+        runner = getattr(self._message_handler, "__self__", None) or self.gateway_runner
+        return self._message_handler is None or getattr(runner, "_draining", False) is True
+
+    def _restore_coalesced(self) -> None:
+        """Re-buffer the coalesced deliveries an earlier process acknowledged (202) but could not admit
+        before it stopped. A record the current route would refuse (``_restore_refusal``) is deleted. The
+        store lives under this adapter's own home (a secondary profile's adapter connects inside its
+        profile scope), so every record in it is this adapter's to keep or delete. Never raises: a broken
+        store must not keep the listener down."""
+        from hermes_constants import get_hermes_home
+        self._coalesce_home = get_hermes_home()
+        try:
+            store, now = self._coalesce_store(), time.time()
+            records = store.load()
+        except Exception:
+            logger.exception("[webhook] could not read persisted coalesced deliveries")
+            return
+        for record in records:
+            route_name, profile = record["route_name"], record.get("profile")
+            try:
+                route_config = self._routes.get(route_name)
+                reason = self._restore_refusal(record, route_config)
+            except Exception:
+                logger.exception("[webhook] could not check coalesced delivery %s", record["delivery_id"])
+                reason = "check_failed"
+            if reason is not None:
+                logger.warning("[webhook] coalesced delivery %s on route %s discarded, not restored: %s",
+                               record["delivery_id"], route_name, reason)
+                store.discard(profile, route_name, [record["delivery_id"]])
+                continue
+            try:
+                entry = PendingEvent(
+                    payload=record["payload"], prompt=record["prompt"], delivery_id=record["delivery_id"],
+                    first_at=now, count=int(record.get("count", 1)), superseded=tuple(record.get("superseded", ())),
+                    restores=record["restores"], dispatch_kwargs={
+                        "route_config": route_config, "profile": profile, "route_name": route_name,
+                        "event_type": record.get("event_type", "unknown")})
+                for delivery_id in (*entry.superseded, entry.delivery_id):  # a provider retry is a duplicate
+                    self._record_delivery_id(_WebhookDeliveryIdentity.from_parts(profile, route_name, delivery_id), now)
+                self._coalescer.restore(route_name=route_name, coalesce=route_config.get("coalesce"), entry=entry,
+                                        now=now)
+                logger.info("[webhook] restored coalesced delivery %s on route %s (restart %d)",
+                            entry.delivery_id, route_name, entry.restores)
+            except Exception:
+                logger.exception("[webhook] could not restore coalesced delivery %s", record["delivery_id"])
 
     async def disconnect(self) -> None:
         await self._coalescer.flush()  # buffered events are dispatched, not dropped, on shutdown/reconnect
@@ -505,6 +620,11 @@ class WebhookAdapter(BasePlatformAdapter):
         profile = (request.match_info.get("profile") or "").strip()
         if not profile:
             return None
+        return self._served_request_profile(profile)
+
+    def _served_request_profile(self, profile: str):
+        """A non-empty ``/p/<profile>/`` name resolved as ``_resolve_request_profile`` does: None (a
+        self-referential prefix with multiplexing off), the name (served), or ``_PROFILE_REJECTED``."""
         cfg = getattr(self.gateway_runner, "config", None)
         if not getattr(cfg, "multiplex_profiles", False):
             # Only a self-referential prefix may fall through to the bare route; anything else fails
@@ -517,7 +637,8 @@ class WebhookAdapter(BasePlatformAdapter):
         try:
             from hermes_cli.profiles import profiles_to_serve
             served = {name for name, _ in profiles_to_serve(multiplex=True)}
-        except Exception:
+        except Exception:  # fail closed: an unreadable profile set serves no prefix
+            logger.warning("[webhook] could not list served profiles; refusing /p/%s/", profile, exc_info=True)
             return _PROFILE_REJECTED
         return profile if profile in served else _PROFILE_REJECTED
 
@@ -779,10 +900,18 @@ class WebhookAdapter(BasePlatformAdapter):
         async def _admit_or_log():
             outcome = await self._admit_agent_run(payload, prompt, delivery_id, now, route_config=route_config,
                                                   route_name=route_name, profile=profile, event_type=event_type)
+            batch = (*superseded, delivery_id)
+            if outcome is None and self._admission_withdrawn():
+                # Shutdown drain: the persisted batch is admitted by the next boot.
+                logger.warning("[webhook] Coalesced delivery %s on route %s kept for the next start: admission "
+                               "is withdrawn", delivery_id, route_name)
+                return
             if outcome is None:
                 logger.error("[webhook] Coalesced delivery %s on route %s was not admitted", delivery_id, route_name)
-                for released in (*superseded, delivery_id):
+                for released in batch:
                     self._seen_deliveries.pop(_WebhookDeliveryIdentity.from_parts(profile, route_name, released), None)
+            # Committed (or already was), or released for a provider resend: nothing for a restart to replay.
+            self._coalesce_store().discard(profile, route_name, batch)
         task = asyncio.create_task(_admit_or_log())
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
