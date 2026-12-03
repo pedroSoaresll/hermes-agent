@@ -155,9 +155,11 @@ KANBAN_COMPLETE_SCHEMA = _schema(
                 "intermediate scratch files and references that "
                 "are not the deliverable. The path must exist "
                 "on disk at completion. Files inside a managed scratch "
-                "workspace are copied to durable task attachments before "
-                "cleanup; a missing declared scratch artifact keeps the "
-                "task in-flight so you can fix the path and retry."
+                "workspace or your Hermes scratch dir are copied to durable "
+                "task attachments before cleanup; a missing declared scratch "
+                "artifact keeps the task in-flight so you can fix the path "
+                "and retry. Any other path is recorded as named, not copied, "
+                "and the result lists it under unpreserved_artifacts."
             ),
         },
     },
@@ -260,9 +262,11 @@ KANBAN_REQUEST_REVIEW_SCHEMA = _schema(
                 "task's durable attachments before the reviewer's "
                 "completion cleans the scratch workspace up, and "
                 "the gateway notifier uploads them as native "
-                "attachments to the subscribed chat. A missing "
-                "declared scratch artifact keeps the task in place "
-                "so you can fix the path and retry."
+                "attachments to the subscribed chat. Files outside the "
+                "scratch workspace and your Hermes scratch dir are not "
+                "copied; the result lists them under unpreserved_artifacts. "
+                "A missing declared scratch artifact keeps the task in "
+                "place so you can fix the path and retry."
             ),
         },
     },

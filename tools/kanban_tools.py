@@ -353,6 +353,20 @@ def _ok(**fields: Any) -> str:
     return json.dumps({"ok": True, **fields})
 
 
+def _unpreserved_extra(run) -> dict:
+    """Name the declared artifacts no attachment backs, so a handoff that only points at a
+    path (a repo file, a URL, a file outside the workspace and scratch dir) is not a silent
+    success the reviewer then finds empty."""
+    paths = (run.metadata or {}).get("unpreserved_artifacts") if run else None
+    if not paths:
+        return {}
+    return {"unpreserved_artifacts": paths, "unpreserved_note": (
+        "The handoff succeeded, but these declared artifacts were NOT copied to the card's "
+        "attachments: only files under the task's scratch workspace or your Hermes scratch "
+        "dir are. A reviewer can read them only while the path stays reachable; for a "
+        "durable deliverable, write it under your scratch dir and name that path.")}
+
+
 def _ok_landed(kb, conn, tid: str, default_status: str, **extra: Any) -> str:
     """Success payload reporting where the task actually landed (routing may
     not leave it in the requested status)."""
@@ -823,7 +837,8 @@ def _handle_complete(args: dict, **kw) -> str:
         return _ok(task_id=tid, run_id=run.id if run else None,
                    attachments=[
                        _fields(a, _ATTACHMENT_FIELDS)
-                       for a in kb.list_attachments(conn, tid)])
+                       for a in kb.list_attachments(conn, tid)],
+                   **_unpreserved_extra(run))
 
 
 @_kanban_handler("kanban_block")
@@ -930,7 +945,7 @@ def _handle_request_review(args: dict, **kw) -> str:
                 f"kanban_request_review with the same handoff.")
         _check(ok, f"could not request review for {tid}: "
                    f"{fail_reason or 'unknown id or not in running/ready'}")
-        return _ok_landed(kb, conn, tid, "review")
+        return _ok_landed(kb, conn, tid, "review", **_unpreserved_extra(kb.latest_run(conn, tid)))
 
 
 @_kanban_handler("kanban_request_changes")

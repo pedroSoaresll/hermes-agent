@@ -13,12 +13,14 @@ import sqlite3
 import subprocess
 import time
 import unicodedata
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 from typing import TYPE_CHECKING
 import contextlib
 
 from hermes_cli.worktree_ops import release_lsp_clients
+from hermes_constants import get_hermes_home
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -836,6 +838,174 @@ def set_workspace_path(conn: sqlite3.Connection, task_id: str, path: Path | str)
 
 def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) -> None:
     _set_task_column(conn, task_id, "branch_name", str(branch_name))
+
+
+# --- Handoff artifacts: copy deliverables out of storage that is deleted later ---
+
+
+def _profile_scratch_root() -> Optional[Path]:
+    """The caller's ``<HERMES_HOME>/cache/scratch``, the dir its system prompt names as
+    scratch (pruned when idle), only when it really is that directory. A link elsewhere
+    is never a source: no list of protected places covers every target that holds
+    secrets (other profiles, dotfile dirs, procfs, a pinned HOME, case-folding disks);
+    files there are named back as not preserved. ``None`` when absent or refused. Read
+    directly, not via ``get_scratch_dir()``, which mkdirs and spawns a prune."""
+    home = get_hermes_home()
+    try:
+        canonical = home.resolve() / "cache" / "scratch"
+        root = (home / "cache" / "scratch").resolve(strict=True)
+    except OSError:
+        return None
+    return root if root == canonical and root.is_dir() else None
+
+
+def _artifact_source_roots(
+    conn: sqlite3.Connection, task_id: str,
+) -> tuple[list[Path], Optional[str], Optional[Path]]:
+    """Resolved roots a declared artifact is copied from, the board of the task's managed
+    scratch workspace (``None``: the current board), and that workspace: the worker's
+    cwd, against which a relative declared path is taken."""
+    roots: list[Path] = []
+    board: Optional[str] = None
+    base: Optional[Path] = None
+    workspace = _scratch_workspace(conn, task_id)
+    if workspace is not None:
+        is_managed, board = _managed_scratch_path_info(workspace)
+        if is_managed:
+            with contextlib.suppress(OSError):
+                base = workspace.resolve()
+                roots.append(base)
+    scratch = _profile_scratch_root()
+    if scratch is not None:
+        roots.append(scratch)
+    return roots, board, base
+
+
+def _resolve_declared(artifact: str, base: Optional[Path]) -> Optional[Path]:
+    """Resolved path a declared artifact names (symlinks followed), else ``None``: a URL,
+    or a relative path with no managed workspace to take it against (never the process
+    cwd)."""
+    src = Path(artifact).expanduser()
+    if "://" in artifact or not (src.is_absolute() or base is not None):
+        return None
+    try:
+        return (src if src.is_absolute() else base / src).resolve()
+    except OSError:
+        return None
+
+
+def _strictly_inside(path: Optional[Path], roots: list[Path]) -> bool:
+    """True iff *path* is a strict descendant of one of *roots*: a link escaping its root
+    was already followed by ``_resolve_declared``, so it is never copied."""
+    return path is not None and any(path != root and path.is_relative_to(root) for root in roots)
+
+
+def _stage_artifact_copy(src: Path, artifact: str, attachment_dir: Path, used: set[Path]) -> Path:
+    """Copy *src* to a fresh name in *attachment_dir*; the source is never touched."""
+    problem = None
+    if not src.is_file():
+        problem = f"declared scratch artifact is unavailable or not a regular file: {artifact}"
+    elif src.stat().st_size > _kb.KANBAN_ATTACHMENT_MAX_BYTES:
+        problem = f"declared scratch artifact exceeds the {_kb.KANBAN_ATTACHMENT_MAX_BYTES}-byte limit: {artifact}"
+    if problem:
+        raise _kb.ArtifactPreservationError(problem)
+    dest: Optional[Path] = None
+    try:
+        attachment_dir.mkdir(parents=True, exist_ok=True)
+        dest = _unique_attachment_path(attachment_dir, src.name, used)
+        _copy_capped(src, dest, artifact)
+    except Exception as exc:
+        if dest is not None:
+            with contextlib.suppress(OSError):
+                dest.unlink(missing_ok=True)
+        if isinstance(exc, _kb.ArtifactPreservationError):
+            raise
+        raise _kb.ArtifactPreservationError(
+            f"could not preserve declared scratch artifact {artifact}: {exc}"
+        ) from exc
+    return dest
+
+
+def _persist_scratch_completion_artifacts(
+    conn: sqlite3.Connection, task_id: str, metadata: dict,
+) -> list[str]:
+    """Copy declared artifacts living in the task's managed scratch workspace or the
+    caller's own scratch dir (both deleted later: completion cleanup, idle prune) into
+    the task's attachments; all-or-nothing; returns the copies to record as attachment
+    rows. A path already under the task's attachments stays as named. Every other entry
+    (a repo path, a URL, a link escaping its root) stays as named and is listed in
+    ``metadata["unpreserved_artifacts"]`` so the handoff says no attachment backs it.
+    Both keys are this function's verdict, so caller-supplied values are dropped."""
+    metadata.pop("_staged_artifacts", None)
+    metadata.pop("unpreserved_artifacts", None)
+    raw_artifacts = metadata.get("artifacts")
+    if not isinstance(raw_artifacts, (list, tuple)):
+        return []
+    roots, board, base = _artifact_source_roots(conn, task_id)
+    attachment_dir = _kb.task_attachments_dir(task_id, board=board)
+    persisted: list[str] = []
+    staged: list[str] = []
+    unpreserved: list[str] = []
+    used: set[Path] = set()
+    for item in raw_artifacts:
+        artifact = str(item).strip() if isinstance(item, str) else ""
+        if not artifact:
+            continue
+        src = _resolve_declared(artifact, base)
+        attached = _strictly_inside(src, [attachment_dir.resolve()])
+        if attached or not _strictly_inside(src, roots):
+            persisted.append(artifact)
+            if not attached:
+                unpreserved.append(artifact)
+            continue
+        try:
+            dest = _stage_artifact_copy(src, artifact, attachment_dir, used)
+        except _kb.ArtifactPreservationError:
+            _discard_staged_copies(used, attachment_dir)
+            raise
+        used.add(dest)
+        staged.append(str(dest.resolve()))
+        persisted.append(staged[-1])
+    if staged:
+        metadata["artifacts"] = persisted
+    if unpreserved:
+        metadata["unpreserved_artifacts"] = unpreserved
+    return staged
+
+
+def _discard_staged_copies(copies: Iterable[Path], attachment_dir: Path) -> None:
+    """Remove staged attachment copies whose DB rows never committed; a leaked
+    copy would make the retry stage ``name_1.ext`` next to an orphan."""
+    for copied in copies:
+        with contextlib.suppress(OSError):
+            Path(copied).unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        attachment_dir.rmdir()
+
+
+def _copy_capped(src: Path, dest: Path, artifact: str) -> None:
+    """Chunked copy that aborts if the file grows past the attachment cap mid-copy."""
+    with src.open("rb") as source_file, dest.open("xb") as destination_file:
+        copied = 0
+        while chunk := source_file.read(1024 * 1024):
+            copied += len(chunk)
+            if copied > _kb.KANBAN_ATTACHMENT_MAX_BYTES:
+                raise _kb.ArtifactPreservationError(
+                    f"declared scratch artifact grew beyond the size limit: {artifact}"
+                )
+            destination_file.write(chunk)
+
+
+def _unique_attachment_path(directory: Path, filename: str, used: set[Path]) -> Path:
+    """Return a non-conflicting path under ``directory`` for ``filename``."""
+    safe_name = Path(filename).name or "artifact"
+    stem, suffix = Path(safe_name).stem or "artifact", Path(safe_name).suffix
+    candidate = directory / safe_name
+    idx = 1
+    while candidate in used or candidate.exists():
+        candidate = directory / f"{stem}_{idx}{suffix}"
+        idx += 1
+    return candidate
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
