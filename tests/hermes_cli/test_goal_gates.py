@@ -322,3 +322,30 @@ def test_gate_without_a_session_workspace_keeps_the_launch_directory(backend_and
     judge.assert_called_once()
     assert decision["verdict"] == "done"
     assert str(backend.resolve()) in mgr.state.gates[0].last_output_tail
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Latch gates: the gate's own output is the instruction
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _failed_prompt(tail: str) -> str:
+    mgr = GoalManager("latch-prompt")
+    mgr.set("validate the webhook", max_turns=5)
+    mgr.add_gate("/usr/local/bin/some-gate s1", max_retries=5)
+    with patch("hermes_cli.goals.run_gate", return_value=(False, 1, tail)):
+        decision = mgr.evaluate_after_turn("gate cannot pass from this session")
+    assert decision["should_continue"] is True
+    return decision["continuation_prompt"]
+
+
+def test_latch_gate_prompt_never_says_to_rerun_the_gate_or_stop():
+    prompt = _failed_prompt("[latch gate] only goal_finish turns it green.")
+    assert prompt.startswith("[Continuing toward your standing goal")
+    assert "only goal_finish turns it green." in prompt
+    assert "re-run it" not in prompt and "say so clearly and stop" not in prompt
+
+
+def test_ordinary_gate_prompt_is_unchanged():
+    prompt = _failed_prompt("1 test failed")
+    assert "re-run it to confirm" in prompt and "say so clearly and stop" in prompt

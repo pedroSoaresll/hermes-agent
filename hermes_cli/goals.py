@@ -110,6 +110,16 @@ CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE = (
     "gate itself is wrong or cannot pass, say so clearly and stop."
 )
 
+# A latch gate verifies nothing itself: it stays red until the agent records completion through its own tool. Its
+# output opens with this marker and IS the instruction; "re-run it" or "if it cannot pass, stop" would end the loop.
+LATCH_GATE_MARKER = "[latch gate]"
+CONTINUATION_PROMPT_LATCH_GATE_TEMPLATE = (
+    "[Continuing toward your standing goal — a quality gate failed]\n"
+    "Goal: {goal}\n\n"
+    "The goal is still open (attempt {attempt}/{max_retries}). Instructions from its gate:\n"
+    "{output}"
+)
+
 JUDGE_SYSTEM_PROMPT = (
     "You are a strict judge evaluating whether an autonomous agent has "
     "achieved a user's stated goal. You receive the goal text, the agent's "
@@ -1332,7 +1342,9 @@ class GoalManager:
                 )
 
             self._save()
-            prompt = CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE.format(
+            template = (CONTINUATION_PROMPT_LATCH_GATE_TEMPLATE if tail.lstrip().startswith(LATCH_GATE_MARKER)
+                        else CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE)
+            prompt = template.format(
                 goal=state.goal, command=gate.command, exit_code=exit_code, attempt=gate.attempts,
                 max_retries=gate.max_retries, output=tail or "(no output)",
             )
