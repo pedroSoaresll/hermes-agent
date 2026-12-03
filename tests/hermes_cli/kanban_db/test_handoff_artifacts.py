@@ -4,6 +4,10 @@ workspace file; any other declared path is named back as not preserved."""
 
 from __future__ import annotations
 
+import os
+import shutil
+import signal
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -250,3 +254,85 @@ def test_relocated_scratch_root_is_never_a_source(profile_home, tmp_path, monkey
         _handoff(conn, "review", tid, run_id, declared)
         assert kb.list_attachments(conn, tid) == []
         assert kb.latest_run(conn, tid).metadata["unpreserved_artifacts"] == declared
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
+@pytest.mark.parametrize("swap", ["parent_to_link", "file_to_link", "file_to_fifo", "hardlink"])
+def test_source_replaced_after_the_check_is_never_copied(profile_home, tmp_path, monkeypatch, swap):
+    """A sandbox that can write the source dir races the copy: whatever it puts there
+    after containment was checked must be refused, and must not block the board."""
+    from hermes_cli import kanban_db_workspace as kbw
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "report.md").write_text("SECRET\n")
+    folder = profile_home / "cache" / "scratch" / "out"
+    folder.mkdir()
+    source = folder / "report.md"
+    source.write_text("deliverable\n")
+
+    def replace() -> None:
+        if swap == "parent_to_link":
+            folder.rename(folder.with_name("moved"))
+            folder.symlink_to(outside)
+            return
+        source.unlink()
+        if swap == "file_to_link":
+            source.symlink_to(outside / "report.md")
+        elif swap == "file_to_fifo":
+            os.mkfifo(source)
+        else:
+            os.link(outside / "report.md", source)
+
+    original = kbw._unique_attachment_path
+
+    def after_check(*args):
+        replace()
+        return original(*args)
+
+    def blocked(*_):
+        raise TimeoutError("the copy blocked while holding the board write lock")
+
+    monkeypatch.setattr(kbw, "_unique_attachment_path", after_check)
+    previous = signal.signal(signal.SIGALRM, blocked)
+    signal.alarm(5)
+    try:
+        with kbc.connect() as conn:
+            tid, run_id = _claimed(conn, "race")
+            with pytest.raises(kb.ArtifactPreservationError) as refused:
+                _handoff(conn, "review", tid, run_id, [str(source)])
+            assert not isinstance(refused.value.__cause__, TimeoutError)
+            assert kb.list_attachments(conn, tid) == []
+            assert kb.get_task(conn, tid).status == "running"
+        assert not list(kb.task_attachments_dir(tid).glob("*"))
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="needs O_PATH")
+def test_artifact_under_a_search_only_directory_is_still_readable():
+    """Walking down to a file must need no more than opening it did: search permission
+    on the directories, not read permission (tools hide listings with 0111/0711)."""
+    from hermes_cli import kanban_db_workspace as kbw
+
+    root = Path(tempfile.mkdtemp(dir="/tmp"))
+    locked = root / "locked"
+    locked.mkdir()
+    (locked / "report.md").write_text("deliverable\n")
+    root.chmod(0o755)
+    locked.chmod(0o111)
+    try:
+        child = os.fork()
+        if child == 0:
+            try:
+                if os.geteuid() == 0:  # root ignores the missing read bit
+                    os.setuid(65534)
+                os.close(kbw._open_beneath(locked / "report.md", root))
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+    finally:
+        locked.chmod(0o755)
+        shutil.rmtree(root)
