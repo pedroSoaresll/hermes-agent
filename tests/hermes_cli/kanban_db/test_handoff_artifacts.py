@@ -85,13 +85,20 @@ def test_unpreserved_artifacts_are_named_not_refused(profile_home, tmp_path):
     assert payload["unpreserved_artifacts"] == declared
 
 
-def test_scratch_root_linked_onto_the_profile_home_is_not_a_source(profile_home):
-    """A planted ``cache/scratch -> <profile home>`` link would make every secret in the
-    home "inside scratch"; such a root is refused, not trusted."""
+@pytest.mark.parametrize("target", ["own_home", "other_profile", "ssh_dir"])
+def test_scratch_root_linked_onto_secret_storage_is_not_a_source(profile_home, tmp_path, target):
+    """A ``cache/scratch`` link onto the profile home, another profile's home or a home
+    dotfile dir would make its secrets "inside scratch"; such a root is refused."""
+    secret_dir = {
+        "own_home": profile_home,
+        "other_profile": profile_home.parent / "coder",
+        "ssh_dir": tmp_path / ".ssh",
+    }[target]
+    secret_dir.mkdir(exist_ok=True)
     scratch = profile_home / "cache" / "scratch"
     scratch.rmdir()
-    scratch.symlink_to(profile_home)
-    (profile_home / "auth.json").write_text("{}")
+    scratch.symlink_to(secret_dir)
+    (secret_dir / "auth.json").write_text("{}")
     declared = [str(scratch / "auth.json")]
     with kbc.connect() as conn:
         tid, run_id = _claimed(conn, "planted")
@@ -110,3 +117,21 @@ def test_missing_profile_scratch_artifact_keeps_the_task_in_flight(profile_home)
             kb.request_review(conn, tid, summary="ready", metadata={"artifacts": [str(missing)]},
                               expected_run_id=run_id)
         assert kb.get_task(conn, tid).status == "running"
+
+
+def test_scratch_follows_the_bound_profile_not_the_process_home(profile_home, monkeypatch):
+    """A multi-profile gateway binds the worker's home as a context-local override while
+    ``HERMES_HOME`` names the launch home; the worker's scratch is the bound one."""
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    monkeypatch.setenv("HERMES_HOME", str(profile_home.parent.parent))
+    source = profile_home / "cache" / "scratch" / "plan.md"
+    source.write_text("plan\n")
+    token = set_hermes_home_override(profile_home)
+    try:
+        with kbc.connect() as conn:
+            tid, run_id = _claimed(conn, "bound")
+            _handoff(conn, "review", tid, run_id, [str(source)])
+            assert [a.filename for a in kb.list_attachments(conn, tid)] == ["plan.md"]
+    finally:
+        reset_hermes_home_override(token)
