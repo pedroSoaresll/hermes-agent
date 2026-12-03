@@ -2,6 +2,7 @@
 a single agent run on the latest event's state; unrelated or unkeyed events are never merged."""
 
 import asyncio
+import logging
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -167,10 +168,12 @@ def _secret_route(window_seconds):
                    "coalesce": {"key": "pull_request.number", "window_seconds": window_seconds}}}
 
 
-async def _restart(routes, monkeypatch, *, admits=True):
+async def _restart(routes, monkeypatch, *, admits=True, runner=None):
     """A fresh adapter on the same HERMES_HOME (a gateway restart); ``admits`` False is a gateway whose
     session authority is gone, as during the shutdown drain (the handler is withdrawn)."""
     adapter = _make_adapter(routes=routes)
+    if runner is not None:
+        adapter.gateway_runner = runner
     admitted = _capture_admissions(adapter, monkeypatch) if admits else None
     if not admits:
         monkeypatch.setattr(webhook_ingress, "admit_producer", _REAL_ADMIT)
@@ -297,3 +300,135 @@ def _rows(adapter):
     from tests.fixtures.storage_holder import raw_holder
     authority = active_authority(adapter._message_handler.__self__)
     return raw_holder(authority.persistence)._read_one("SELECT count(*) AS n FROM session_admissions")["n"]
+
+
+# --- Replay re-applies the gates a live POST passes: a stored record is never trusted on its own ---------
+
+_MARKER = "payload-marker-never-logged"
+_DROP = object()
+
+
+def _gated_route(**changes):
+    route = {"secret": _ROUTE_SECRET, "prompt": "PR {pull_request.number}: {action}",
+             "coalesce": {"key": "pull_request.number", "window_seconds": 60}, **changes}
+    return {key: value for key, value in route.items() if value is not _DROP}
+
+
+def _multiplex_runner(*, parked=()):
+    return SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True), session_authorities=None,
+                           session_runtime_descriptor={"parked_profiles": {name: "test" for name in parked}})
+
+
+async def _park_and_reboot(tmp_path, monkeypatch, caplog, saved, booted, *, profile=None, runner=None,
+                           before_reboot=None):
+    """Persist one coalesced delivery accepted under route ``saved`` (the shutdown drain refuses it),
+    then boot with route ``booted`` (None: the route is gone). Returns what the boot restored, the
+    files left in the store, what was admitted, and the boot's log."""
+    import time
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    first, _ = await _restart({"pr": saved}, monkeypatch, admits=False, runner=runner)
+    if profile is None:
+        resp = await first._handle_webhook(_signed_request(_payload(5, _MARKER), delivery_id="gated"))
+        assert json.loads(resp.text)["status"] == "coalesced"
+    else:  # accepted under a /p/<profile>/ prefix
+        assert first._coalescer.enqueue(
+            route_name="pr", coalesce=saved["coalesce"], payload=json.loads(_payload(5, _MARKER)),
+            event_type="unknown", prompt=f"PR 5: {_MARKER}", delivery_id="gated", now=time.time(),
+            route_config=saved, profile=profile)
+    await first.disconnect()
+    store = tmp_path / "webhook_coalesce_pending"
+    assert len(list(store.glob("*.json"))) == 1
+    if before_reboot is not None:
+        before_reboot(store)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        second, admitted = await _restart({"pr": booted} if booted is not None else {}, monkeypatch, runner=runner)
+        restored, left = dict(second._coalescer.pending), list(store.glob("*.json"))
+        await second.disconnect()
+    return restored, left, admitted, caplog.text
+
+
+def _strip_fingerprint(store):
+    for path in store.glob("*.json"):
+        record = json.loads(path.read_text())
+        record.pop("route_fingerprint", None)
+        path.write_text(json.dumps(record))
+
+
+def _serve(monkeypatch, *names):
+    from pathlib import Path
+    monkeypatch.setattr("hermes_cli.profiles.profiles_to_serve",
+                        lambda multiplex, **_: [(name, Path("/nonexistent") / name) for name in names])
+
+
+def _booted_as(**changes):
+    """Accepted under the default route, booted with ``changes`` applied (None: the route is gone)."""
+    return lambda _tmp_path, _monkeypatch: (_gated_route(), changes.get("route", _gated_route(**changes)), {})
+
+
+def _prefixed_profile(*, parked):
+    """Accepted under /p/ops/ while ``ops`` was served; on reboot ``ops`` is parked or not served."""
+    def build(_tmp_path, monkeypatch):
+        route, still_listed = _gated_route(profile="ops"), ("ops",) if parked else ()
+        _serve(monkeypatch, "ops")
+        return route, route, {"profile": "ops", "runner": _multiplex_runner(parked=still_listed),
+                              "before_reboot": lambda _store: _serve(monkeypatch, *still_listed)}
+    return build
+
+
+def _in_file_filter_narrowed(tmp_path, _monkeypatch):
+    """Same config, but the ``in_file`` allow-list no longer holds the stored event's value."""
+    allow_list = tmp_path / "allowed_actions.txt"
+    allow_list.write_text(_MARKER + "\n", encoding="utf-8")
+    route = _gated_route(filters=[{"field": "action", "in_file": str(allow_list)}])
+    return route, route, {"before_reboot": lambda _store: allow_list.write_text("opened\n", encoding="utf-8")}
+
+
+_RESTORE_GATES = {
+    "route_removed": (_booted_as(route=None), "route_not_configured"),
+    "route_disabled": (_booted_as(enabled=False), "route_disabled"),
+    "coalesce_removed": (_booted_as(coalesce=_DROP), "route_not_coalesced"),
+    "profile_binding_changed": (_booted_as(profile="ops"), "profile_not_bound"),
+    "profile_not_served": (_prefixed_profile(parked=False), "profile_not_served"),
+    "profile_parked": (_prefixed_profile(parked=True), "profile_refused"),
+    "event_no_longer_allowed": (_booted_as(events=["push"]), "event_not_allowed"),
+    "in_file_filter_now_rejects": (_in_file_filter_narrowed, "filtered"),
+    "prompt_template_changed": (_booted_as(prompt="Run the deploy for PR {pull_request.number}"),
+                                "route_config_changed"),
+    "secret_rotated": (_booted_as(secret="a-rotated-route-secret"), "route_config_changed"),
+    "deliver_target_changed": (_booted_as(deliver="telegram", deliver_extra={"chat_id": "123"}),
+                               "route_config_changed"),
+    "toolsets_changed": (_booted_as(toolsets=["web"]), "route_config_changed"),
+    # Changes the live gates still let through: only the fingerprint refuses them.
+    "events_widened": (_booted_as(events=["unknown", "push"]), "route_config_changed"),
+    "filters_widened": (_booted_as(filters=[{"field": "pull_request.number", "exists": True}]),
+                        "route_config_changed"),
+    "record_without_fingerprint": (lambda _t, _m: (_gated_route(), _gated_route(),
+                                                   {"before_reboot": _strip_fingerprint}), "route_config_changed"),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", sorted(_RESTORE_GATES))
+async def test_restore_discards_a_record_the_current_route_would_refuse(case, tmp_path, monkeypatch, caplog):
+    """Replay re-checks the route of THIS boot exactly as ``_resolve_route``/``_handle_webhook`` check a
+    live POST, plus an HMAC (keyed by the route secret) of the route config the delivery was accepted
+    under. A refused record is deleted, never admitted, and its reason is logged without the payload."""
+    build, reason = _RESTORE_GATES[case]
+    saved, booted, kwargs = build(tmp_path, monkeypatch)
+
+    restored, left, admitted, log = await _park_and_reboot(tmp_path, monkeypatch, caplog, saved, booted, **kwargs)
+
+    assert restored == {} and left == [] and admitted == []
+    assert reason in log
+    assert _MARKER not in log
+
+
+@pytest.mark.asyncio
+async def test_restore_keeps_a_record_whose_route_is_unchanged(tmp_path, monkeypatch, caplog):
+    """Control for the gates above: same route, same filter file, same profile → replayed once."""
+    allow_list = tmp_path / "allowed_actions.txt"
+    allow_list.write_text(_MARKER + "\n", encoding="utf-8")
+    route = _gated_route(filters=[{"field": "action", "in_file": str(allow_list)}], events=["unknown"])
+    restored, _left, admitted, _log = await _park_and_reboot(tmp_path, monkeypatch, caplog, route, route)
+    assert len(restored) == 1 and [e.message_id for e in admitted] == ["gated"]
