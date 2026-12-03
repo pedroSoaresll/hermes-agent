@@ -289,6 +289,44 @@ def test_unguarded_review_reserves_the_only_ready_slot(
     assert [task_id for task_id, *_ in res.spawned] == [review_id]
 
 
+def _review_dispatch_on(monkeypatch, *, profiles=None):
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {"kanban": {"review_dispatch": True}})
+    if profiles is not None:
+        monkeypatch.setattr(profmod, "profile_exists", lambda name: name in profiles)
+
+
+def test_higher_priority_ready_card_takes_the_reserved_slot(kanban_home, all_assignees_spawnable, monkeypatch):
+    """VPS, max_in_progress 1: a priority-0 review card held the only slot ahead of priority-100
+    ready cards. The reservation is per row: a ready card that strictly outranks the best
+    spawnable review card takes it."""
+    _review_dispatch_on(monkeypatch)
+    spawns: list = []
+    with kbc.connect() as conn:
+        _park_in_review(conn, "review-low", "reviewer")
+        urgent = kb.create_task(conn, title="ready-urgent", assignee="alice", priority=100)
+        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=1)
+
+    assert [task_id for task_id, *_ in res.spawned] == [urgent]
+
+
+def test_unspawnable_high_priority_ready_card_keeps_the_reservation(kanban_home, monkeypatch):
+    """Only a ready card that actually spawns can use the reserved slot: an unspawnable
+    priority-100 card must not hand it to a ready card the review card outranks."""
+    _review_dispatch_on(monkeypatch, profiles={"alice", "reviewer"})
+    spawns: list = []
+    with kbc.connect() as conn:
+        kb.create_task(conn, title="ready-ghost", assignee="ghost", priority=100)
+        kb.create_task(conn, title="ready-mid", assignee="alice", priority=50)
+        review_id = kb.create_task(conn, title="review-60", assignee="reviewer", priority=60)
+        _set_task_status(conn, review_id, "review")
+        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=1)
+
+    assert [task_id for task_id, *_ in res.spawned] == [review_id]
+
+
 def test_review_reservation_released_when_no_review_work(
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):

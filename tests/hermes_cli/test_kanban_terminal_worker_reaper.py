@@ -147,3 +147,53 @@ def test_one_failing_row_does_not_abort_the_sweep(conn):
         for p in (broken, healthy):
             p.kill()
             p.wait()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+@pytest.mark.live_system_guard_bypass  # signals only the process group this test started
+def test_bound_worker_outliving_review_handoff_is_reaped(conn, tmp_path):
+    """The run's pid is only the spawn wrapper; the interpreter ``worker_bound`` recorded leads its
+    own process group and outlived a ``review_requested`` run (VPS, 75 minutes). The reaper stops
+    that group too, and keeps the run's evidence until it is empty."""
+    marker = tmp_path / "member.pid"
+    bound = subprocess.Popen(
+        [sys.executable, "-c",
+         "import subprocess, sys, time\n"
+         "m = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+         f"open({str(marker)!r}, 'w').write(str(m.pid))\n"
+         "time.sleep(120)\n"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    wrapper = _sleeper()
+    try:
+        deadline = time.monotonic() + 10
+        while not (marker.exists() and marker.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        member_pid = int(marker.read_text())
+        tid = kb.create_task(conn, title="handed to review", assignee="coder")
+        kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        run_id = kb._current_run_id(conn, tid)
+        kbd._set_worker_pid(conn, tid, wrapper.pid)
+        kb._append_event(conn, tid, "worker_bound", {
+            "pid": bound.pid, "claim_lock": kb.get_task(conn, tid).claim_lock,
+            "started_at": kbd._process_fingerprint(bound.pid),
+        }, run_id=run_id)
+        assert kb.request_review(conn, tid, summary="PR open", expected_run_id=run_id) is True
+        conn.execute("UPDATE task_runs SET ended_at = ended_at - 600 WHERE id=?", (run_id,))
+
+        assert kbd.reap_terminal_workers(conn) == [tid]
+
+        assert bound.wait(timeout=10) is not None
+        deadline = time.monotonic() + 8
+        while kb._pid_alive(member_pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not kb._pid_alive(member_pid), "the bound worker's tool children are stopped too"
+        assert wrapper.wait(timeout=10) is not None
+        run = conn.execute("SELECT worker_pid FROM task_runs WHERE id=?", (run_id,)).fetchone()
+        assert run["worker_pid"] is None
+    finally:
+        for p in (bound, wrapper):
+            if p.poll() is None:
+                p.kill()
+                p.wait()

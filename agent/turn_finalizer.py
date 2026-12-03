@@ -13,7 +13,8 @@ from contextlib import suppress
 from typing import Any, Callable, List, Optional, Tuple
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
-from agent.delegation_context import is_dispatcher_owned_worker_context
+from agent.delegation_context import is_dispatcher_owned_worker_context, owned_kanban_task
+from agent.kanban_stop import session_called_kanban_terminal
 from agent.interrupt_control import interrupted_during_api_call_reason
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
 from agent.context_compressor import _DB_PERSISTED_MARKER
@@ -45,10 +46,10 @@ def _assistant_row_missing_visible_text(msg: dict) -> bool:
     return not flatten_message_text(msg.get("content")).strip()
 
 
-def _record_kanban_budget_exhausted(
-    kanban_task: str, api_call_count: int, max_iterations: int, logger: logging.Logger
+def _record_kanban_worker_failure(
+    kanban_task: str, *, error: str, outcome: str, payload: dict, logger: logging.Logger
 ) -> None:
-    """Record a terminal ``timed_out`` outcome for a kanban worker out of budget.
+    """Record a terminal non-success outcome for this worker's run and release its claim.
 
     Routed via ``_record_task_failure`` (not ``kanban_block``) so it counts toward the
     consecutive-failure circuit breaker. Idempotent via the ``_end_run`` CAS
@@ -59,30 +60,57 @@ def _record_kanban_budget_exhausted(
     from multiple exit paths.
     """
     try:
-        from hermes_cli import kanban_db as _kb
         from hermes_cli import kanban_db_connect as _kbc
         from hermes_cli import kanban_db_dispatch as _kbd
         _conn = _kbc.connect()
         try:
             _kbd._record_task_failure(
-                _conn,
-                kanban_task,
-                error=(
-                    f"Iteration budget exhausted ({api_call_count}/{max_iterations}) — "
-                    "task could not complete within the allowed iterations"
-                ),
-                outcome="timed_out",
-                release_claim=True,
-                end_run=True,
-                event_payload_extra={"budget_used": api_call_count, "budget_max": max_iterations},
+                _conn, kanban_task, error=error, outcome=outcome,
+                release_claim=True, end_run=True, event_payload_extra=payload,
             )
         finally:
             with suppress(Exception):
                 _conn.close()
     except Exception:
-        logger.warning(
-            "Failed to record budget-exhausted failure for task %s", kanban_task, exc_info=True
-        )
+        logger.warning("Failed to record %s failure for task %s", outcome, kanban_task, exc_info=True)
+
+
+def _record_kanban_budget_exhausted(
+    kanban_task: str, api_call_count: int, max_iterations: int, logger: logging.Logger
+) -> None:
+    """Record a terminal ``timed_out`` outcome for a kanban worker out of budget."""
+    _record_kanban_worker_failure(
+        kanban_task,
+        error=(
+            f"Iteration budget exhausted ({api_call_count}/{max_iterations}) — "
+            "task could not complete within the allowed iterations"
+        ),
+        outcome="timed_out",
+        payload={"budget_used": api_call_count, "budget_max": max_iterations},
+        logger=logger,
+    )
+
+
+def _settle_kanban_guardrail_halt(agent, messages, _turn_exit_reason, logger: logging.Logger) -> None:
+    """A tool-loop guardrail halt ends a worker's turn with a question for a human and no terminal
+    board call, so the worker exited ``rc=0`` with its run open and the dispatcher booked a protocol
+    violation. Record a terminal ``crashed`` outcome naming the stopped loop instead: it counts toward
+    the breaker and the retry worker sees why. No nudge: the halt decision stays armed for the rest
+    of the turn, so another model round could only halt again. Only the dispatcher-owned worker owns
+    the card (#112817), and a worker that already handed its card off is left alone."""
+    decision = getattr(agent, "_tool_guardrail_halt_decision", None)
+    if str(_turn_exit_reason) != "guardrail_halt" or decision is None:
+        return
+    kanban_task = owned_kanban_task()
+    if not kanban_task or session_called_kanban_terminal(messages):
+        return
+    _record_kanban_worker_failure(
+        kanban_task,
+        error=f"Tool loop guardrail halted the worker ({decision.code}): {decision.message}",
+        outcome="crashed",
+        payload={"guardrail": decision.to_metadata()},
+        logger=logger,
+    )
 
 
 def _drop_verification_continuation_scaffolding(messages) -> None:
@@ -338,7 +366,10 @@ def _micro_compact_after_turn(agent, messages, final_response, logger, task_id) 
                     # again, not an "unchanged" stub pointing at a body that is gone (#32106).
                     from agent.conversation_compression import _reset_read_dedup_caches
 
-                    _reset_read_dedup_caches(task_id, session_id=agent.session_id or "")
+                    _reset_read_dedup_caches(
+                        task_id, session_id=agent.session_id or "",
+                        tool_guardrails=getattr(agent, "_tool_guardrails", None),
+                    )
             if _before != len(messages):
                 logger.info("Micro-compaction: %d -> %d messages", _before, len(messages))
     except Exception as _mc_err:
@@ -667,6 +698,7 @@ def finalize_turn(
         _pending_verification_response_previewed=_pending_verification_response_previewed,
         logger=logger,
     )
+    _settle_kanban_guardrail_halt(agent, messages, _turn_exit_reason, logger)
 
     # A non-interrupted turn that fell out of the loop after a tool result, with no
     # follow-up assistant text, is the Desktop/TUI "silent stop" (#55316, #54756): the

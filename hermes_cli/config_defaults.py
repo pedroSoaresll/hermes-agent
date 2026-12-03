@@ -104,12 +104,12 @@ DEFAULT_CONFIG = {
         # inherit restart_drain_timeout's 0 (#82161, #132989). Clamped to the shutdown-watchdog
         # leash minus teardown headroom (~50s unless TimeoutStopSec is raised). 0 = opt out.
         "cron_drain_timeout": 30,
-        # In-band restart (/restart, SIGUSR1, `hermes update`) is "restart when idle": the gateway
-        # keeps serving (new turns, notices, delegation completions) and restarts at the first moment
-        # no work is in flight. Live work is never interrupted on a timer: each time this many seconds
-        # pass with work still running, a WARNING names every unit and the wait continues. Only a
-        # forced restart (`pause-for-update` with force) or SIGTERM stops live work.
+        # In-band restart (/restart, SIGUSR1, `hermes update`) restarts when idle: it keeps serving and
+        # restarts once no work is in flight, warning (never interrupting) every this-many seconds
+        # with each unit named; only a forced restart or SIGTERM stops live work. A watched background
+        # process older than restart_stale_process_age with no live turn in its session stops holding it.
         "restart_after_turn_timeout": 1800,
+        "restart_stale_process_age": 1800,  # 0 = every watched process holds the restart
         # Max seconds a submitted prompt waits for the deferred agent build (MCP discovery, model
         # metadata, skills scan) before failing visibly. The prompt is delivered as soon as the
         # build completes (progress notice past 30s), so this only fires on a hung build. Raise for
@@ -1860,9 +1860,9 @@ DEFAULT_CONFIG = {
         # Assignee when the orchestrator can't match one to an installed profile; "" = default
         # profile. A task never ends up with assignee=None.
         "default_assignee": "",
-        # Global cap: positive int = the HOST never has more than N tasks 'running' across all
-        # boards and both dispatch lanes. None = ~MemTotal / 512 MiB clamped to [2, 8]; where
-        # MemTotal is unreadable (macOS/Windows) None means no cap.
+        # Profile a review handoff goes to when it names no reviewer other than the implementer;
+        # "" = an installed profile named "reviewer". Neither distinct = the implementer keeps it.
+        "default_reviewer": "",
         # Global concurrency cap (#33488, OOF-30/OOF-77): the cap counts 'running' tasks across every
         # active board and both dispatch lanes, because workers are OS processes sharing one machine's
         # memory. Unset (None) derives it from system memory (~MemTotal / 512 MiB, clamped to [2, 8]: 2

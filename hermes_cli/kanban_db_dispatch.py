@@ -494,16 +494,16 @@ def _terminate_reclaimed_worker(
 
 
 def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
-    """End host-local workers that outlived their run (issue #111791) — a worker
-    that called ``kanban_complete`` and then hung keeps its ``state.db`` sidecar
-    fds open and no ``running``-only sweep can see it once ``tasks.worker_pid`` is
-    cleared. Keys on the closed ``task_runs`` row's retained pid + spawn
-    fingerprint: a legacy row (NULL fingerprint) or a recycled PID is never
-    signalled; a pid that is simply gone just has its evidence cleared. A run
-    that ended less than ``TERMINAL_WORKER_REAP_GRACE_SECONDS`` ago is left
-    alone so a worker still finalising after its own transition is not killed.
-    One row's failure (signal, /proc probe) is logged and skips only that row.
-    Returns the task ids whose worker was terminated."""
+    """End host-local workers that outlived their run (issue #111791) — a worker that called
+    ``kanban_complete`` and then hung keeps its ``state.db`` sidecar fds open and no ``running``-only
+    sweep can see it once ``tasks.worker_pid`` is cleared. Keys on the closed ``task_runs`` row's
+    retained pid + spawn fingerprint: a legacy row (NULL fingerprint) or a recycled PID is never
+    signalled; a pid that is simply gone just has its evidence cleared. A run that ended less than
+    ``TERMINAL_WORKER_REAP_GRACE_SECONDS`` ago is left alone so a worker still finalising after its
+    own transition is not killed. The retained pid may be only the spawn wrapper: the ``worker_bound``
+    interpreter's group is stopped first (:func:`stop_run_process_group`, while the leader's identity
+    is provable) and the evidence is kept until that group is empty. One row's failure is logged and
+    skips only that row. Returns the task ids whose worker was terminated."""
     rows = conn.execute(
         "SELECT id, task_id, worker_pid, worker_started_at, claim_lock FROM task_runs "
         "WHERE ended_at IS NOT NULL AND ended_at <= ? "
@@ -529,25 +529,25 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
         return
     if fingerprint == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(pid):
         return  # unproven identity: never signalled; its evidence is cleared once the pid is gone
+    group = {"group_empty": True, "signals": []}
+    if _bound_worker_target(conn, row["task_id"], row["id"])[0] is not None:
+        group = stop_run_process_group(conn, row["task_id"], row["id"], reason="terminal_reap")
+    if not group["group_empty"]:
+        return  # the bound group survives: evidence kept, retried next tick
     alive = _worker_alive(pid, fingerprint)
     termination = None
     if alive:
-        termination = _terminate_reclaimed_worker(
-            pid, row["claim_lock"], signal_fn=signal_fn, started_at=fingerprint)
+        termination = _terminate_reclaimed_worker(pid, row["claim_lock"], signal_fn=signal_fn, started_at=fingerprint)
         if not termination["terminated"]:
             return  # still alive: try again next tick
     with _kb.write_txn(conn):
         conn.execute(
             "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
-            "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
-            (row["id"], pid, fingerprint),
-        )
+            "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?", (row["id"], pid, fingerprint))
         if alive:
-            _kb._append_event(
-                conn, row["task_id"], "terminal_worker_reaped",
-                {"pid": pid, "worker_started_at": fingerprint, **termination}, run_id=row["id"],
-            )
-    if alive:
+            _kb._append_event(conn, row["task_id"], "terminal_worker_reaped",
+                              {"pid": pid, "worker_started_at": fingerprint, **termination}, run_id=row["id"])
+    if alive or group["signals"]:
         reaped.append(row["task_id"])
 
 
@@ -2519,29 +2519,23 @@ def _tick_spawn_budget(
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, COALESCE(priority, 0) AS priority FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
 
 
-def _any_spawnable_review(
-    conn: sqlite3.Connection,
-    review_rows: list[sqlite3.Row],
-    *,
-    per_profile_cap: Optional[int] = None,
-    per_profile_running: Optional[dict[str, int]] = None,
-) -> bool:
-    """Mirror review dispatch gates before reserving ready-lane capacity.
-
-    Unimportable profiles fail open only when no allowlist is set. A
-    review row that :func:`_dispatch_lane_task` would refuse this tick — its
-    assignee already at the per-profile cap, or respawn-guarded — cannot
-    consume the reservation, so it must not withhold capacity from an
-    otherwise ready task (one such row would pin ``ready_budget`` to 0).
-    """
+def _best_spawnable_review_priority(
+    conn: sqlite3.Connection, review_rows: list[sqlite3.Row], *,
+    per_profile_cap: Optional[int] = None, per_profile_running: Optional[dict[str, int]] = None,
+) -> Optional[int]:
+    """Priority of the first review row (rows are priority-ordered) that passes the review dispatch
+    gates, or ``None``. Unimportable profiles fail open only when no allowlist is set. A review row
+    that :func:`_dispatch_lane_task` would refuse this tick — its assignee already at the per-profile
+    cap, or respawn-guarded — cannot consume the reservation, so it must not withhold capacity from
+    an otherwise ready task (one such row would hold the slot empty)."""
     if not review_rows:
-        return False
+        return None
     profile_exists = _profile_exists_fn()
     running = per_profile_running or {}
     for row in review_rows:
@@ -2553,8 +2547,17 @@ def _any_spawnable_review(
         if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
             continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
-            return True
-    return False
+            return int(row["priority"])
+    return None
+
+
+def _ready_row_fits(row, spawned: int, spawn_budget: Optional[int], review_reserve: Optional[int]) -> bool:
+    """The tick's last slot is held for the best spawnable review card (priority ``review_reserve``)
+    unless this ready card strictly outranks it; ties go to review. Decided per row, so a ready card
+    that fails to spawn never spends the reservation."""
+    if review_reserve is None or spawn_budget is None or spawned < spawn_budget - 1:
+        return True
+    return int(row["priority"]) > review_reserve
 
 
 def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
@@ -2630,16 +2633,11 @@ def _dispatch_once_locked(
             "GROUP BY assignee"
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
-    # Review-lane reservation: the ready loop runs first and would otherwise
-    # consume the ENTIRE shared budget, starving reviews under a sustained ready
-    # backlog. When spawnable review work exists and there is any budget, hold
-    # one slot back.
-    ready_budget = spawn_budget
-    if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
-        conn, review_rows,
-        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
-    ):
-        ready_budget = max(spawn_budget - 1, 0)
+    # Review-lane reservation: the ready loop runs first and would otherwise consume the ENTIRE
+    # shared budget, starving reviews under a sustained ready backlog. When spawnable review work
+    # exists, its last slot goes to review unless a ready card outranks it (``_ready_row_fits``).
+    review_reserve = _best_spawnable_review_priority(
+        conn, review_rows, per_profile_cap=per_profile_cap, per_profile_running=per_profile_running)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
@@ -2648,8 +2646,10 @@ def _dispatch_once_locked(
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
     for row in ready_rows:
-        if ready_budget is not None and spawned >= ready_budget:
+        if spawn_budget is not None and spawned >= spawn_budget:
             break
+        if not _ready_row_fits(row, spawned, spawn_budget, review_reserve):
+            continue
         row_assignee = row["assignee"]
         if not row_assignee:
             row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)

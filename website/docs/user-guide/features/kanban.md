@@ -325,6 +325,15 @@ kanban:
   review_dispatch: true            # default: spawn the assigned profile with
                                    # the bundled sdlc-review skill. Set false
                                    # for human-only review boards.
+  default_reviewer: ""             # profile a review handoff goes to when it
+                                   # names no reviewer, or names the implementer
+                                   # (a prior self-review too), so the author is
+                                   # never spawned against its own work. "" = an
+                                   # installed `reviewer` profile. Read from the
+                                   # config of the profile making the handoff (a
+                                   # worker reads its own). The event records
+                                   # `reviewer_redirected_from`; with no profile
+                                   # but the implementer, routing is kept.
   # dispatch_profiles: [sage]       # unset (key omitted): this home may claim
                                    # cards for any existing profile. Set to a
                                    # list (or comma-separated string) of profile

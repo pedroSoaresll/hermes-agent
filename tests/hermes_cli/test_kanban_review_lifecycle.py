@@ -928,3 +928,84 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
             "SELECT profile, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (tid,),
         ).fetchone()
         assert (run["outcome"], run["profile"]) == ("blocked", None)
+
+
+# ---------------------------------------------------------------------------
+# No self-review: a handoff that names no distinct reviewer goes to the default reviewer
+# ---------------------------------------------------------------------------
+
+
+def _installed_profiles(monkeypatch, names, *, default_reviewer=None):
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: name in names)
+    kanban_cfg = {} if default_reviewer is None else {"default_reviewer": default_reviewer}
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {"kanban": kanban_cfg})
+
+
+def _handoff(conn, tid, **kw):
+    run_id = kb.claim_task(conn, tid).current_run_id
+    assert kb.request_review(conn, tid, summary="PR open", expected_run_id=run_id, **kw) is True
+    return _events(conn, tid, kind="review_requested")[-1][1]
+
+
+def test_review_without_reviewer_goes_to_the_reviewer_profile(kanban_home, monkeypatch) -> None:
+    """VPS: a handoff with no reviewer left the implementer assigned, and the review lane spawned
+    the author against its own PR, again and again."""
+    _installed_profiles(monkeypatch, {"coder", "reviewer"})
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="self review", assignee="coder")
+        ev = _handoff(conn, tid)
+        assert kb.get_task(conn, tid).assignee == "reviewer"
+        assert (ev["implementer"], ev["reviewer"]) == ("coder", "reviewer")
+
+
+def test_configured_default_reviewer_wins_and_none_distinct_keeps_routing(kanban_home, monkeypatch) -> None:
+    _installed_profiles(monkeypatch, {"coder", "qa", "reviewer"}, default_reviewer="qa")
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="to qa", assignee="coder")
+        _handoff(conn, tid)
+        assert kb.get_task(conn, tid).assignee == "qa"
+    # The only reviewer is the implementer itself: the handoff is not refused, routing is unchanged.
+    _installed_profiles(monkeypatch, {"reviewer"})
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="reviewer implements", assignee="reviewer")
+        ev = _handoff(conn, tid)
+        assert kb.get_task(conn, tid).assignee == "reviewer"
+        assert ev["reviewer"] is None and "reviewer_redirected_from" not in ev
+
+
+def test_explicit_or_prior_self_reviewer_is_redirected_and_recorded(kanban_home, monkeypatch) -> None:
+    _installed_profiles(monkeypatch, {"coder"})
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="explicit self", assignee="coder")
+        # No distinct reviewer installed: an explicit self-review is still accepted.
+        ev = _handoff(conn, tid, reviewer="coder")
+        assert kb.get_task(conn, tid).assignee == "coder" and ev["reviewer"] == "coder"
+        # The author reviewed itself and asked for changes: that provenance names the implementer.
+        assert kb.claim_review_task(conn, tid, claimer="coder") is not None
+        assert kb.request_changes(conn, tid, reason="fix it")[0] is True
+
+        _installed_profiles(monkeypatch, {"coder", "reviewer"})
+        ev = _handoff(conn, tid)
+        assert kb.get_task(conn, tid).assignee == "reviewer"
+        assert ev["reviewer_redirected_from"] == "coder"
+
+        other = kb.create_task(conn, title="explicit self again", assignee="coder")
+        ev = _handoff(conn, other, reviewer="coder")
+        assert kb.get_task(conn, other).assignee == "reviewer"
+        assert (ev["implementer"], ev["reviewer"], ev["reviewer_redirected_from"]) == ("coder", "reviewer", "coder")
+
+
+def test_installed_reviewer_profile_takes_the_handoff_end_to_end(kanban_home) -> None:
+    """Real profile resolution: an installed ``reviewer`` profile under this home receives a
+    handoff that named no reviewer; nothing is patched."""
+    from hermes_cli.profiles import create_profile
+
+    create_profile("reviewer", no_alias=True, no_skills=True, seed_model=False)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="real profiles", assignee="coder")
+        ev = _handoff(conn, tid)
+        assert kb.get_task(conn, tid).assignee == "reviewer"
+        assert (ev["implementer"], ev["reviewer"]) == ("coder", "reviewer")

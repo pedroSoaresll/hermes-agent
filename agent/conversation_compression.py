@@ -3299,12 +3299,13 @@ def _warn_summary_or_aux_fallback(agent: Any) -> None:
             )
 
 
-def _reset_read_dedup_caches(task_id: str, *, session_id: str = "") -> None:
-    """Advance the file-read and skill_view repeat-read dedup to a fresh generation after a boundary.
+def _reset_read_dedup_caches(task_id: str, *, session_id: str = "", tool_guardrails: Any = None) -> None:
+    """Advance the file-read and skill_view repeat-read dedup to a fresh generation after a boundary (#84857).
     The mtime map is kept: the first read of each unchanged key returns full content compaction may have
-    omitted; later reads return stubs, and stub-hit counters restart at the same boundary (#84857).
-    The computer_use screenshot dedup is session-keyed and forgets its last frame for the same reason.
-    """
+    omitted, later reads return stubs, and stub-hit counters restart. The session-keyed computer_use screenshot
+    dedup forgets its last frame, and ``tool_guardrails`` its result-repeat counts, so reloads don't halt as a loop."""
+    with contextlib.suppress(Exception):
+        getattr(tool_guardrails, "forget_compacted_results", lambda: None)()
     with contextlib.suppress(Exception):
         from tools.file_tools_read_tracking import reset_file_dedup
         reset_file_dedup(task_id)
@@ -3323,8 +3324,7 @@ def _finish_compaction_boundary(
     compression_made_progress: bool, compression_used_fallback: bool, compression_feasibility_skip: bool,
     task_id: str,
 ) -> int:
-    """Post-commit bookkeeping: notify engines/providers/hooks, re-arm usage tracking.
-    Returns the rough post-compression token estimate (diagnostics only)."""
+    """Post-commit bookkeeping: notify engines/providers/hooks, re-arm usage; returns the rough token estimate (diagnostics)."""
     # old_session_id is bound only on rotation; _boundary_parent is the id the
     # boundary notifications attribute prior state to (old id, or same id in-place).
     _old_sid = old_session_id
@@ -3409,7 +3409,7 @@ def _finish_compaction_boundary(
             )
         else:
             compressor._verify_compaction_cleared_threshold = True
-    _reset_read_dedup_caches(task_id, session_id=agent.session_id or "")
+    _reset_read_dedup_caches(task_id, session_id=agent.session_id or "", tool_guardrails=getattr(agent, "_tool_guardrails", None))
     return _compressed_est
 
 

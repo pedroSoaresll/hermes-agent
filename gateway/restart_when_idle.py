@@ -47,8 +47,13 @@ def delegation_units(now: float) -> list[dict]:
 
 def process_units(runner, now: float) -> list[dict]:
     """Background processes whose completion will start a new turn: a live notify watcher
-    (``_run_process_watcher``) is still waiting on each."""
+    (``_run_process_watcher``) is still waiting on each. One older than
+    ``agent.restart_stale_process_age`` whose session has no live turn is marked ``stale``: nobody
+    waits on it, and a forgotten one held a restart for hours, so it does not hold the idle wait."""
     from tools.process_registry import process_registry
+    from gateway.restart import DEFAULT_GATEWAY_RESTART_STALE_PROCESS_AGE
+    max_age = float(getattr(runner, "_restart_stale_process_age", DEFAULT_GATEWAY_RESTART_STALE_PROCESS_AGE))
+    live_turns = getattr(runner, "_running_agents", None) or {}
     units = []
     for proc_id in sorted(getattr(runner, "_live_process_watchers", ()) or ()):
         session = process_registry.get(proc_id)
@@ -58,6 +63,8 @@ def process_units(runner, now: float) -> list[dict]:
                         session=session.session_key or None, exited=bool(session.exited))
             if session.started_at:
                 unit["elapsed_s"] = round(now - session.started_at, 1)
+        if max_age and unit.get("elapsed_s", 0.0) > max_age and unit.get("session") not in live_turns:
+            unit["stale"] = True
         units.append(unit)
     return units
 
@@ -88,14 +95,29 @@ def background_units(runner) -> list[dict]:
 
 def _log_view(units: list[dict]) -> str:
     """Units for INFO/WARNING logs: kind, id and session only; goals and commands are user content."""
-    keys = ("session", "delegation_id", "process_id", "id", "job_id", "pid")
+    keys = ("session", "delegation_id", "process_id", "id", "job_id", "pid", "stale")
     return "; ".join(f"{u.get('kind')}(" + ", ".join(f"{k}={u[k]}" for k in keys if u.get(k)) + ")"
                      for u in units if isinstance(u, dict)) or "nothing"
 
 
+def _holding_units(runner) -> list[dict]:
+    """Background units the idle wait holds for: a ``stale`` process is logged once and skipped."""
+    logged = runner.__dict__.setdefault("_restart_stale_processes_logged", set())
+    holding = []
+    for unit in background_units(runner):
+        if not unit.get("stale"):
+            holding.append(unit)
+        elif unit["process_id"] not in logged:
+            logged.add(unit["process_id"])
+            logger.info("Restart wait: %s has run %.0fs with no live turn in its session; it no longer "
+                        "holds the restart and will be stopped by the restart",
+                        _log_view([unit]), unit["elapsed_s"])
+    return holding
+
+
 def _idle(runner) -> bool:
     """No awaitable foreground work and no background work that will deliver a turn later."""
-    return runner._awaitable_work_count() <= 0 and not background_units(runner)
+    return runner._awaitable_work_count() <= 0 and not _holding_units(runner)
 
 
 async def await_idle(runner) -> bool:
