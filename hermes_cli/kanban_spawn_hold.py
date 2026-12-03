@@ -1,4 +1,4 @@
-"""The live gateway's spawn hold, for a dispatch pass that was handed none."""
+"""The live gateway's spawn hold, for a manual dispatch pass."""
 
 from __future__ import annotations
 
@@ -12,5 +12,5 @@ def gateway_spawn_hold() -> Optional[str]:
     ``/kanban dispatch`` and the dashboard's ``POST /dispatch``, which Desktop nudges after every
     board write. Never imports the gateway."""
     ref = getattr(sys.modules.get("gateway.run"), "_gateway_runner_ref", None)
-    hold = getattr(ref() if ref else None, "_kanban_spawn_hold", None)
+    hold = getattr(ref() if ref else None, "_kanban_restart_pending", None)
     return hold() if callable(hold) else None

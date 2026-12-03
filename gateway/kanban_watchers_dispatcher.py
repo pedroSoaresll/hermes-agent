@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from gateway.kanban_watchers_common import _board_slugs, _positive_int_setting, logger
-from gateway.restart_when_idle import _log_view
 
 
 def _kbc():
@@ -118,36 +117,8 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
     )
 
 
-# A hold has no upper bound (a restart waits for idle however long that takes), so a stopped board
-# is reported: first after this long, then again at each such interval.
+# While a restart or drain holds spawns, queued cards are reported again at each such interval.
 _HELD_WARN_EVERY_S = 900.0
-
-
-class _SpawnHoldLog:
-    """Log lines of the spawn hold: one per start, reason change and end, never one per tick."""
-
-    def __init__(self) -> None:
-        self.reason: Optional[str] = None
-        self.since = self.warned_at = 0.0
-
-    def note(self, reason: Optional[str], now: float) -> bool:
-        """Record this tick's hold reason; True when a held-too-long warning is due."""
-        if reason != self.reason:
-            if reason:
-                logger.info("kanban dispatcher: %s; holding new worker spawns (ready cards stay queued, "
-                            "reclaim continues)", reason)
-                if self.reason is None:
-                    self.since = self.warned_at = now
-            else:
-                logger.info("kanban dispatcher: hold cleared; resuming worker spawns")
-            self.reason = reason
-        return bool(reason) and now - self.warned_at >= _HELD_WARN_EVERY_S
-
-    def warn(self, queued: int, units: list, now: float) -> None:
-        self.warned_at = now
-        logger.warning("kanban dispatcher: spawns held for %.0fs (%s) with %d queued card(s); they start "
-                       "when the hold ends. In-flight gateway work: %s",
-                       now - self.since, self.reason, queued, _log_view(units))
 
 
 class _KanbanDispatcher:
@@ -162,10 +133,10 @@ class _KanbanDispatcher:
     CORRUPT_BOARD_RETRY_AFTER_SECONDS = 300
 
     def __init__(self, kb: Any, settings: _DispatcherSettings,
-                 spawn_hold: Optional[Callable[[], Optional[str]]] = None) -> None:
+                 restart_pending: Callable[[], bool] = lambda: False) -> None:
         self.kb = kb
         self.settings = settings
-        self.spawn_hold = spawn_hold
+        self.restart_pending = restart_pending
         self.disabled_corrupt_boards: dict[str, tuple[tuple[str, int | None, int | None], float]] = {}
 
     def _board_slugs(self) -> list:
@@ -218,6 +189,10 @@ class _KanbanDispatcher:
         if not self._quarantine_lifted(slug, fingerprint):
             return None
         kwargs = {k: v for k, v in asdict(self.settings).items() if k != "interval"}
+        # A pending restart waits for idle, so claim nothing: a zero cap still runs the reclaim and
+        # promote phase. Read per board, so a request made mid-tick holds the boards not yet visited.
+        if self.restart_pending():
+            kwargs["max_spawn"] = 0
         try:
             # No explicit init_db(): connect() runs the migration once per
             # process (see the matching note in the notifier collector).
@@ -227,7 +202,7 @@ class _KanbanDispatcher:
             from hermes_cli import kanban_db as _kb
             with _kb.pin_first_board_resolution():
                 conn = _kbc().connect(board=slug)
-                return _kbd().dispatch_once(conn, board=slug, spawn_hold=self.spawn_hold, **kwargs)
+                return _kbd().dispatch_once(conn, board=slug, **kwargs)
         except Exception as exc:
             if self.is_corrupt_board_db_error(exc):
                 self.disabled_corrupt_boards[slug] = (fingerprint, time.monotonic())

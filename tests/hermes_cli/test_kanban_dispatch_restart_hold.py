@@ -1,7 +1,5 @@
-"""A pending restart or a drain holds the embedded dispatcher's new workers.
-
-Restart-when-idle serves normally until nothing is in flight. A dispatcher that keeps starting
-cards during that wait postpones the restart without bound under a steady queue.
+"""The spawn hold beyond the embedded dispatcher's restart case (``tests/gateway`` covers that):
+an external drain, in-gateway manual passes, and the warning for a long hold over queued cards.
 """
 
 from __future__ import annotations
@@ -24,8 +22,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli.kanban import run_slash
 from hermes_cli.kanban_db import write_txn
 
-HOLD_FLAGS = ["_restart_requested", "_draining", "_external_drain_active"]
-HELD, RESUMED = "holding new worker spawns", "resuming worker spawns"
+HELD = "starting no new workers"
 
 
 @pytest.fixture
@@ -93,20 +90,19 @@ def _watch(monkeypatch, runner, ticks: int, after_tick=lambda n: None) -> None:
 
 
 @pytest.mark.parametrize("lane", ["ready", "review"])
-@pytest.mark.parametrize("flag", HOLD_FLAGS)
-def test_a_held_gateway_starts_no_worker_and_resumes_when_released(
-    kanban_home, spawns, monkeypatch, caplog, flag, lane,
+def test_an_external_drain_starts_no_worker_and_resumes_when_released(
+    kanban_home, spawns, monkeypatch, caplog, lane,
 ):
     task = _card(lane)
     before = _snapshot(task)
     runner = _runner()
-    setattr(runner, flag, True)
+    runner._external_drain_active = True
     while_held: list = []
 
     def after_tick(n):
         if n == 10:  # well past the stuck-warning window
             while_held.append((list(spawns), _snapshot(task)))
-            setattr(runner, flag, False)
+            runner._external_drain_active = False
 
     with caplog.at_level(logging.INFO, logger="gateway.run"):
         _watch(monkeypatch, runner, 12, after_tick)
@@ -115,41 +111,8 @@ def test_a_held_gateway_starts_no_worker_and_resumes_when_released(
     assert spawns == [task], "spawning resumes once the flag is cleared"
     messages = [record.getMessage() for record in caplog.records]
     assert sum(HELD in m for m in messages) == 1
-    assert sum(RESUMED in m for m in messages) == 1
+    assert any("external drain engaged" in m for m in messages if HELD in m)
     assert not any("dispatcher stuck" in m for m in messages)
-
-
-def test_a_held_tick_still_reclaims_a_dead_run(kanban_home, spawns, monkeypatch):
-    task = _card()
-    with kbc.connect() as conn:
-        assert kb.claim_task(conn, task) is not None
-        with write_txn(conn):
-            conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (task,))
-    runner = _runner()
-    runner._restart_requested = True
-
-    _watch(monkeypatch, runner, 2)
-
-    with kbc.connect() as conn:
-        card = kb.get_task(conn, task)
-    assert (card.status, card.claim_lock, spawns) == ("ready", None, [])
-
-
-@pytest.mark.parametrize("lane", ["ready", "review"])
-def test_a_restart_requested_mid_tick_stops_the_remaining_cards(kanban_home, monkeypatch, lane):
-    _card(lane), _card(lane), _card(lane)
-    runner = _runner()
-    started: list[str] = []
-
-    def spawn(task, workspace, board=None):
-        started.append(task.id)
-        runner._restart_requested = True
-
-    monkeypatch.setattr(kbd, "_default_spawn", spawn)
-
-    _watch(monkeypatch, runner, 3)
-
-    assert len(started) == 1
 
 
 def _dashboard_dispatch() -> dict:
@@ -238,22 +201,6 @@ def test_a_long_hold_over_queued_cards_warns_on_an_interval(kanban_home, spawns,
         assert "process(process_id=proc_dev)" in first and "SECRET" not in first
 
 
-def test_a_changed_hold_reason_is_logged_once(kanban_home, spawns, monkeypatch, caplog):
-    _card()
-    runner = _runner()
-    runner._restart_requested = True
-
-    def after_tick(n):
-        if n == 3:  # the restart failed, but an operator's drain still holds
-            runner._restart_requested, runner._external_drain_active = False, True
-
-    with caplog.at_level(logging.INFO, logger="gateway.run"):
-        _watch(monkeypatch, runner, 8, after_tick)
-
-    held = [r.getMessage() for r in caplog.records if HELD in r.getMessage()]
-    assert ["restart pending" in held[0], "external drain engaged" in held[-1], len(held)] == [True, True, 2]
-
-
 def test_a_held_tick_still_promotes_and_writes_nothing_for_a_waiting_claim(kanban_home, spawns, monkeypatch):
     waiting = _card()
     with kbc.connect() as conn:
@@ -292,7 +239,7 @@ def test_a_restart_whose_stop_fails_releases_the_hold(kanban_home, spawns, monke
 
     async def _restart_and_watch():
         assert restart_when_idle.request_restart(runner, detached=False, via_service=True)
-        assert runner._kanban_spawn_hold() == "restart pending"
+        assert runner._kanban_restart_pending() == "restart pending"
         await runner._restart_task
         runner._sleep_between_ticks = _one_tick
         await runner._kanban_dispatcher_watcher()

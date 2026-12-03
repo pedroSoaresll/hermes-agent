@@ -17,6 +17,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli.kanban_output import _err, _fmt_ts, _print_json
+from hermes_cli.kanban_spawn_hold import gateway_spawn_hold
 
 
 def _kanban_config() -> dict:
@@ -81,6 +82,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     except Exception:
         default_assignee = max_in_progress_per_profile = max_in_progress = None
         max_spawn = getattr(args, "max", None)
+    held = None if args.dry_run else gateway_spawn_hold()
+    if held:  # ``/kanban dispatch`` inside a restarting or draining gateway
+        max_spawn = 0
     with kbc.connect_closing() as conn:
         res = kbd.dispatch_once(
             conn,
@@ -91,6 +95,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
         )
+    res.spawn_held = held
     if getattr(args, "json", False):
         _print_json({
             **{k: getattr(res, k)
