@@ -86,6 +86,7 @@ async def test_handled_consumes_the_turn_and_its_reply_is_delivered():
     assert first["platform"] == "whatsapp"
     assert first["source"]["chat_id"] == "15551234567@s.whatsapp.net" and first["session_key"]
     assert "gateway" not in first and "session_store" not in first
+    assert first["is_bot"] is False
 
 
 @pytest.mark.asyncio
@@ -203,3 +204,15 @@ async def test_webhook_deliveries_fire_the_hook_once_per_admission_never_on_a_pr
         rows = db._read_all("SELECT request_id FROM session_admissions")
     assert [row["request_id"] for row in rows] == ["d-keep"]
     assert fired == ["d-eat", "d-keep"]
+
+
+@pytest.mark.asyncio
+async def test_a_bot_sender_is_named_in_the_payload():
+    seen = []
+    _register(lambda **kw: seen.append(kw))
+    runner = _runner()
+    event = _event()
+    event.source.is_bot = True
+
+    await runner._handle_message(event)
+    assert seen[0]["is_bot"] is True
