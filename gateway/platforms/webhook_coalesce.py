@@ -55,6 +55,7 @@ class PendingEvent:
     count: int
     dispatch_kwargs: dict[str, Any]
     superseded: tuple[str, ...] = ()  # delivery ids of the earlier events this one replaced
+    restores: int = 0  # boots this delivery was replayed on (``webhook_coalesce_store``)
 
     def prompt_with_note(self) -> str:
         if self.count <= 1:
@@ -67,9 +68,11 @@ class WebhookCoalescer:
     """Debounce-and-supersede buffer. ``dispatch(payload, prompt, delivery_id, **kwargs)`` is the adapter's
     agent-run spawner. Only ever driven from the aiohttp event loop → no locking."""
 
-    def __init__(self, dispatch: Callable[..., Any], render: Callable[[str, dict, str, str], str]):
+    def __init__(self, dispatch: Callable[..., Any], render: Callable[[str, dict, str, str], str],
+                 persist: Optional[Callable[[PendingEvent], None]] = None):
         self._dispatch = dispatch
         self._render = render
+        self._persist = persist  # write-ahead of a settling group, so a refused admission survives restart
         self._pending: dict[str, PendingEvent] = {}
         self._timers: dict[str, asyncio.Task] = {}
 
@@ -109,13 +112,28 @@ class WebhookCoalescer:
         if existing is not None:
             logger.info("[webhook] coalesced delivery %s superseded by %s (group=%s, %d events)",
                         existing.delivery_id, delivery_id, group_key, count)
+        # Quiet window from now, capped at max_wait past the group's FIRST event.
+        self._arm(group_key, min(window, max(0.0, first_at + max_wait - now)))
+        return True
+
+    def restore(self, *, route_name: str, coalesce: Optional[dict], entry: PendingEvent, now: float) -> None:
+        """Re-buffer a delivery persisted by an earlier process's flush, with a fresh quiet window (the
+        authority of this boot may not serve yet). It keeps its group key, so a newer event on the same
+        entity still supersedes it; a key collision with another restored delivery keeps both."""
+        coalesce = coalesce if isinstance(coalesce, dict) else {}
+        group_key = (self.group_key(route_name, coalesce["key"], entry.payload, entry.dispatch_kwargs["event_type"])
+                     if coalesce.get("key") else None) or f"{route_name}|{entry.delivery_id}"
+        if group_key in self._pending:
+            group_key = f"{group_key}|{entry.delivery_id}"
+        entry.first_at = now
+        self._pending[group_key] = entry
+        self._arm(group_key, float(coalesce.get("window_seconds", DEFAULT_WINDOW_SECONDS)))
+
+    def _arm(self, group_key: str, delay: float) -> None:
         old = self._timers.pop(group_key, None)
         if old is not None and not old.done():
             old.cancel()
-        # Quiet window from now, capped at max_wait past the group's FIRST event.
-        delay = min(window, max(0.0, first_at + max_wait - now))
         self._timers[group_key] = asyncio.create_task(self._timer(group_key, delay))
-        return True
 
     async def _timer(self, group_key: str, delay: float) -> None:
         try:
@@ -131,12 +149,16 @@ class WebhookCoalescer:
     def _settle(self, group_key: str, entry: PendingEvent) -> Any:
         logger.info("[webhook] coalesce settled group=%s events=%d delivery=%s", group_key, entry.count,
                     entry.delivery_id)
+        if self._persist is not None:
+            self._persist(entry)
         return self._dispatch(entry.payload, entry.prompt_with_note(), entry.delivery_id, time.time(),
                               **entry.dispatch_kwargs, superseded=entry.superseded)
 
     async def flush(self) -> None:
         """Dispatch every pending group now and wait until each run is handed to the runner, so an adapter
-        disconnect/reconnect drops nothing. A hard process kill still loses the current window's buffer."""
+        disconnect/reconnect drops nothing. ``_settle`` persists each group first: at shutdown the drain
+        has already withdrawn admission, and the next boot replays what was not admitted. A hard
+        process kill inside an open window still loses that window's buffer."""
         for task in self._timers.values():
             if not task.done():
                 task.cancel()

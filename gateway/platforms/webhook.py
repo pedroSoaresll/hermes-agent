@@ -40,7 +40,7 @@ from gateway.platforms._shared import secrets_match, timestamp_fresh
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.tcp_site import start_tcp_site
-from gateway.platforms.webhook_coalesce import WebhookCoalescer, validate_coalesce_config
+from gateway.platforms.webhook_coalesce import PendingEvent, WebhookCoalescer, validate_coalesce_config
 from gateway.platforms.webhook_filters import DEFAULT_SCRIPT_TIMEOUT_SECONDS, WebhookRouteProcessor
 from gateway.platforms.webhook_mcp_events import (
     handle_mcp_event_control, mcp_event_delivery_id, render_mcp_event_prompt)
@@ -238,7 +238,9 @@ class WebhookAdapter(BasePlatformAdapter):
         self._script_timeout_seconds: int = int(extra.get("script_timeout_seconds", DEFAULT_SCRIPT_TIMEOUT_SECONDS))
         self._route_processor = WebhookRouteProcessor(script_timeout_seconds=self._script_timeout_seconds)
         # Opt-in per-route debounce of rapid same-entity events (route ``coalesce`` block). #92066
-        self._coalescer = WebhookCoalescer(dispatch=self._spawn_agent_run, render=self._render_prompt)
+        self._coalescer = WebhookCoalescer(dispatch=self._spawn_agent_run, render=self._render_prompt,
+                                           persist=self._persist_coalesced)
+        self._coalesce_home = None  # pinned at connect(): teardown may run in another scope
 
     @property
     def token(self):
@@ -302,8 +304,58 @@ class WebhookAdapter(BasePlatformAdapter):
         self._mark_connected(listener_base=listener_base_url(self._host, self._port))
         logger.info("[webhook] Listening on %s:%d — routes: %s", self._host or "* (all interfaces, IPv4+IPv6)",
                     self._port, ", ".join(self._routes.keys()) or "(none configured)")
+        self._restore_coalesced()
         self._wire_plugin_handlers(None)
         return True
+
+    def _coalesce_store(self):
+        from gateway.platforms.webhook_coalesce_store import CoalesceStore
+        from hermes_constants import get_hermes_home
+        return CoalesceStore(self._coalesce_home or get_hermes_home())
+
+    def _persist_coalesced(self, entry: PendingEvent) -> None:
+        """Write-ahead of a settling coalesced group (the secret-bearing route config stays out)."""
+        kwargs = entry.dispatch_kwargs
+        store = self._coalesce_store()
+        store.save({"route_name": kwargs["route_name"], "profile": kwargs["profile"],
+                    "event_type": kwargs["event_type"], "delivery_id": entry.delivery_id,
+                    "payload": entry.payload, "prompt": entry.prompt, "count": entry.count,
+                    "superseded": list(entry.superseded), "restores": entry.restores})
+        store.discard(kwargs["profile"], kwargs["route_name"], entry.superseded)
+
+    def _admission_withdrawn(self) -> bool:
+        """The gateway is draining: the handler is withdrawn or the runner refuses admission."""
+        runner = getattr(self._message_handler, "__self__", None) or self.gateway_runner
+        return self._message_handler is None or getattr(runner, "_draining", False) is True
+
+    def _restore_coalesced(self) -> None:
+        """Re-buffer the coalesced deliveries an earlier process acknowledged (202) but could not admit
+        before it stopped. Never raises: a broken store must not keep the listener down."""
+        from hermes_constants import get_hermes_home
+        self._coalesce_home = get_hermes_home()
+        try:
+            store, now = self._coalesce_store(), time.time()
+            for record in store.load():
+                route_name, profile = record["route_name"], record.get("profile")
+                route_config = self._routes.get(route_name)
+                if route_config is None:  # left on disk: the restore bound drops it
+                    logger.warning("[webhook] coalesced delivery %s not restored: route %s is not configured",
+                                   record["delivery_id"], route_name)
+                    continue
+                entry = PendingEvent(
+                    payload=record["payload"], prompt=record["prompt"], delivery_id=record["delivery_id"],
+                    first_at=now, count=int(record.get("count", 1)), superseded=tuple(record.get("superseded", ())),
+                    restores=record["restores"], dispatch_kwargs={
+                        "route_config": route_config, "profile": profile, "route_name": route_name,
+                        "event_type": record.get("event_type", "unknown")})
+                for delivery_id in (*entry.superseded, entry.delivery_id):  # a provider retry is a duplicate
+                    self._record_delivery_id(_WebhookDeliveryIdentity.from_parts(profile, route_name, delivery_id), now)
+                self._coalescer.restore(route_name=route_name, coalesce=route_config.get("coalesce"), entry=entry,
+                                        now=now)
+                logger.info("[webhook] restored coalesced delivery %s on route %s (restart %d)",
+                            entry.delivery_id, route_name, entry.restores)
+        except Exception:
+            logger.exception("[webhook] could not restore persisted coalesced deliveries")
 
     async def disconnect(self) -> None:
         await self._coalescer.flush()  # buffered events are dispatched, not dropped, on shutdown/reconnect
@@ -779,10 +831,18 @@ class WebhookAdapter(BasePlatformAdapter):
         async def _admit_or_log():
             outcome = await self._admit_agent_run(payload, prompt, delivery_id, now, route_config=route_config,
                                                   route_name=route_name, profile=profile, event_type=event_type)
+            batch = (*superseded, delivery_id)
+            if outcome is None and self._admission_withdrawn():
+                # Shutdown drain: the persisted batch is admitted by the next boot.
+                logger.warning("[webhook] Coalesced delivery %s on route %s kept for the next start: admission "
+                               "is withdrawn", delivery_id, route_name)
+                return
             if outcome is None:
                 logger.error("[webhook] Coalesced delivery %s on route %s was not admitted", delivery_id, route_name)
-                for released in (*superseded, delivery_id):
+                for released in batch:
                     self._seen_deliveries.pop(_WebhookDeliveryIdentity.from_parts(profile, route_name, released), None)
+            # Committed (or already was), or released for a provider resend: nothing for a restart to replay.
+            self._coalesce_store().discard(profile, route_name, batch)
         task = asyncio.create_task(_admit_or_log())
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
