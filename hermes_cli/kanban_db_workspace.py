@@ -993,18 +993,20 @@ def _open_beneath(src: Path, root: Path) -> int:
     """Descriptor for *src* walked down from *root* one component at a time without
     following links: *src* was resolved earlier, so a link met now was swapped in by
     whoever can write there. Non-blocking, so a swapped-in FIFO cannot hang the caller,
-    which holds the board write lock. Windows has neither ``O_DIRECTORY`` nor
-    ``dir_fd``, so only the final open is guarded there."""
+    which holds the board write lock. Directories are opened ``O_PATH`` where it exists,
+    needing only search permission. Windows has none of ``O_DIRECTORY``, ``dir_fd`` or
+    ``O_NOFOLLOW``: links swapped in there are still followed."""
     flags = os.O_RDONLY
     for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
         flags |= getattr(os, name, 0)
     if not hasattr(os, "O_DIRECTORY"):
         return os.open(src, flags)
     *parents, leaf = src.relative_to(root).parts
-    directory = os.open(root, flags | os.O_DIRECTORY)
+    walk = flags | os.O_DIRECTORY | getattr(os, "O_PATH", 0)
+    directory = os.open(root, walk)
     try:
         for part in parents:
-            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+            child = os.open(part, walk, dir_fd=directory)
             os.close(directory)
             directory = child
         return os.open(leaf, flags, dir_fd=directory)

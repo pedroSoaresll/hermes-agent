@@ -5,7 +5,9 @@ workspace file; any other declared path is named back as not preserved."""
 from __future__ import annotations
 
 import os
+import shutil
 import signal
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -306,3 +308,31 @@ def test_source_replaced_after_the_check_is_never_copied(profile_home, tmp_path,
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="needs O_PATH")
+def test_artifact_under_a_search_only_directory_is_still_readable():
+    """Walking down to a file must need no more than opening it did: search permission
+    on the directories, not read permission (tools hide listings with 0111/0711)."""
+    from hermes_cli import kanban_db_workspace as kbw
+
+    root = Path(tempfile.mkdtemp(dir="/tmp"))
+    locked = root / "locked"
+    locked.mkdir()
+    (locked / "report.md").write_text("deliverable\n")
+    root.chmod(0o755)
+    locked.chmod(0o111)
+    try:
+        child = os.fork()
+        if child == 0:
+            try:
+                if os.geteuid() == 0:  # root ignores the missing read bit
+                    os.setuid(65534)
+                os.close(kbw._open_beneath(locked / "report.md", root))
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+    finally:
+        locked.chmod(0o755)
+        shutil.rmtree(root)
