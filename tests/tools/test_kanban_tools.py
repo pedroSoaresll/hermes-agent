@@ -257,6 +257,21 @@ def test_complete_reports_registered_attachments(worker_env):
     assert readback["attachments"] == d["attachments"]
 
 
+@pytest.mark.parametrize("tool", ["kanban_complete", "kanban_request_review"])
+def test_handoff_result_names_unpreserved_artifacts(worker_env, tmp_path, tool):
+    """A declared path no attachment backs (here outside the workspace and the scratch
+    dir) still hands off, but the tool result names it instead of a silent success."""
+    from tools import kanban_tools as kt
+
+    outside = tmp_path / "elsewhere" / "draft.md"
+    outside.parent.mkdir()
+    outside.write_text("x")
+    handler = kt._handle_complete if tool == "kanban_complete" else kt._handle_request_review
+    d = json.loads(handler({"summary": "done", "artifacts": [str(outside)]}))
+    assert d["ok"] is True, d
+    assert d["unpreserved_artifacts"] == [str(outside)]
+
+
 def test_request_review_rejects_unknown_reviewer_without_mutation(monkeypatch, worker_env, tmp_path):
     """#106163: a non-profile ``reviewer`` (e.g. the literal "reviewer") must be
     refused with an error the model sees, leaving the task running under the

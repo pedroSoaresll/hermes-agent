@@ -13,12 +13,14 @@ import sqlite3
 import subprocess
 import time
 import unicodedata
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 from typing import TYPE_CHECKING
 import contextlib
 
 from hermes_cli.worktree_ops import release_lsp_clients
+from hermes_constants import get_default_hermes_root, get_hermes_home
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -836,6 +838,161 @@ def set_workspace_path(conn: sqlite3.Connection, task_id: str, path: Path | str)
 
 def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) -> None:
     _set_task_column(conn, task_id, "branch_name", str(branch_name))
+
+
+# --- Handoff artifacts: copy deliverables out of storage that is deleted later ---
+
+
+def _profile_scratch_root() -> Optional[Path]:
+    """The caller's resolved ``<HERMES_HOME>/cache/scratch``, the dir its system prompt
+    names as scratch (pruned when idle). ``None`` when absent, or when it resolves onto
+    storage holding secrets: a link to /etc, or a root containing the user home, a
+    Hermes home, the kanban home or the profiles root (``.env``, auth files, dotfiles).
+    Read directly, not via ``get_scratch_dir()``, which mkdirs and spawns a prune."""
+    home = get_hermes_home()
+    try:
+        root = (home / "cache" / "scratch").resolve(strict=True)
+        protected = [p.resolve() for p in (
+            Path.home(), home, _kb.kanban_home(), get_default_hermes_root() / "profiles")]
+        etc = Path("/etc").resolve()
+    except OSError:
+        return None
+    if not root.is_dir() or root.is_relative_to(etc) or any(p.is_relative_to(root) for p in protected):
+        return None
+    return root
+
+
+def _artifact_source_roots(conn: sqlite3.Connection, task_id: str) -> tuple[list[Path], Optional[str]]:
+    """Resolved roots a declared artifact is copied from, and the board of the task's
+    managed scratch workspace (``None``: the current board)."""
+    roots: list[Path] = []
+    board: Optional[str] = None
+    workspace = _scratch_workspace(conn, task_id)
+    if workspace is not None:
+        is_managed, board = _managed_scratch_path_info(workspace)
+        if is_managed:
+            with contextlib.suppress(OSError):
+                roots.append(workspace.resolve())
+    scratch = _profile_scratch_root()
+    if scratch is not None:
+        roots.append(scratch)
+    return roots, board
+
+
+def _preservable_source(artifact: str, roots: list[Path]) -> Optional[Path]:
+    """Resolved source strictly inside one of *roots*, else ``None``. Symlinks are
+    followed first, so a link escaping its root is never copied; a relative path or a
+    URL is never resolved against the process cwd."""
+    src = Path(artifact).expanduser()
+    if not src.is_absolute():
+        return None
+    try:
+        resolved = src.resolve()
+    except OSError:
+        return None
+    return next((resolved for root in roots if resolved != root and resolved.is_relative_to(root)), None)
+
+
+def _stage_artifact_copy(src: Path, artifact: str, attachment_dir: Path, used: set[Path]) -> Path:
+    """Copy *src* to a fresh name in *attachment_dir*; the source is never touched."""
+    problem = None
+    if not src.is_file():
+        problem = f"declared scratch artifact is unavailable or not a regular file: {artifact}"
+    elif src.stat().st_size > _kb.KANBAN_ATTACHMENT_MAX_BYTES:
+        problem = f"declared scratch artifact exceeds the {_kb.KANBAN_ATTACHMENT_MAX_BYTES}-byte limit: {artifact}"
+    if problem:
+        raise _kb.ArtifactPreservationError(problem)
+    dest: Optional[Path] = None
+    try:
+        attachment_dir.mkdir(parents=True, exist_ok=True)
+        dest = _unique_attachment_path(attachment_dir, src.name, used)
+        _copy_capped(src, dest, artifact)
+    except Exception as exc:
+        if dest is not None:
+            with contextlib.suppress(OSError):
+                dest.unlink(missing_ok=True)
+        if isinstance(exc, _kb.ArtifactPreservationError):
+            raise
+        raise _kb.ArtifactPreservationError(
+            f"could not preserve declared scratch artifact {artifact}: {exc}"
+        ) from exc
+    return dest
+
+
+def _persist_scratch_completion_artifacts(
+    conn: sqlite3.Connection, task_id: str, metadata: dict,
+) -> None:
+    """Copy declared artifacts living in the task's managed scratch workspace or the
+    caller's own scratch dir (both deleted later: completion cleanup, idle prune) into
+    the task's attachments; all-or-nothing. Every other declared entry (a repo path, a
+    URL, a link escaping its root) stays as named and is listed in
+    ``metadata["unpreserved_artifacts"]`` so the handoff says no attachment backs it."""
+    raw_artifacts = metadata.get("artifacts")
+    if not isinstance(raw_artifacts, (list, tuple)):
+        return
+    roots, board = _artifact_source_roots(conn, task_id)
+    attachment_dir = _kb.task_attachments_dir(task_id, board=board)
+    persisted: list[str] = []
+    staged: list[str] = []
+    unpreserved: list[str] = []
+    used: set[Path] = set()
+    for item in raw_artifacts:
+        artifact = str(item).strip() if isinstance(item, str) else ""
+        if not artifact:
+            continue
+        src = _preservable_source(artifact, roots)
+        if src is None:
+            persisted.append(artifact)
+            unpreserved.append(artifact)
+            continue
+        try:
+            dest = _stage_artifact_copy(src, artifact, attachment_dir, used)
+        except _kb.ArtifactPreservationError:
+            _discard_staged_copies(used, attachment_dir)
+            raise
+        used.add(dest)
+        staged.append(str(dest.resolve()))
+        persisted.append(staged[-1])
+    if staged:
+        metadata["artifacts"] = persisted
+        metadata["_staged_artifacts"] = staged
+    if unpreserved:
+        metadata["unpreserved_artifacts"] = unpreserved
+
+
+def _discard_staged_copies(copies: Iterable[Path], attachment_dir: Path) -> None:
+    """Remove staged attachment copies whose DB rows never committed; a leaked
+    copy would make the retry stage ``name_1.ext`` next to an orphan."""
+    for copied in copies:
+        with contextlib.suppress(OSError):
+            Path(copied).unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        attachment_dir.rmdir()
+
+
+def _copy_capped(src: Path, dest: Path, artifact: str) -> None:
+    """Chunked copy that aborts if the file grows past the attachment cap mid-copy."""
+    with src.open("rb") as source_file, dest.open("xb") as destination_file:
+        copied = 0
+        while chunk := source_file.read(1024 * 1024):
+            copied += len(chunk)
+            if copied > _kb.KANBAN_ATTACHMENT_MAX_BYTES:
+                raise _kb.ArtifactPreservationError(
+                    f"declared scratch artifact grew beyond the size limit: {artifact}"
+                )
+            destination_file.write(chunk)
+
+
+def _unique_attachment_path(directory: Path, filename: str, used: set[Path]) -> Path:
+    """Return a non-conflicting path under ``directory`` for ``filename``."""
+    safe_name = Path(filename).name or "artifact"
+    stem, suffix = Path(safe_name).stem or "artifact", Path(safe_name).suffix
+    candidate = directory / safe_name
+    idx = 1
+    while candidate in used or candidate.exists():
+        candidate = directory / f"{stem}_{idx}{suffix}"
+        idx += 1
+    return candidate
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
