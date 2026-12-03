@@ -349,3 +349,17 @@ def test_latch_gate_prompt_never_says_to_rerun_the_gate_or_stop():
 def test_ordinary_gate_prompt_is_unchanged():
     prompt = _failed_prompt("1 test failed")
     assert "re-run it to confirm" in prompt and "say so clearly and stop" in prompt
+
+
+def test_resume_with_a_fresh_budget_also_clears_gate_attempts():
+    mgr = GoalManager("resume-attempts")
+    mgr.set("ship it", max_turns=5)
+    gate = mgr.add_gate("false", max_retries=5)
+    gate.attempts = 6
+    mgr.pause("quality gate exhausted 5 retries: $ false")
+    mgr.resume()
+    assert mgr.state.gates[0].attempts == 0
+    mgr.state.gates[0].attempts = 4
+    mgr.pause()
+    mgr.resume(reset_budget=False)
+    assert mgr.state.gates[0].attempts == 4
