@@ -333,6 +333,22 @@ class ToolCallGuardrailController:
         self._turn_web_search_count = 0
         self._turn_subagent_count = 0
 
+    def forget_compacted_results(self) -> None:
+        """Forget result-repeat state after a transcript rewrite took earlier tool results off the wire.
+
+        Compaction drops idempotent results (skill_view, read_file, ...) and tells the model to reload
+        what it still needs, so a reload is not a replay: without this the 6th legitimate reload of a
+        skill hit ``idempotent_no_progress_block`` and halted the turn, and the first reload was stubbed
+        against a result that no longer exists. Failure streaks and loop caps are kept: they say
+        nothing about results the model lost.
+        """
+        self._no_progress.clear()
+        self._identical_streak_sig = None
+        self._identical_streak_result_hash = ""
+        self._identical_streak_count = 0
+        self._identical_streak_first_call_id = ""
+        self._call_history.clear()
+
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
         return self._halt_decision
