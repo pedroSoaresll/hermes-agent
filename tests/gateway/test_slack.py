@@ -4770,6 +4770,57 @@ class TestNativeTaskCardProgress:
         assert team_client.api_call.await_args_list[0].kwargs["json"]["task_display_mode"] == "plan"
 
     @pytest.mark.asyncio
+    async def test_message_not_found_reopens_task_card_once(self, adapter):
+        # A stale stream ts (Slack: message_not_found on chat.appendStream, seen live
+        # 2026-12-03) reopens a fresh card once, like a sealed stream.
+        team_client = AsyncMock()
+        first_append = [True]
+
+        async def api_call(method, *, json):
+            if method == "chat.startStream":
+                return {"ts": f"stream-{json['thread_ts']}"}
+            if method == "chat.appendStream" and first_append[0]:
+                first_append[0] = False
+                raise _StreamExpiredError("nf", {"ok": False, "error": "message_not_found"})
+            return {"ok": True}
+
+        team_client.api_call.side_effect = api_call
+        adapter._team_clients["T1"] = team_client
+        tasks = [{"id": "a", "title": "Searching the web", "status": "in_progress"}]
+
+        result = await adapter.send_native_task_card_progress(
+            "C1", tasks, metadata={"thread_id": "thread-nf", "slack_team_id": "T1"})
+
+        assert result.success
+        starts = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.startStream"]
+        assert len(starts) == 2
+        appends = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.appendStream"]
+        assert len(appends) == 2
+
+    @pytest.mark.asyncio
+    async def test_message_not_found_second_rejection_is_a_failure(self, adapter):
+        # One reopen per update: a second message_not_found is a real failure, not a loop.
+        team_client = AsyncMock()
+
+        async def api_call(method, *, json):
+            if method == "chat.startStream":
+                return {"ts": f"stream-{json['thread_ts']}"}
+            if method == "chat.appendStream":
+                raise _StreamExpiredError("nf", {"ok": False, "error": "message_not_found"})
+            return {"ok": True}
+
+        team_client.api_call.side_effect = api_call
+        adapter._team_clients["T1"] = team_client
+        tasks = [{"id": "a", "title": "Searching the web", "status": "in_progress"}]
+
+        result = await adapter.send_native_task_card_progress(
+            "C1", tasks, metadata={"thread_id": "thread-nf2", "slack_team_id": "T1"})
+
+        assert result.success is False
+        appends = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.appendStream"]
+        assert len(appends) == 2
+
+    @pytest.mark.asyncio
     async def test_expiry_reopen_keeps_the_stream_mode(self, adapter):
         # A sealed stream reopens in the mode it started with, so a timeline card stays one card.
         team_client = AsyncMock()
