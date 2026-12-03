@@ -219,3 +219,34 @@ def test_scratch_linked_onto_a_bound_home_outside_every_root_is_not_a_source(pro
         finally:
             reset_hermes_home_override(token)
     assert attachments == []
+
+
+@pytest.mark.parametrize("target", ["other_disk", "proc_self", "real_home_ssh_under_pinned_home", "case_variant"])
+def test_relocated_scratch_root_is_never_a_source(profile_home, tmp_path, monkeypatch, target):
+    """Only the profile's own real ``cache/scratch`` is a source. No list of protected
+    places covers every link target (procfs, a pinned HOME, case-folding filesystems)."""
+    if target == "proc_self":
+        link_to, name = Path("/proc/self"), "environ"
+        if not link_to.is_dir():
+            pytest.skip("no procfs")
+    else:
+        link_to, name = tmp_path.parent / f"{tmp_path.name}-{target}", "id_ed25519"
+        link_to.mkdir()
+        (link_to / name).write_text("SECRET\n")
+        if target == "real_home_ssh_under_pinned_home":
+            monkeypatch.setattr(Path, "home", lambda: profile_home / "home")
+        if target == "case_variant":
+            link_to = profile_home.parent / "ARCHITECT" / "cache" / "scratch" / ".." / ".."
+            if not link_to.exists():
+                pytest.skip("case-sensitive filesystem")
+            name = "id_ed25519"
+            (profile_home / name).write_text("SECRET\n")
+    scratch = profile_home / "cache" / "scratch"
+    scratch.rmdir()
+    scratch.symlink_to(link_to)
+    declared = [str(scratch / name)]
+    with kbc.connect() as conn:
+        tid, run_id = _claimed(conn, "relocated")
+        _handoff(conn, "review", tid, run_id, declared)
+        assert kb.list_attachments(conn, tid) == []
+        assert kb.latest_run(conn, tid).metadata["unpreserved_artifacts"] == declared

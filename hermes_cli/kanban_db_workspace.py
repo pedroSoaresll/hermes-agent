@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import contextlib
 
 from hermes_cli.worktree_ops import release_lsp_clients
-from hermes_constants import get_default_hermes_root, get_hermes_home
+from hermes_constants import get_hermes_home
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -844,29 +844,19 @@ def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) ->
 
 
 def _profile_scratch_root() -> Optional[Path]:
-    """The caller's resolved ``<HERMES_HOME>/cache/scratch``, the dir its system prompt
-    names as scratch (pruned when idle). A scratch relocated by a link (another disk) is
-    trusted only outside the user home, the bound home and its sibling profiles, the
-    Hermes root, the kanban home and /etc and
-    when it contains none of them, so a link onto a profile home, a dotfile dir or /etc
-    never exposes ``.env``/auth files. ``None`` when absent or refused. Read directly,
-    not via ``get_scratch_dir()``, which mkdirs and spawns a prune."""
+    """The caller's ``<HERMES_HOME>/cache/scratch``, the dir its system prompt names as
+    scratch (pruned when idle), only when it really is that directory. A link elsewhere
+    is never a source: no list of protected places covers every target that holds
+    secrets (other profiles, dotfile dirs, procfs, a pinned HOME, case-folding disks);
+    files there are named back as not preserved. ``None`` when absent or refused. Read
+    directly, not via ``get_scratch_dir()``, which mkdirs and spawns a prune."""
     home = get_hermes_home()
     try:
         canonical = home.resolve() / "cache" / "scratch"
         root = (home / "cache" / "scratch").resolve(strict=True)
-        siblings = home.parent if home.parent.name == "profiles" else home
-        protected = [p.resolve() for p in (
-            Path.home(), home, siblings, get_default_hermes_root(), _kb.kanban_home(), Path("/etc"))]
     except OSError:
         return None
-    if not root.is_dir():
-        return None
-    if root == canonical:
-        return root
-    if any(root.is_relative_to(p) or p.is_relative_to(root) for p in protected):
-        return None
-    return root
+    return root if root == canonical and root.is_dir() else None
 
 
 def _artifact_source_roots(
