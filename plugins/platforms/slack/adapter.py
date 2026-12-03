@@ -2154,7 +2154,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     await client.api_call(
                         "chat.appendStream", json={"channel": chat_id, "ts": stream.stream_ts, "chunks": chunks})
                 except Exception as exc:
-                    if not _slack_error_is(exc, "message_not_in_streaming_state"):
+                    # message_not_found: a stale stream ts the server no longer resolves (seen
+                    # live 2026-12-03 on chat.appendStream); reopen the same way as a seal.
+                    if not (_slack_error_is(exc, "message_not_in_streaming_state")
+                            or _slack_error_is(exc, "message_not_found")):
                         raise
                     # Slack seals a native stream server-side after a few minutes of a long
                     # turn (live-observed at ~5m20s, 2026-09-16; the lifetime is not
@@ -2164,7 +2167,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     # continue instead of degrading to text bubbles. One reopen per update:
                     # a second rejection is a real failure.
                     logger.info(
-                        "[Slack] Native task-card stream %s expired (message_not_in_streaming_state); "
+                        "[Slack] Native task-card stream %s sealed or unresolved (stale ts); "
                         "reopening a fresh card in thread %s", stream.stream_ts, stream.thread_ts)
                     stream.stream_ts = ""
                     await self._start_native_task_card_stream(client, stream, metadata)
