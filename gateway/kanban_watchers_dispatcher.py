@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from gateway.kanban_watchers_common import _board_slugs, _positive_int_setting, logger
+from gateway.restart_when_idle import _log_view
 
 
 def _kbc():
@@ -115,6 +116,38 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         # quota / browser pool gets overwhelmed by a fan-out.
         max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
     )
+
+
+# A hold has no upper bound (a restart waits for idle however long that takes), so a stopped board
+# is reported: first after this long, then again at each such interval.
+_HELD_WARN_EVERY_S = 900.0
+
+
+class _SpawnHoldLog:
+    """Log lines of the spawn hold: one per start, reason change and end, never one per tick."""
+
+    def __init__(self) -> None:
+        self.reason: Optional[str] = None
+        self.since = self.warned_at = 0.0
+
+    def note(self, reason: Optional[str], now: float) -> bool:
+        """Record this tick's hold reason; True when a held-too-long warning is due."""
+        if reason != self.reason:
+            if reason:
+                logger.info("kanban dispatcher: %s; holding new worker spawns (ready cards stay queued, "
+                            "reclaim continues)", reason)
+                if self.reason is None:
+                    self.since = self.warned_at = now
+            else:
+                logger.info("kanban dispatcher: hold cleared; resuming worker spawns")
+            self.reason = reason
+        return bool(reason) and now - self.warned_at >= _HELD_WARN_EVERY_S
+
+    def warn(self, queued: int, units: list, now: float) -> None:
+        self.warned_at = now
+        logger.warning("kanban dispatcher: spawns held for %.0fs (%s) with %d queued card(s); they start "
+                       "when the hold ends. In-flight gateway work: %s",
+                       now - self.since, self.reason, queued, _log_view(units))
 
 
 class _KanbanDispatcher:
@@ -244,6 +277,21 @@ class _KanbanDispatcher:
                         with contextlib.suppress(Exception):
                             conn.close()
         return False
+
+    def queued_count(self) -> int:
+        """Spawnable ready (and, when review dispatch is on, review) cards across all boards."""
+        kbd = _kbd()
+        lanes = ("ready", "review") if kbd.review_dispatch_enabled() else ("ready",)
+        total = 0
+        from hermes_cli import kanban_db as _kb
+        with _kb.pin_first_board_resolution():
+            for slug in self._board_slugs():
+                try:
+                    with _kbc().connect_closing(board=slug) as conn:
+                        total += sum(kbd.count_spawnable(conn, lane) for lane in lanes)
+                except Exception:  # health: allow BLE001 -- one unreadable board must not silence the held warning for the rest
+                    logger.debug("kanban dispatcher: queued count failed on board %s", slug, exc_info=True)
+        return total
 
     def auto_decompose_tick(self, auto_decompose_per_tick: int) -> int:
         """Auto-decompose up to N triage tasks across all boards into ready workgraphs.

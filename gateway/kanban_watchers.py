@@ -27,6 +27,7 @@ from gateway.kanban_watchers_common import (
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
 from gateway.kanban_watchers_dispatcher import (
     _KanbanDispatcher,
+    _SpawnHoldLog,
     _log_spawn_results,
     _resolve_dispatcher_settings,
 )
@@ -70,6 +71,19 @@ class GatewayKanbanWatchersMixin:
         if getattr(self, "_external_drain_active", False):
             return "external drain engaged"
         return None
+
+    async def _report_kanban_spawn_hold(self, hold_log: _SpawnHoldLog, dispatcher: _KanbanDispatcher) -> None:
+        """Log the hold's changes and, while it keeps cards queued too long, warn. Outside the tick's
+        ``try``, so an emergency stop or a failing tick does not hide a hold."""
+        try:
+            now = time.monotonic()
+            if not hold_log.note(self._kanban_spawn_hold(), now):
+                return
+            queued = await _to_thread_process_service(dispatcher.queued_count)
+            if queued:
+                hold_log.warn(queued, self._describe_active_work(), now)
+        except Exception:  # health: allow BLE001 -- a failed report must not stop the dispatcher loop; logged with traceback
+            logger.exception("kanban dispatcher: spawn-hold report failed")
 
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
         """Poll ``kanban_notify_subs`` and deliver terminal events to users.
@@ -293,7 +307,7 @@ class GatewayKanbanWatchersMixin:
         bad_ticks = 0
         last_warn_at = 0
         results: Optional[list] = None
-        spawns_held = False
+        hold_log = _SpawnHoldLog()
         dispatcher = _KanbanDispatcher(_kb, settings, self._kanban_spawn_hold)
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
@@ -322,16 +336,9 @@ class GatewayKanbanWatchersMixin:
                         await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
                     results = await _to_thread_process_service(dispatcher.tick_once)
                     any_spawned = _log_spawn_results(results)
-                    hold = self._kanban_spawn_hold()
-                    if bool(hold) != spawns_held:  # log the edges, not every tick
-                        spawns_held = bool(hold)
-                        if hold:
-                            logger.info("kanban dispatcher: %s; holding new worker spawns (ready cards "
-                                        "stay queued, reclaim continues)", hold)
-                        else:
-                            logger.info("kanban dispatcher: hold cleared; resuming worker spawns")
-                    # A held queue is not a stuck one.
-                    ready_pending = not hold and await _to_thread_process_service(dispatcher.ready_nonempty)
+                    # A held queue is not a stuck one; ``_report_kanban_spawn_hold`` covers it.
+                    ready_pending = (not self._kanban_spawn_hold()
+                                     and await _to_thread_process_service(dispatcher.ready_nonempty))
                     bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
@@ -351,6 +358,7 @@ class GatewayKanbanWatchersMixin:
             except Exception:
                 logger.exception("kanban dispatcher: unexpected watcher error")
 
+            await self._report_kanban_spawn_hold(hold_log, dispatcher)
             await self._sleep_between_ticks(interval)
 
         self._release_kanban_dispatcher_lock()

@@ -30,6 +30,7 @@ from hermes_cli.kanban_worker_log import EXIT_TRAILER_RE as _EXIT_TRAILER_RE
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_owner_recovery import (
     hold_waiting_claims, publish_worker_pid, record_unrecorded_worker_pids, rows_not_waiting)
+from hermes_cli.kanban_spawn_hold import gateway_spawn_hold
 from hermes_cli.kanban_worker_log import latest_run_section
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 from hermes_cli.kanban_worker_log import worker_log_exit_code as _worker_log_exit_code
@@ -157,6 +158,7 @@ class DispatchResult:
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
     cpu_pressure: Optional[float] = None  # PSI cpu some avg60 above ``kanban.cpu_pressure_max_avg60``: no spawns
+    spawn_held: Optional[str] = None  # restart pending / drain: this tick claimed no ready or review row
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -2050,17 +2052,14 @@ def dispatch_profile_allowlist_summary() -> str:
             "profile, or the config could not be read — omit the key to allow any)")
 
 
-def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
+def count_spawnable(conn: sqlite3.Connection, status: str) -> int:
+    """Unclaimed, assigned rows of one lane that the dispatcher could start a worker for."""
     rows = rows_not_waiting(conn, conn.execute(
         "SELECT id, assignee FROM tasks WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
         (status,)).fetchall())
-    if not rows:
-        return False
-    profile_exists = _profile_exists_fn()
-    if profile_exists is None:
-        # Can't introspect — assume spawnable, preserve legacy behavior.
-        return True
-    return any(profile_exists(row["assignee"]) for row in rows)
+    # Can't introspect profiles: assume spawnable, preserve legacy behavior.
+    profile_exists = _profile_exists_fn() if rows else None
+    return sum(1 for row in rows if profile_exists is None or profile_exists(row["assignee"]))
 
 
 def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
@@ -2070,12 +2069,12 @@ def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
     "correctly idle" (only control-plane lanes waiting on ``claim_task``). Falls
     back to "any assigned" when profiles cannot import and no allowlist is set.
     """
-    return _has_spawnable(conn, "ready")
+    return count_spawnable(conn, "ready") > 0
 
 
 def has_spawnable_review(conn: sqlite3.Connection) -> bool:
     """:func:`has_spawnable_ready` for the review column."""
-    return _has_spawnable(conn, "review")
+    return count_spawnable(conn, "review") > 0
 
 
 def review_dispatch_enabled() -> bool:
@@ -2275,7 +2274,7 @@ def dispatch_once(
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
             reconcile_orphans=reconcile_orphans,
-            spawn_hold=spawn_hold,
+            spawn_hold=spawn_hold or (None if dry_run else gateway_spawn_hold),
         )
 
     try:
@@ -2604,7 +2603,8 @@ def _dispatch_once_locked(
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
     held = spawn_hold or bool  # ``bool()`` is False: nothing holds
-    if held():
+    result.spawn_held = held() or None
+    if result.spawn_held:
         return result
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
