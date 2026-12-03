@@ -867,35 +867,45 @@ def _profile_scratch_root() -> Optional[Path]:
     return root
 
 
-def _artifact_source_roots(conn: sqlite3.Connection, task_id: str) -> tuple[list[Path], Optional[str]]:
-    """Resolved roots a declared artifact is copied from, and the board of the task's
-    managed scratch workspace (``None``: the current board)."""
+def _artifact_source_roots(
+    conn: sqlite3.Connection, task_id: str,
+) -> tuple[list[Path], Optional[str], Optional[Path]]:
+    """Resolved roots a declared artifact is copied from, the board of the task's managed
+    scratch workspace (``None``: the current board), and that workspace: the worker's
+    cwd, against which a relative declared path is taken."""
     roots: list[Path] = []
     board: Optional[str] = None
+    base: Optional[Path] = None
     workspace = _scratch_workspace(conn, task_id)
     if workspace is not None:
         is_managed, board = _managed_scratch_path_info(workspace)
         if is_managed:
             with contextlib.suppress(OSError):
-                roots.append(workspace.resolve())
+                base = workspace.resolve()
+                roots.append(base)
     scratch = _profile_scratch_root()
     if scratch is not None:
         roots.append(scratch)
-    return roots, board
+    return roots, board, base
 
 
-def _preservable_source(artifact: str, roots: list[Path]) -> Optional[Path]:
-    """Resolved source strictly inside one of *roots*, else ``None``. Symlinks are
-    followed first, so a link escaping its root is never copied; a relative path or a
-    URL is never resolved against the process cwd."""
+def _resolve_declared(artifact: str, base: Optional[Path]) -> Optional[Path]:
+    """Resolved path a declared artifact names (symlinks followed), else ``None``: a URL,
+    or a relative path with no managed workspace to take it against (never the process
+    cwd)."""
     src = Path(artifact).expanduser()
-    if not src.is_absolute():
+    if "://" in artifact or not (src.is_absolute() or base is not None):
         return None
     try:
-        resolved = src.resolve()
+        return (src if src.is_absolute() else base / src).resolve()
     except OSError:
         return None
-    return next((resolved for root in roots if resolved != root and resolved.is_relative_to(root)), None)
+
+
+def _strictly_inside(path: Optional[Path], roots: list[Path]) -> bool:
+    """True iff *path* is a strict descendant of one of *roots*: a link escaping its root
+    was already followed by ``_resolve_declared``, so it is never copied."""
+    return path is not None and any(path != root and path.is_relative_to(root) for root in roots)
 
 
 def _stage_artifact_copy(src: Path, artifact: str, attachment_dir: Path, used: set[Path]) -> Path:
@@ -926,16 +936,20 @@ def _stage_artifact_copy(src: Path, artifact: str, attachment_dir: Path, used: s
 
 def _persist_scratch_completion_artifacts(
     conn: sqlite3.Connection, task_id: str, metadata: dict,
-) -> None:
+) -> list[str]:
     """Copy declared artifacts living in the task's managed scratch workspace or the
     caller's own scratch dir (both deleted later: completion cleanup, idle prune) into
-    the task's attachments; all-or-nothing. Every other declared entry (a repo path, a
-    URL, a link escaping its root) stays as named and is listed in
-    ``metadata["unpreserved_artifacts"]`` so the handoff says no attachment backs it."""
+    the task's attachments; all-or-nothing; returns the copies to record as attachment
+    rows. A path already under the task's attachments stays as named. Every other entry
+    (a repo path, a URL, a link escaping its root) stays as named and is listed in
+    ``metadata["unpreserved_artifacts"]`` so the handoff says no attachment backs it.
+    Both keys are this function's verdict, so caller-supplied values are dropped."""
+    metadata.pop("_staged_artifacts", None)
+    metadata.pop("unpreserved_artifacts", None)
     raw_artifacts = metadata.get("artifacts")
     if not isinstance(raw_artifacts, (list, tuple)):
-        return
-    roots, board = _artifact_source_roots(conn, task_id)
+        return []
+    roots, board, base = _artifact_source_roots(conn, task_id)
     attachment_dir = _kb.task_attachments_dir(task_id, board=board)
     persisted: list[str] = []
     staged: list[str] = []
@@ -945,10 +959,12 @@ def _persist_scratch_completion_artifacts(
         artifact = str(item).strip() if isinstance(item, str) else ""
         if not artifact:
             continue
-        src = _preservable_source(artifact, roots)
-        if src is None:
+        src = _resolve_declared(artifact, base)
+        attached = _strictly_inside(src, [attachment_dir.resolve()])
+        if attached or not _strictly_inside(src, roots):
             persisted.append(artifact)
-            unpreserved.append(artifact)
+            if not attached:
+                unpreserved.append(artifact)
             continue
         try:
             dest = _stage_artifact_copy(src, artifact, attachment_dir, used)
@@ -960,9 +976,9 @@ def _persist_scratch_completion_artifacts(
         persisted.append(staged[-1])
     if staged:
         metadata["artifacts"] = persisted
-        metadata["_staged_artifacts"] = staged
     if unpreserved:
         metadata["unpreserved_artifacts"] = unpreserved
+    return staged
 
 
 def _discard_staged_copies(copies: Iterable[Path], attachment_dir: Path) -> None:

@@ -135,3 +135,61 @@ def test_scratch_follows_the_bound_profile_not_the_process_home(profile_home, mo
             assert [a.filename for a in kb.list_attachments(conn, tid)] == ["plan.md"]
     finally:
         reset_hermes_home_override(token)
+
+
+@pytest.mark.parametrize("kind", ["review", "complete"])
+def test_relative_artifact_resolves_against_the_scratch_workspace(profile_home, kind):
+    """Workers run with cwd=workspace and name deliverables relatively; the file must be
+    copied before completion cleanup deletes the workspace, whatever the caller's cwd."""
+    from hermes_cli import kanban_db_workspace as kbw
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="relative")
+        workspace = kbw.resolve_workspace(kb.get_task(conn, tid))
+        kbw.set_workspace_path(conn, tid, workspace)
+        kb.claim_task(conn, tid)
+        (workspace / "report.md").write_text("deliverable\n")
+        _handoff(conn, kind, tid, kb.get_task(conn, tid).current_run_id, ["report.md"])
+        attachments = kb.list_attachments(conn, tid)
+        run = kb.latest_run(conn, tid)
+    assert [a.filename for a in attachments] == ["report.md"]
+    assert Path(attachments[0].stored_path).read_text() == "deliverable\n"
+    assert "unpreserved_artifacts" not in run.metadata
+
+
+@pytest.mark.parametrize("kind", ["review", "complete"])
+def test_caller_supplied_internal_keys_are_ignored(profile_home, kind):
+    """``_staged_artifacts`` from the model registered any file (the profile .env) as an
+    attachment that delete_attachment would later unlink; ``unpreserved_artifacts`` is
+    the handoff's own verdict. Neither is accepted from the caller."""
+    secret = profile_home / ".env"
+    secret.write_text("SECRET=1\n")
+    metadata = {"_staged_artifacts": [str(secret)], "unpreserved_artifacts": ["forged"]}
+    with kbc.connect() as conn:
+        tid, run_id = _claimed(conn, "injected")
+        if kind == "review":
+            assert kb.request_review(conn, tid, summary="r", metadata=metadata, expected_run_id=run_id)
+        else:
+            assert kb.complete_task(conn, tid, summary="d", metadata=metadata, expected_run_id=run_id)
+        attachments = kb.list_attachments(conn, tid)
+        run = kb.latest_run(conn, tid)
+    assert attachments == []
+    assert "_staged_artifacts" not in (run.metadata or {})
+    assert "unpreserved_artifacts" not in (run.metadata or {})
+    assert secret.read_text() == "SECRET=1\n"
+
+
+def test_redeclared_attachment_is_neither_copied_again_nor_unpreserved(profile_home):
+    """A reviewer completing with the staged attachment path already has it attached."""
+    source = profile_home / "cache" / "scratch" / "r.md"
+    source.write_text("x\n")
+    with kbc.connect() as conn:
+        tid, run_id = _claimed(conn, "redeclared")
+        _handoff(conn, "review", tid, run_id, [str(source)])
+        staged = kb.latest_run(conn, tid).metadata["artifacts"]
+        assert kb.complete_task(conn, tid, summary="ok", metadata={"artifacts": staged})
+        attachments = kb.list_attachments(conn, tid)
+        run = kb.latest_run(conn, tid)
+    assert [a.stored_path for a in attachments] == staged
+    assert run.metadata["artifacts"] == staged
+    assert "unpreserved_artifacts" not in run.metadata
