@@ -3148,4 +3148,4 @@ from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw
-from hermes_cli.kanban_spawn_hold import gateway_spawn_hold  # noqa: F401 - plugin seam via kbd
+from hermes_cli.kanban_spawn_hold import gateway_spawn_hold  # plugin seam via kbd
