@@ -26,10 +26,12 @@ from gateway.kanban_watchers_common import (
 )
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
 from gateway.kanban_watchers_dispatcher import (
+    _HELD_WARN_EVERY_S,
     _KanbanDispatcher,
     _log_spawn_results,
     _resolve_dispatcher_settings,
 )
+from gateway.restart_when_idle import _log_view
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
@@ -43,9 +45,12 @@ class GatewayKanbanWatchersMixin:
     def _owns_kanban_dispatcher_lock(self) -> bool:
         return getattr(self, "_kanban_dispatcher_lock_handle", None) is not None
 
-    def _kanban_restart_pending(self) -> bool:
-        """A restart is waiting for idle, or the gateway is draining. A failed restart resets both."""
-        return bool(self._restart_requested or self._draining)
+    def _kanban_restart_pending(self) -> Optional[str]:
+        """Why no new worker may start, else None: a restart is waiting for idle, the gateway is
+        draining, or an external drain is engaged. A failed restart or a released drain resets it."""
+        if self._restart_requested or self._draining:
+            return "restart pending"
+        return "external drain engaged" if self._external_drain_active else None
 
     def _release_kanban_dispatcher_lock(self) -> None:
         """Clear notifier-visible ownership before releasing the OS lock."""
@@ -60,6 +65,15 @@ class GatewayKanbanWatchersMixin:
         while slept < interval and self._running:
             await asyncio.sleep(min(1.0, interval - slept))
             slept += 1.0
+
+    async def _warn_long_kanban_hold(self, dispatcher: _KanbanDispatcher, reason: str, held_s: float) -> bool:
+        """A hold has no upper bound, so report one that keeps cards queued; True when it warned."""
+        queued = await _to_thread_process_service(dispatcher.queued_count)
+        if queued:
+            logger.warning("kanban dispatcher: spawns held for %.0fs (%s) with %d queued card(s); they start "
+                           "when the hold ends. In-flight gateway work: %s",
+                           held_s, reason, queued, _log_view(self._describe_active_work()))
+        return bool(queued)
 
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
         """Poll ``kanban_notify_subs`` and deliver terminal events to users.
@@ -283,7 +297,8 @@ class GatewayKanbanWatchersMixin:
         bad_ticks = 0
         last_warn_at = 0
         results: Optional[list] = None
-        holding = False
+        holding: Optional[str] = None
+        held_since = hold_warned_at = 0.0
         dispatcher = _KanbanDispatcher(_kb, settings, self._kanban_restart_pending)
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
@@ -315,9 +330,14 @@ class GatewayKanbanWatchersMixin:
                     was_holding, holding = holding, self._kanban_restart_pending()
                     if holding:
                         bad_ticks = 0  # ready cards wait on purpose: not a stuck dispatcher
+                        now_held = time.monotonic()
                         if not was_holding:
-                            logger.info("kanban dispatcher: restart pending; starting no new workers until "
-                                        "it completes or fails (reclaim and notifications continue)")
+                            held_since = hold_warned_at = now_held
+                            logger.info("kanban dispatcher: %s; starting no new workers until it ends or "
+                                        "fails (reclaim and notifications continue)", holding)
+                        elif now_held - hold_warned_at >= _HELD_WARN_EVERY_S:
+                            if await self._warn_long_kanban_hold(dispatcher, holding, now_held - held_since):
+                                hold_warned_at = now_held
                     else:
                         ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
                         bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0

@@ -157,6 +157,7 @@ class DispatchResult:
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
     cpu_pressure: Optional[float] = None  # PSI cpu some avg60 above ``kanban.cpu_pressure_max_avg60``: no spawns
+    spawn_held: Optional[str] = None  # a manual pass inside a restarting/draining gateway: no new worker
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -2050,17 +2051,14 @@ def dispatch_profile_allowlist_summary() -> str:
             "profile, or the config could not be read — omit the key to allow any)")
 
 
-def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
+def count_spawnable(conn: sqlite3.Connection, status: str) -> int:
+    """Unclaimed, assigned rows of one lane that the dispatcher could start a worker for."""
     rows = rows_not_waiting(conn, conn.execute(
         "SELECT id, assignee FROM tasks WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
         (status,)).fetchall())
-    if not rows:
-        return False
-    profile_exists = _profile_exists_fn()
-    if profile_exists is None:
-        # Can't introspect — assume spawnable, preserve legacy behavior.
-        return True
-    return any(profile_exists(row["assignee"]) for row in rows)
+    # Can't introspect profiles: assume spawnable, preserve legacy behavior.
+    profile_exists = _profile_exists_fn() if rows else None
+    return sum(1 for row in rows if profile_exists is None or profile_exists(row["assignee"]))
 
 
 def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
@@ -2070,12 +2068,12 @@ def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
     "correctly idle" (only control-plane lanes waiting on ``claim_task``). Falls
     back to "any assigned" when profiles cannot import and no allowlist is set.
     """
-    return _has_spawnable(conn, "ready")
+    return count_spawnable(conn, "ready") > 0
 
 
 def has_spawnable_review(conn: sqlite3.Connection) -> bool:
     """:func:`has_spawnable_ready` for the review column."""
-    return _has_spawnable(conn, "review")
+    return count_spawnable(conn, "review") > 0
 
 
 def review_dispatch_enabled() -> bool:
@@ -3150,3 +3148,4 @@ from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw
+from hermes_cli.kanban_spawn_hold import gateway_spawn_hold  # plugin seam via kbd

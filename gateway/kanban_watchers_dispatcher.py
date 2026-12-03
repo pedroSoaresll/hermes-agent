@@ -117,6 +117,10 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
     )
 
 
+# While a restart or drain holds spawns, queued cards are reported again at each such interval.
+_HELD_WARN_EVERY_S = 900.0
+
+
 class _KanbanDispatcher:
     """Per-tick board work for the embedded dispatcher (runs in worker threads).
 
@@ -129,7 +133,7 @@ class _KanbanDispatcher:
     CORRUPT_BOARD_RETRY_AFTER_SECONDS = 300
 
     def __init__(self, kb: Any, settings: _DispatcherSettings,
-                 restart_pending: Callable[[], bool] = lambda: False) -> None:
+                 restart_pending: Callable[[], Optional[str]] = lambda: None) -> None:
         self.kb = kb
         self.settings = settings
         self.restart_pending = restart_pending
@@ -248,6 +252,21 @@ class _KanbanDispatcher:
                         with contextlib.suppress(Exception):
                             conn.close()
         return False
+
+    def queued_count(self) -> int:
+        """Spawnable ready (and, when review dispatch is on, review) cards across all boards."""
+        kbd = _kbd()
+        lanes = ("ready", "review") if kbd.review_dispatch_enabled() else ("ready",)
+        total = 0
+        from hermes_cli import kanban_db as _kb
+        with _kb.pin_first_board_resolution():
+            for slug in self._board_slugs():
+                try:
+                    with _kbc().connect_closing(board=slug) as conn:
+                        total += sum(kbd.count_spawnable(conn, lane) for lane in lanes)
+                except Exception:  # health: allow BLE001 -- one unreadable board must not silence the held warning for the rest
+                    logger.debug("kanban dispatcher: queued count failed on board %s", slug, exc_info=True)
+        return total
 
     def auto_decompose_tick(self, auto_decompose_per_tick: int) -> int:
         """Auto-decompose up to N triage tasks across all boards into ready workgraphs.
