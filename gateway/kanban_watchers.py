@@ -43,6 +43,10 @@ class GatewayKanbanWatchersMixin:
     def _owns_kanban_dispatcher_lock(self) -> bool:
         return getattr(self, "_kanban_dispatcher_lock_handle", None) is not None
 
+    def _kanban_restart_pending(self) -> bool:
+        """A restart is waiting for idle, or the gateway is draining. A failed restart resets both."""
+        return bool(self._restart_requested or self._draining)
+
     def _release_kanban_dispatcher_lock(self) -> None:
         """Clear notifier-visible ownership before releasing the OS lock."""
         handle = getattr(self, "_kanban_dispatcher_lock_handle", None)
@@ -279,7 +283,8 @@ class GatewayKanbanWatchersMixin:
         bad_ticks = 0
         last_warn_at = 0
         results: Optional[list] = None
-        dispatcher = _KanbanDispatcher(_kb, settings)
+        holding = False
+        dispatcher = _KanbanDispatcher(_kb, settings, self._kanban_restart_pending)
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
         while self._running:
@@ -307,8 +312,15 @@ class GatewayKanbanWatchersMixin:
                         await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
                     results = await _to_thread_process_service(dispatcher.tick_once)
                     any_spawned = _log_spawn_results(results)
-                    ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
-                    bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
+                    was_holding, holding = holding, self._kanban_restart_pending()
+                    if holding:
+                        bad_ticks = 0  # ready cards wait on purpose: not a stuck dispatcher
+                        if not was_holding:
+                            logger.info("kanban dispatcher: restart pending; starting no new workers until "
+                                        "it completes or fails (reclaim and notifications continue)")
+                    else:
+                        ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
+                        bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
                     held = _kbd.describe_suppression(res for _slug, res in (results or []))
