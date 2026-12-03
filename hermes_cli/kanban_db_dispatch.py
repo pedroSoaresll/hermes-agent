@@ -494,16 +494,16 @@ def _terminate_reclaimed_worker(
 
 
 def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
-    """End host-local workers that outlived their run (issue #111791) — a worker
-    that called ``kanban_complete`` and then hung keeps its ``state.db`` sidecar
-    fds open and no ``running``-only sweep can see it once ``tasks.worker_pid`` is
-    cleared. Keys on the closed ``task_runs`` row's retained pid + spawn
-    fingerprint: a legacy row (NULL fingerprint) or a recycled PID is never
-    signalled; a pid that is simply gone just has its evidence cleared. A run
-    that ended less than ``TERMINAL_WORKER_REAP_GRACE_SECONDS`` ago is left
-    alone so a worker still finalising after its own transition is not killed.
-    One row's failure (signal, /proc probe) is logged and skips only that row.
-    Returns the task ids whose worker was terminated."""
+    """End host-local workers that outlived their run (issue #111791) — a worker that called
+    ``kanban_complete`` and then hung keeps its ``state.db`` sidecar fds open and no ``running``-only
+    sweep can see it once ``tasks.worker_pid`` is cleared. Keys on the closed ``task_runs`` row's
+    retained pid + spawn fingerprint: a legacy row (NULL fingerprint) or a recycled PID is never
+    signalled; a pid that is simply gone just has its evidence cleared. A run that ended less than
+    ``TERMINAL_WORKER_REAP_GRACE_SECONDS`` ago is left alone so a worker still finalising after its
+    own transition is not killed. The retained pid may be only the spawn wrapper: the ``worker_bound``
+    interpreter's group is stopped first (:func:`stop_run_process_group`, while the leader's identity
+    is provable) and the evidence is kept until that group is empty. One row's failure is logged and
+    skips only that row. Returns the task ids whose worker was terminated."""
     rows = conn.execute(
         "SELECT id, task_id, worker_pid, worker_started_at, claim_lock FROM task_runs "
         "WHERE ended_at IS NOT NULL AND ended_at <= ? "
@@ -529,25 +529,25 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
         return
     if fingerprint == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(pid):
         return  # unproven identity: never signalled; its evidence is cleared once the pid is gone
+    group = {"group_empty": True, "signals": []}
+    if _bound_worker_target(conn, row["task_id"], row["id"])[0] is not None:
+        group = stop_run_process_group(conn, row["task_id"], row["id"], reason="terminal_reap")
+    if not group["group_empty"]:
+        return  # the bound group survives: evidence kept, retried next tick
     alive = _worker_alive(pid, fingerprint)
     termination = None
     if alive:
-        termination = _terminate_reclaimed_worker(
-            pid, row["claim_lock"], signal_fn=signal_fn, started_at=fingerprint)
+        termination = _terminate_reclaimed_worker(pid, row["claim_lock"], signal_fn=signal_fn, started_at=fingerprint)
         if not termination["terminated"]:
             return  # still alive: try again next tick
     with _kb.write_txn(conn):
         conn.execute(
             "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
-            "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
-            (row["id"], pid, fingerprint),
-        )
+            "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?", (row["id"], pid, fingerprint))
         if alive:
-            _kb._append_event(
-                conn, row["task_id"], "terminal_worker_reaped",
-                {"pid": pid, "worker_started_at": fingerprint, **termination}, run_id=row["id"],
-            )
-    if alive:
+            _kb._append_event(conn, row["task_id"], "terminal_worker_reaped",
+                              {"pid": pid, "worker_started_at": fingerprint, **termination}, run_id=row["id"])
+    if alive or group["signals"]:
         reaped.append(row["task_id"])
 
 
