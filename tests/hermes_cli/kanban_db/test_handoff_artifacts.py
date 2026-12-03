@@ -10,6 +10,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
 
 @pytest.fixture
@@ -193,3 +194,28 @@ def test_redeclared_attachment_is_neither_copied_again_nor_unpreserved(profile_h
     assert [a.stored_path for a in attachments] == staged
     assert run.metadata["artifacts"] == staged
     assert "unpreserved_artifacts" not in run.metadata
+
+
+@pytest.mark.parametrize("owner", ["ops", "sibling"])
+def test_scratch_linked_onto_a_bound_home_outside_every_root_is_not_a_source(profile_home, tmp_path, owner):
+    """A multiplexed turn binds a profile home that may sit outside the user home and the
+    Hermes root; its own secret dirs are protected too."""
+    home = tmp_path / "mnt" / "profiles" / "ops"
+    (home / "cache").mkdir(parents=True)
+    vault = home.parent / owner / "vault"
+    vault.mkdir(parents=True)
+    (vault / "key").write_text("SECRET\n")
+    (home / "cache" / "scratch").symlink_to(vault)
+    user_home = tmp_path / "user"
+    user_home.mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "home", lambda: user_home)
+        token = set_hermes_home_override(str(home))
+        try:
+            with kbc.connect() as conn:
+                tid, run_id = _claimed(conn, "bound home")
+                _handoff(conn, "review", tid, run_id, [str(home / "cache" / "scratch" / "key")])
+                attachments = kb.list_attachments(conn, tid)
+        finally:
+            reset_hermes_home_override(token)
+    assert attachments == []

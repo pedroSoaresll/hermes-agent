@@ -846,7 +846,8 @@ def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) ->
 def _profile_scratch_root() -> Optional[Path]:
     """The caller's resolved ``<HERMES_HOME>/cache/scratch``, the dir its system prompt
     names as scratch (pruned when idle). A scratch relocated by a link (another disk) is
-    trusted only outside the user home, the Hermes root, the kanban home and /etc and
+    trusted only outside the user home, the bound home and its sibling profiles, the
+    Hermes root, the kanban home and /etc and
     when it contains none of them, so a link onto a profile home, a dotfile dir or /etc
     never exposes ``.env``/auth files. ``None`` when absent or refused. Read directly,
     not via ``get_scratch_dir()``, which mkdirs and spawns a prune."""
@@ -854,8 +855,9 @@ def _profile_scratch_root() -> Optional[Path]:
     try:
         canonical = home.resolve() / "cache" / "scratch"
         root = (home / "cache" / "scratch").resolve(strict=True)
+        siblings = home.parent if home.parent.name == "profiles" else home
         protected = [p.resolve() for p in (
-            Path.home(), get_default_hermes_root(), _kb.kanban_home(), Path("/etc"))]
+            Path.home(), home, siblings, get_default_hermes_root(), _kb.kanban_home(), Path("/etc"))]
     except OSError:
         return None
     if not root.is_dir():
