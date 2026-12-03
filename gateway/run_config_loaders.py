@@ -19,8 +19,9 @@ from gateway.config import Platform
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, DEFAULT_GATEWAY_POST_INTERRUPT_GRACE_TIMEOUT,
     DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT, DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
+    DEFAULT_GATEWAY_RESTART_STALE_PROCESS_AGE,
     DEFAULT_GATEWAY_SIGNAL_INTERRUPT_GRACE_TIMEOUT, parse_cron_drain_timeout,
-    parse_restart_after_turn_timeout, parse_restart_drain_timeout,
+    parse_restart_after_turn_timeout, parse_restart_drain_timeout, parse_restart_stale_process_age,
     launchd_service_label, parse_signal_interrupt_grace_timeout, read_launchd_exit_timeout_s,
     resolve_launchd_capped_drain,
 )
@@ -634,6 +635,15 @@ class GatewayConfigLoadersMixin:
             "HERMES_RESTART_AFTER_TURN_TIMEOUT", "restart_after_turn_timeout",
             parse_restart_after_turn_timeout, DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT,
         )
+
+    @classmethod
+    def _load_restart_stale_process_age(cls) -> float:
+        """``agent.restart_stale_process_age``: config only (no env var: not a secret)."""
+        from gateway.run import _load_gateway_config
+        raw = cfg_get(_load_gateway_config(), "agent", "restart_stale_process_age", default=None)
+        if raw is not None and str(raw).strip() != "":
+            cls._warn_unparsable_timeout("restart_stale_process_age", raw, DEFAULT_GATEWAY_RESTART_STALE_PROCESS_AGE)
+        return parse_restart_stale_process_age(raw)
 
     @classmethod
     def _load_cron_drain_timeout(cls) -> float:

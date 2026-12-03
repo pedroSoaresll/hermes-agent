@@ -1312,6 +1312,11 @@ agent:
   # latency; raise it for long unattended turns. Env: HERMES_RESTART_AFTER_TURN_TIMEOUT.
   # restart_after_turn_timeout: 1800
 
+  # A notify-watched background process older than this (seconds) whose
+  # session has no live turn stops holding that restart wait; it is logged once
+  # and the restart stops it. 0 = every watched process holds the restart.
+  # restart_stale_process_age: 1800
+
   # Upper bound (seconds) a submitted prompt waits for the deferred agent
   # build (MCP discovery, model metadata, skills scan) before failing with a
   # visible error. The wait is patient — the message is delivered as soon as
