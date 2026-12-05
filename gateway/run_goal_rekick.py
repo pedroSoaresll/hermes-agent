@@ -5,22 +5,26 @@ active goal can sit idle until the user writes again. A scan at startup and ever
 continuation prompt to the session authority's FIFO (``admit_route_wake``, as heartbeats and /loop ticks are admitted):
 the adapter FIFO is drained only by a running turn, so it never wakes an idle session. Only an admitted kick counts
 toward ``MAX_FUTILE_REKICKS``; a route the authority cannot drive pauses its goal with the reason, never silently.
+Never while ``hermes pause`` holds the emergency stop, never into a session whose row ended (a webhook one-shot, a
+closed CLI session: the turn would run on a new goal-less session), never a goal idle past ``MAX_IDLE_SECONDS``.
 """
 from __future__ import annotations
 
 import logging
 import time
+from contextlib import suppress
 from typing import Any, Callable, Iterable
 
 from gateway.wake import PERMANENT_REFUSAL_REASONS
 from hermes_cli.goals import GoalManager
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
 
 logger = logging.getLogger("gateway.run")
 
 STALE_AFTER_SECONDS = 600.0
 SCAN_EVERY_SECONDS = 300.0
 MAX_FUTILE_REKICKS = 3  # resumes with no turn counted in between: the turn itself keeps failing
+MAX_IDLE_SECONDS = 86400.0  # older than this a goal is abandoned, not stalled: paused, never revived
 PRODUCER = "goal-continuation"  # the identity ``_post_turn_goal_continuation`` admits a local continuation under
 
 
@@ -41,18 +45,23 @@ def rekick_candidates(entries: Iterable[Any], load_state: Callable[[str], Any], 
     for entry in entries:
         if entry.origin is None or not entry.session_id or getattr(entry, "suspended", False):
             continue
-        if is_busy(entry):
-            continue
-        if is_stalled(load_state(entry.session_id), now, stale_after):
-            out.append(entry)
+        try:
+            if not is_busy(entry) and is_stalled(load_state(entry.session_id), now, stale_after):
+                out.append(entry)
+        except Exception:  # one unreadable session must not end the scan for the others
+            logger.warning("goal re-kick: checking session %s failed; retrying on the next scan",
+                           entry.session_id, exc_info=True)
     return out
 
 
 async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
     """Enqueue one continuation per stalled goal; returns how many were kicked. Never raises."""
     from gateway.run import _profile_runtime_scope
+    from agent.estop import check_paused
     from hermes_constants import get_hermes_home
 
+    if check_paused("goal-rekick", logger):
+        return 0  # `hermes pause`: no admission, no counting; the next scan after `hermes resume` decides
     now = time.time() if now is None else now
     store = runner.session_store
     kicked = runner.__dict__.setdefault("_goal_rekicked", {})
@@ -74,46 +83,67 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
 
             for entry in rekick_candidates(store.list_sessions(), lambda sid: GoalManager(sid).state, now,
                                            is_busy=busy):
-                mgr = GoalManager(entry.session_id)
-                count, last_turns = futile.get(entry.session_id, (0, None))
-                turns = getattr(mgr.state, "turns_used", 0)
-                count = count + 1 if turns == last_turns else 1
-                if count > MAX_FUTILE_REKICKS:
-                    mgr.pause(f"rekick-cap: {MAX_FUTILE_REKICKS} resumes made no progress")
-                    futile.pop(entry.session_id, None)
-                    continue
-                prompt = mgr.next_continuation_prompt()
-                if prompt:  # counted toward the cap only once admitted
-                    found.append((entry, runner._restored_source(entry), prompt, (count, turns)))
+                try:
+                    mgr = GoalManager(entry.session_id)
+                    retired = _retired_reason(store, entry.session_id, mgr.state, now)
+                    if retired:
+                        mgr.pause(retired)
+                        futile.pop(entry.session_id, None)
+                        logger.warning("goal re-kick: paused goal for session %s: %s", entry.session_id, retired)
+                        continue
+                    count, last_turns = futile.get(entry.session_id, (0, None))
+                    turns = getattr(mgr.state, "turns_used", 0)
+                    count = count + 1 if turns == last_turns else 1
+                    if count > MAX_FUTILE_REKICKS:
+                        mgr.pause(f"rekick-cap: {MAX_FUTILE_REKICKS} resumes made no progress")
+                        futile.pop(entry.session_id, None)
+                        continue
+                    prompt = mgr.next_continuation_prompt()
+                    if prompt:  # counted toward the cap only once admitted
+                        found.append((entry, runner._restored_source(entry), prompt, (count, turns)))
+                except Exception:
+                    logger.warning("goal re-kick: scanning session %s failed; retrying on the next scan",
+                                   entry.session_id, exc_info=True)
         return found
+
+    async def retry_or_pause(sid, why, permanent=False):
+        """A refusal or failure that may clear: retried on later scans, the goal paused once it exceeds the cap."""
+        if not permanent:
+            refused[sid] = refused.get(sid, 0) + 1
+            if refused[sid] <= MAX_FUTILE_REKICKS:
+                logger.info("goal re-kick: session %s refused (%s); retrying on the next scan", sid, why)
+                return
+            why = f"refused {refused[sid]}x: {why}"
+        refused.pop(sid, None)
+        futile.pop(sid, None)
+        reason = f"rekick: undriveable ({why})"
+        await runner._run_in_executor_with_context(lambda: GoalManager(sid).pause(reason))
+        logger.warning("goal re-kick: paused goal for session %s: %s", sid, reason)
 
     count = 0
     try:
         for entry, source, prompt, progress in await runner._run_in_executor_with_context(scan):
-            if store.peek_session_id(entry.session_key) != entry.session_id:
-                continue  # a reset or compression published a new owner during the executor hop
-            adapter = runner._delivery_adapter_for(source)
-            if not adapter:
-                continue
             sid = entry.session_id
-            with runner._profile_scope_for_source(source):
-                try:
-                    admitted, why = await _admit_kick(runner, adapter, source, prompt), "no route to admit to"
-                except AuthorityRefusal as exc:
-                    admitted, why = False, exc.reason
-                    if exc.reason not in PERMANENT_REFUSAL_REASONS:
-                        refused[sid] = refused.get(sid, 0) + 1
-                        if refused[sid] <= MAX_FUTILE_REKICKS:
-                            logger.info("goal re-kick: session %s refused (%s); retrying on the next scan", sid, why)
-                            continue
-                        why = f"refused {refused[sid]}x: {why}"
-                if not admitted:
-                    refused.pop(sid, None)
-                    futile.pop(sid, None)
-                    reason = f"rekick: undriveable ({why})"
-                    await runner._run_in_executor_with_context(lambda: GoalManager(sid).pause(reason))
-                    logger.warning("goal re-kick: paused goal for session %s: %s", sid, reason)
+            try:
+                if store.peek_session_id(entry.session_key) != sid:
+                    continue  # a reset or compression published a new owner during the executor hop
+                adapter = runner._delivery_adapter_for(source)
+                if not adapter:
                     continue
+                with runner._profile_scope_for_source(source):
+                    try:
+                        admitted = await _admit_kick(runner, adapter, source, prompt)
+                    except AuthorityRefusal as exc:
+                        await retry_or_pause(sid, exc.reason, exc.reason in PERMANENT_REFUSAL_REASONS)
+                        continue
+                    if not admitted:  # possibly a transient refusal ``admit_route_wake`` suppressed
+                        await retry_or_pause(sid, "no route to admit to")
+                        continue
+            except Exception as exc:  # isolated: the other sessions of this scan still get their kick
+                logger.warning("goal re-kick: session %s failed; retrying on the next scan", sid, exc_info=True)
+                with suppress(Exception):
+                    await retry_or_pause(sid, f"error: {type(exc).__name__}")
+                continue
             refused.pop(sid, None)
             futile[sid] = progress
             kicked[sid] = now
@@ -137,6 +167,23 @@ async def _admit_kick(runner: Any, adapter: Any, source: Any, prompt: str) -> bo
     return await admit_route_wake(runner, adapter, source, prompt, PRODUCER)
 
 
+def _retired_reason(store: Any, session_id: str, state: Any, now: float) -> str | None:
+    """Why the goal must be paused instead of kicked: its session row ended on purpose, or it is idle past
+    ``MAX_IDLE_SECONDS``. A gateway restart mid-turn leaves ``ended_at`` NULL. A row read failure is "not ended",
+    as ``_is_session_ended_in_db`` fails open."""
+    persistence = store._persistence_for_session_id(session_id)
+    try:
+        row = persistence.sessions.get(session_id) if persistence is not None else None
+    except STORE_FAILURES:
+        row = None
+    if row is not None and getattr(row, "ended_at", None) is not None:
+        return f"rekick: session ended ({getattr(row, 'end_reason', None) or 'no reason'})"
+    idle = now - max(state.last_turn_at or 0.0, state.created_at or 0.0)
+    if idle > MAX_IDLE_SECONDS:
+        return f"rekick: idle {int(idle // 3600)}h, past the {int(MAX_IDLE_SECONDS // 3600)}h revival limit"
+    return None
+
+
 def _driven_elsewhere(runner: Any, session_id: str, chat_id: Any) -> bool:
     """An authority input is already queued or running for the session, or a local viewer drives its goal."""
     from gateway.session_authorities import active_authority
@@ -148,4 +195,8 @@ def _driven_elsewhere(runner: Any, session_id: str, chat_id: Any) -> bool:
     if viewer_driven(authority, chat_id):
         return True  # the classic CLI judges and continues its own goal (keyed as in ``_run_post_turn_hooks``)
     persistence = authority_persistence(authority)
-    return bool(persistence and persistence.admissions.list(session_id=authority.logical_owner(session_id)))
+    if not persistence:
+        return False
+    # A local automation is stored under the receipt id (the chat id), which a rotated transcript no longer equals.
+    owners = {authority.logical_owner(session_id), *([str(chat_id)] if chat_id else [])}
+    return any(persistence.admissions.list(session_id=owner) for owner in owners)
