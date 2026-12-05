@@ -5,9 +5,10 @@ active goal can sit idle until the user writes again. A scan at startup and ever
 continuation prompt to the session authority's FIFO (``admit_route_wake``, as heartbeats and /loop ticks are admitted):
 the adapter FIFO is drained only by a running turn, so it never wakes an idle session. Only an admitted kick counts
 toward ``MAX_FUTILE_REKICKS``; a route the authority cannot drive pauses its goal with the reason, never silently.
-Never while ``hermes pause`` holds the emergency stop, never into a session whose row ended or is gone (a webhook
-one-shot, a closed CLI session: the turn would run on a new goal-less session), never a goal idle past
-``MAX_IDLE_SECONDS`` (``/goal resume`` restarts that clock). Each session is read and written in its own profile scope.
+Never while ``hermes pause`` holds the emergency stop (the global one, or the goal's own profile's), never into a
+session whose row ended or is gone (a webhook one-shot, a closed CLI session: the turn would run on a new goal-less
+session), never a goal idle past ``MAX_IDLE_SECONDS`` (``/goal resume`` restarts that clock). Each session is read and
+written in its own profile scope. A wait barrier that lifted (timer ran out, process finished) parks the goal no longer.
 """
 from __future__ import annotations
 
@@ -39,6 +40,15 @@ def is_stalled(state: Any, now: float, stale_after: float = STALE_AFTER_SECONDS)
     return ref > 0 and (now - ref) > stale_after
 
 
+def unparked_state(session_id: str) -> Any:
+    """The goal's state, a satisfied wait barrier cleared first. ``is_waiting`` clears one lazily, but only a turn
+    calls it and a parked goal has none coming: left set, the barrier hid the stalled goal from every scan."""
+    mgr = GoalManager(session_id)
+    if getattr(mgr.state, "status", "") == "active":
+        mgr.is_waiting()
+    return mgr.state
+
+
 def rekick_candidates(entries: Iterable[Any], load_state: Callable[[str], Any], now: float,
                       stale_after: float = STALE_AFTER_SECONDS,
                       is_busy: Callable[[Any], bool] = lambda entry: False) -> list[Any]:
@@ -61,11 +71,9 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
     Under ``gateway.multiplex_profiles`` a profile session's goal, authority, admissions and viewer registry live in
     that profile's home: every per-session read and write runs in the session's own profile scope (as the heartbeat
     restore does), never the launch scope, where ``GoalManager(sid)`` sees no goal at all."""
-    from agent.estop import check_paused
+    from agent.estop import check_paused, is_engaged
     from hermes_constants import get_hermes_home
 
-    if check_paused("goal-rekick", logger):
-        return 0  # `hermes pause`: no admission, no counting; the next scan after `hermes resume` decides
     now = time.time() if now is None else now
     store = runner.session_store
     # Anchor a default-profile origin to the gateway home, never the scope the poller inherited.
@@ -82,9 +90,13 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
             return True
         return _driven_elsewhere(runner, entry.session_id, getattr(source, "chat_id", None))
 
-    def scan_group(group, found):
+    def scan_group(scope_key, group, found):
         sources = {id(entry): source for entry, source in group}
-        for entry in rekick_candidates([entry for entry, _ in group], lambda sid: GoalManager(sid).state, now,
+        # `hermes pause`, read here in the group's own scope (its profile's sentinel, and the global one): no
+        # admission, no counting, no goal paused; the next scan after `hermes resume` decides.
+        if check_paused(f"goal-rekick:{getattr(scope_key, 'name', '')}", logger):
+            return
+        for entry in rekick_candidates([entry for entry, _ in group], unparked_state, now,
                                        is_busy=lambda entry: busy(entry, sources[id(entry)])):
             try:
                 mgr = GoalManager(entry.session_id)
@@ -123,10 +135,10 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
                 except Exception:
                     logger.warning("goal re-kick: resolving the profile of session %s failed; retrying on the "
                                    "next scan", entry.session_id, exc_info=True)
-            for group in by_scope.values():
+            for scope_key, group in by_scope.items():
                 try:
                     with runner._profile_scope_for_source(group[0][1]):
-                        scan_group(group, found)
+                        scan_group(scope_key, group, found)
                 except Exception:
                     logger.warning("goal re-kick: scanning the profile of session %s failed; retrying on the "
                                    "next scan", group[0][0].session_id, exc_info=True)
@@ -158,9 +170,11 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
                 if store.peek_session_id(entry.session_key) != sid:
                     continue  # a reset or compression published a new owner during the executor hop
                 adapter = runner._delivery_adapter_for(source)
-                if not adapter:
-                    continue
+                if not adapter or entry.session_key in getattr(adapter, "_active_sessions", {}):
+                    continue  # a turn started during the executor hop: its own goal hook continues the goal
                 with _entry_scope(runner, home, source):
+                    if is_engaged():
+                        continue  # paused since the scan: uncounted, like the scan's own check
                     try:
                         admitted = await _admit_kick(runner, adapter, source, prompt)
                     except AuthorityRefusal as exc:

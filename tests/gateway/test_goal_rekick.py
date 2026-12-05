@@ -132,6 +132,9 @@ class FakeManager:
     def is_active(self):
         return True
 
+    def is_waiting(self):
+        return False
+
     def next_continuation_prompt(self):
         return "[Continuing toward your standing goal]\nGoal: x"
 
@@ -287,3 +290,17 @@ def test_busy_check_sees_a_local_admission_stored_under_the_receipt_id(monkeypat
     monkeypatch.setattr(session_viewer_automation, "viewer_driven", lambda a, chat_id: False)
     assert run_goal_rekick._driven_elsewhere(object(), "rotated-transcript", "receipt-1") is True
     assert run_goal_rekick._driven_elsewhere(object(), "rotated-transcript", "other-receipt") is False
+
+
+def test_rekick_skips_a_session_whose_turn_started_during_the_scan():
+    """A message that arrived during the executor hop owns the session: its turn's goal hook continues the goal."""
+    r = FakeRunner([_entry("a"), _entry("b")])
+
+    async def scan_then_a_turn_starts(fn):
+        found = fn()
+        r.adapter._active_sessions["key-a"] = object()
+        return found
+
+    r._run_in_executor_with_context = scan_then_a_turn_starts
+    assert _run(r) == 1 and [k for k, _ in r.enqueued] == ["key-b"]
+    assert "a" not in r.__dict__["_goal_rekick_futile"]

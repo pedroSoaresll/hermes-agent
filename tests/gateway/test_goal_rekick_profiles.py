@@ -123,3 +123,131 @@ async def test_resume_restarts_the_idle_clock(tmp_path, monkeypatch):
         assert _retired_reason(store, 's1', None, GoalManager('s1').state, time.time() + 60) is None
     finally:
         db.close()
+
+
+@pytest.fixture
+def two_profiles(tmp_path, monkeypatch):
+    """A multiplexed gateway serving the default and the ``work`` profile, one stalled goal in each."""
+    from gateway import run_goal_rekick
+    from hermes_constants import get_hermes_home
+
+    home = tmp_path / '.hermes'
+    named = home / 'profiles' / 'work'
+    named.mkdir(parents=True)
+    (named / 'config.yaml').write_text('{}')
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    dbs = {str(p): open_persistence(profile_scope(home=p)) for p in (home, named)}
+    monkeypatch.setattr(goals, '_DB_CACHE', dbs)
+    config = GatewayConfig(multiplex_profiles=True)
+    store = SessionStore(home / 'sessions', config)
+    sids = {}
+    for profile, topic in [(None, 'default'), ('work', 'work')]:
+        source = SessionSource(platform=Platform.TELEGRAM, chat_id='chat', thread_id=topic, profile=profile,
+                               scope_id='workspace')
+        with _profile_runtime_scope(named if profile else home):
+            sids[topic] = store.get_or_create_session(source).session_id
+            GoalManager(sids[topic]).set('ship ' + topic)
+    store.close_all_db_handles()
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = config
+    runner.session_store = SessionStore(home / 'sessions', config)
+    runner._profile_name_for_source = lambda source, adapter_profile=None: source.profile
+    runner._delivery_adapter_for = lambda source: SimpleNamespace(_active_sessions={})
+    runner._run_in_executor_with_context = asyncio.to_thread
+    admitted = []
+
+    async def admit(runner_, adapter, source, prompt):
+        admitted.append((source.thread_id, Path(get_hermes_home())))
+        return True
+
+    monkeypatch.setattr(run_goal_rekick, '_admit_kick', admit)
+    monkeypatch.setattr(run_goal_rekick, '_driven_elsewhere', lambda runner_, sid, chat_id: False)
+    try:
+        yield SimpleNamespace(home=home, named=named, runner=runner, sids=sids, admitted=admitted,
+                              now=time.time() + 3600)
+    finally:
+        runner.session_store.close_all_db_handles()
+        for db in dbs.values():
+            db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('poller_scope', ['home', 'named'])
+async def test_a_profile_pause_stops_only_that_profiles_goals(two_profiles, poller_scope):
+    """``hermes -p work pause`` writes ``profiles/work/ESTOP``: read in the goal's scope, never the poller's."""
+    from gateway.run_goal_rekick import rekick_stalled_goals
+
+    t = two_profiles
+    (t.named / 'ESTOP').write_text('{}')
+    for i in range(3):  # scans while paused admit nothing for the profile, count nothing, pause no goal
+        with _profile_runtime_scope(getattr(t, poller_scope)):
+            assert await rekick_stalled_goals(t.runner, now=t.now + i * 700) == 1
+    assert t.admitted == [('default', t.home)] * 3
+    with _profile_runtime_scope(t.named):
+        assert GoalManager(t.sids['work']).state.status == 'active'
+    assert t.sids['work'] not in t.runner.__dict__.get('_goal_rekick_futile', {})
+
+    (t.named / 'ESTOP').unlink()
+    del t.admitted[:]
+    with _profile_runtime_scope(getattr(t, poller_scope)):
+        assert await rekick_stalled_goals(t.runner, now=t.now + 3 * 700) == 1  # default: its re-kick cap is spent
+    assert t.admitted == [('work', t.named)]
+
+
+@pytest.mark.asyncio
+async def test_the_global_stop_holds_every_profile(two_profiles):
+    from gateway.run_goal_rekick import rekick_stalled_goals
+
+    t = two_profiles
+    (t.home / 'ESTOP').write_text('{}')
+    with _profile_runtime_scope(t.named):
+        assert await rekick_stalled_goals(t.runner, now=t.now) == 0
+    assert t.admitted == [] and not t.runner.__dict__.get('_goal_rekick_futile')
+    (t.home / 'ESTOP').unlink()
+    assert await rekick_stalled_goals(t.runner, now=t.now) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_pause_engaged_after_the_scan_still_stops_the_admission(two_profiles, monkeypatch):
+    from gateway import run_goal_rekick
+
+    t = two_profiles
+
+    def pause_work_mid_scan(runner_, sid, chat_id):  # the busy check runs inside the scan, after its pause check
+        if sid == t.sids['work']:
+            (t.named / 'ESTOP').write_text('{}')
+        return False
+
+    monkeypatch.setattr(run_goal_rekick, '_driven_elsewhere', pause_work_mid_scan)
+    assert await run_goal_rekick.rekick_stalled_goals(t.runner, now=t.now) == 1
+    assert t.admitted == [('default', t.home)]
+    assert t.sids['work'] not in t.runner.__dict__['_goal_rekick_futile']
+
+
+@pytest.mark.parametrize('barrier,alive,stalled', [
+    (dict(waiting_until=-60.0), None, True),             # the timer ran out
+    (dict(waiting_until=3600.0), None, False),
+    (dict(waiting_on_pid=4242), False, True),             # the process finished
+    (dict(waiting_on_pid=4242), True, False),
+])
+def test_a_lifted_wait_barrier_no_longer_hides_a_stalled_goal(tmp_path, monkeypatch, barrier, alive, stalled):
+    """Nothing in the gateway clears a satisfied barrier (``is_waiting`` does, lazily, after a turn): the goal
+    stayed parked, hence never stalled, forever."""
+    from gateway.run_goal_rekick import is_stalled, unparked_state
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    db = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(goals, '_DB_CACHE', {str(tmp_path): db})
+    monkeypatch.setattr(goals, '_pid_alive', lambda pid: alive)
+    try:
+        mgr = GoalManager('s1')
+        mgr.set('ship it')
+        if 'waiting_until' in barrier:
+            barrier = dict(waiting_until=time.time() + barrier['waiting_until'])
+        mgr._park('parked', **barrier)
+        assert is_stalled(unparked_state('s1'), time.time() + 3600) is stalled
+        kept = GoalManager('s1').state
+        assert bool(kept.waiting_until or kept.waiting_on_pid) is not stalled
+    finally:
+        db.close()
