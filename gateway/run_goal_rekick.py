@@ -70,7 +70,7 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
                 adapter = runner._delivery_adapter_for(source)
                 if adapter and entry.session_key in getattr(adapter, "_active_sessions", {}):
                     return True
-                return _driven_elsewhere(runner, entry.session_id)
+                return _driven_elsewhere(runner, entry.session_id, getattr(source, "chat_id", None))
 
             for entry in rekick_candidates(store.list_sessions(), lambda sid: GoalManager(sid).state, now,
                                            is_busy=busy):
@@ -137,7 +137,7 @@ async def _admit_kick(runner: Any, adapter: Any, source: Any, prompt: str) -> bo
     return await admit_route_wake(runner, adapter, source, prompt, PRODUCER)
 
 
-def _driven_elsewhere(runner: Any, session_id: str) -> bool:
+def _driven_elsewhere(runner: Any, session_id: str, chat_id: Any) -> bool:
     """An authority input is already queued or running for the session, or a local viewer drives its goal."""
     from gateway.session_authorities import active_authority
     from gateway.session_persistence import authority_persistence
@@ -145,7 +145,7 @@ def _driven_elsewhere(runner: Any, session_id: str) -> bool:
     authority = active_authority(runner)
     if authority is None:
         return False
-    if viewer_driven(authority, session_id):
-        return True  # the classic CLI judges and continues its own goal (``_run_post_turn_hooks``)
+    if viewer_driven(authority, chat_id):
+        return True  # the classic CLI judges and continues its own goal (keyed as in ``_run_post_turn_hooks``)
     persistence = authority_persistence(authority)
     return bool(persistence and persistence.admissions.list(session_id=authority.logical_owner(session_id)))
