@@ -10,6 +10,7 @@ import pytest
 
 from gateway.run_goal_rekick import is_stalled, rekick_candidates, rekick_stalled_goals
 from gateway.run_goals import goal_notice_allowed
+from persistence.core.errors import AuthorityRefusal
 
 NOW = 10_000.0
 
@@ -65,8 +66,18 @@ def test_default_config_has_status_notices_all():
 
 
 class FakeStore:
-    def __init__(self, entries):
+    def __init__(self, entries, rows=None):
         self._e = entries
+        self.rows = rows or {}  # session id -> its state.db row (end_reason); a session not listed has a live row
+
+    def _persistence_for_session_id(self, sid):
+        return SimpleNamespace(sessions=SimpleNamespace(get=self.rows.get))
+
+    def _is_session_ended_in_db(self, sid, session_key=None):  # the real store's verdict: ended or missing row
+        if sid not in self.rows:
+            return False
+        row = self.rows[sid]
+        return row is None or row.end_reason is not None
 
     def list_sessions(self):
         return self._e
@@ -76,9 +87,10 @@ class FakeStore:
 
 
 class FakeRunner:
-    def __init__(self, entries, busy=()):
+    def __init__(self, entries, busy=(), outcome=True):
         self.session_store = FakeStore(entries)
         self.enqueued = []
+        self.outcome = outcome  # what the admission returns, or the refusal it raises
         self._busy = set(busy)
         self.adapter = SimpleNamespace(_active_sessions={k: object() for k in self._busy})
 
@@ -91,8 +103,11 @@ class FakeRunner:
     def _synthetic_prompt_event(self, source, prompt):
         return ("event", prompt)
 
-    def _enqueue_fifo(self, key, event, adapter):
-        self.enqueued.append((key, event))
+    def _profile_scope_for_source(self, source):
+        return nullcontext()
+
+    def _profile_scope_key_for_source(self, source):
+        return None
 
     async def _run_in_executor_with_context(self, fn):
         return fn()
@@ -117,13 +132,26 @@ class FakeManager:
     def is_active(self):
         return True
 
+    def is_waiting(self):
+        return False
+
     def next_continuation_prompt(self):
         return "[Continuing toward your standing goal]\nGoal: x"
 
 
+async def _fake_admit(runner, adapter, source, prompt):
+    outcome = runner.outcome.get(source.chat_id, True) if isinstance(runner.outcome, dict) else runner.outcome
+    if isinstance(outcome, BaseException):
+        raise outcome
+    if outcome:
+        runner.enqueued.append((source.chat_id, ("event", prompt)))
+    return outcome
+
+
 def _run(runner, now=NOW):
     with patch("gateway.run_goal_rekick.GoalManager", FakeManager), \
-         patch("gateway.run._profile_runtime_scope", lambda home: nullcontext()):
+         patch("gateway.run_goal_rekick._admit_kick", _fake_admit), \
+         patch("gateway.run._profile_runtime_scope", lambda home, **kw: nullcontext()):
         return asyncio.run(rekick_stalled_goals(runner, now=now))
 
 
@@ -161,3 +189,118 @@ def test_rekick_budget_resets_when_the_goal_made_progress():
         FakeManager.turns_used = i  # a turn ran between kicks
         total += _run(r, NOW + i * 700)
     assert total == 6 and FakeManager.paused == []
+
+
+def test_rekick_retries_an_undriveable_session_then_pauses_without_burning_the_cap(caplog):
+    """No route to admit to can be a transient refusal ``admit_route_wake`` suppressed: retried, paused after the cap."""
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0
+    r = FakeRunner([_entry("a")], outcome=False)
+    with caplog.at_level("INFO", logger="gateway.run"):
+        kicks = [_run(r, NOW + i * 300) for i in range(5)]
+    assert kicks == [0, 0, 0, 0, 0] and "resumed" not in caplog.text
+    assert FakeManager.paused == [("a", "rekick: undriveable (refused 4x: no route to admit to)")]
+    assert r.__dict__["_goal_rekick_futile"] == {}
+
+
+def test_rekick_pauses_on_a_permanent_refusal():
+    from persistence.core.errors import AuthorityRefusal
+    FakeManager.paused.clear()
+    r = FakeRunner([_entry("a")], outcome=AuthorityRefusal("not_found"))
+    assert _run(r) == 0
+    assert FakeManager.paused == [("a", "rekick: undriveable (not_found)")]
+
+
+def test_rekick_retries_a_retryable_refusal_then_gives_up_visibly(caplog):
+    from persistence.core.errors import AuthorityRefusal
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0
+    r = FakeRunner([_entry("a")], outcome=AuthorityRefusal("runtime_draining"))
+    with caplog.at_level("INFO", logger="gateway.run"):
+        kicks = [_run(r, NOW + i * 300) for i in range(5)]
+    assert kicks == [0, 0, 0, 0, 0] and "resumed" not in caplog.text
+    assert r.__dict__["_goal_rekick_futile"] == {}  # a refusal is not a futile resume
+    assert FakeManager.paused == [("a", "rekick: undriveable (refused 4x: runtime_draining)")]
+
+
+def test_rekick_refusal_count_resets_once_admitted():
+    from persistence.core.errors import AuthorityRefusal
+    FakeManager.paused.clear()
+    r = FakeRunner([_entry("a")], outcome=AuthorityRefusal("runtime_draining"))
+    assert _run(r) == 0 and r.__dict__["_goal_rekick_refused"] == {"a": 1}
+    r.outcome = True
+    assert _run(r, NOW + 300) == 1 and r.__dict__["_goal_rekick_refused"] == {}
+    assert FakeManager.paused == []
+
+
+def test_rekick_does_nothing_while_the_emergency_stop_is_engaged(monkeypatch):
+    import agent.estop
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0
+    r = FakeRunner([_entry("a")], outcome=AuthorityRefusal("runtime_draining"))
+    monkeypatch.setattr(agent.estop, "is_engaged", lambda: True)
+    assert [_run(r, NOW + i * 700) for i in range(5)] == [0, 0, 0, 0, 0]
+    assert r.enqueued == [] and FakeManager.paused == []
+    assert not r.__dict__.get("_goal_rekick_futile") and not r.__dict__.get("_goal_rekick_refused")
+    monkeypatch.setattr(agent.estop, "is_engaged", lambda: False)
+    r.outcome = True
+    assert _run(r, NOW + 5 * 700) == 1
+
+
+def test_rekick_pauses_a_goal_whose_session_ended_instead_of_reviving_it():
+    """A webhook one-shot or a closed CLI session ended on purpose: a kick would run on a new goal-less session."""
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0
+    r = FakeRunner([_entry("a"), _entry("b"), _entry("c")])
+    r.session_store.rows = {"a": SimpleNamespace(ended_at=NOW - 60, end_reason="webhook_complete"),
+                            "b": SimpleNamespace(ended_at=None, end_reason=None),  # a restart mid-turn
+                            "c": None}  # hard-deleted: routing would re-home it onto a new session
+    assert _run(r) == 1 and [k for k, _ in r.enqueued] == ["key-b"]
+    assert FakeManager.paused == [("a", "rekick: session ended (webhook_complete)"),
+                                  ("c", "rekick: session ended (no session row)")]
+
+
+def test_rekick_never_revives_a_goal_idle_over_a_day():
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0
+    r = FakeRunner([_entry("a")])
+    assert _run(r, NOW + 86400) == 0 and r.enqueued == []  # last turn NOW - 3600: idle 25h
+    assert FakeManager.paused == [("a", "rekick: idle 25h, past the 24h revival limit")]
+
+
+def test_rekick_isolates_an_unexpected_error_to_its_session(caplog):
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0
+    r = FakeRunner([_entry("a"), _entry("b")], outcome={"key-a": RuntimeError("boom")})
+    with caplog.at_level("WARNING", logger="gateway.run"):
+        assert _run(r) == 1
+    assert [k for k, _ in r.enqueued] == ["key-b"]
+    assert r.__dict__["_goal_rekick_refused"] == {"a": 1} and FakeManager.paused == []
+    assert any(rec.levelname == "WARNING" and "a" in rec.getMessage() for rec in caplog.records)
+
+
+def test_busy_check_sees_a_local_admission_stored_under_the_receipt_id(monkeypatch):
+    """A rotated local transcript's automation rows sit under the receipt id, not the lineage root."""
+    from gateway import run_goal_rekick, session_authorities, session_persistence, session_viewer_automation
+    rows = {"receipt-1": ["queued row"]}
+    authority = SimpleNamespace(logical_owner=lambda sid: sid)
+    persistence = SimpleNamespace(admissions=SimpleNamespace(list=lambda session_id: rows.get(session_id, [])))
+    monkeypatch.setattr(session_authorities, "active_authority", lambda runner: authority)
+    monkeypatch.setattr(session_persistence, "authority_persistence", lambda a: persistence)
+    monkeypatch.setattr(session_viewer_automation, "viewer_driven", lambda a, chat_id: False)
+    assert run_goal_rekick._driven_elsewhere(object(), "rotated-transcript", "receipt-1") is True
+    assert run_goal_rekick._driven_elsewhere(object(), "rotated-transcript", "other-receipt") is False
+
+
+def test_rekick_skips_a_session_whose_turn_started_during_the_scan():
+    """A message that arrived during the executor hop owns the session: its turn's goal hook continues the goal."""
+    r = FakeRunner([_entry("a"), _entry("b")])
+
+    async def scan_then_a_turn_starts(fn):
+        found = fn()
+        r.adapter._active_sessions["key-a"] = object()
+        return found
+
+    r._run_in_executor_with_context = scan_then_a_turn_starts
+    assert _run(r) == 1 and [k for k, _ in r.enqueued] == ["key-b"]
+    assert "a" not in r.__dict__["_goal_rekick_futile"]
