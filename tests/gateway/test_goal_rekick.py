@@ -76,9 +76,10 @@ class FakeStore:
 
 
 class FakeRunner:
-    def __init__(self, entries, busy=()):
+    def __init__(self, entries, busy=(), outcome=True):
         self.session_store = FakeStore(entries)
         self.enqueued = []
+        self.outcome = outcome  # what the admission returns, or the refusal it raises
         self._busy = set(busy)
         self.adapter = SimpleNamespace(_active_sessions={k: object() for k in self._busy})
 
@@ -91,8 +92,8 @@ class FakeRunner:
     def _synthetic_prompt_event(self, source, prompt):
         return ("event", prompt)
 
-    def _enqueue_fifo(self, key, event, adapter):
-        self.enqueued.append((key, event))
+    def _profile_scope_for_source(self, source):
+        return nullcontext()
 
     async def _run_in_executor_with_context(self, fn):
         return fn()
@@ -121,8 +122,17 @@ class FakeManager:
         return "[Continuing toward your standing goal]\nGoal: x"
 
 
+async def _fake_admit(runner, adapter, source, prompt):
+    if isinstance(runner.outcome, BaseException):
+        raise runner.outcome
+    if runner.outcome:
+        runner.enqueued.append((source.chat_id, ("event", prompt)))
+    return runner.outcome
+
+
 def _run(runner, now=NOW):
     with patch("gateway.run_goal_rekick.GoalManager", FakeManager), \
+         patch("gateway.run_goal_rekick._admit_kick", _fake_admit), \
          patch("gateway.run._profile_runtime_scope", lambda home: nullcontext()):
         return asyncio.run(rekick_stalled_goals(runner, now=now))
 
@@ -161,3 +171,45 @@ def test_rekick_budget_resets_when_the_goal_made_progress():
         FakeManager.turns_used = i  # a turn ran between kicks
         total += _run(r, NOW + i * 700)
     assert total == 6 and FakeManager.paused == []
+
+
+def test_rekick_pauses_an_undriveable_session_without_burning_the_cap(caplog):
+    """No route the authority can drive (no committed human turn, no live local session): no "resumed"."""
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0
+    r = FakeRunner([_entry("a")], outcome=False)
+    with caplog.at_level("INFO", logger="gateway.run"):
+        assert _run(r) == 0
+    assert "resumed" not in caplog.text
+    assert FakeManager.paused == [("a", "rekick: undriveable (no route to admit to)")]
+    assert r.__dict__["_goal_rekick_futile"] == {}
+
+
+def test_rekick_pauses_on_a_permanent_refusal():
+    from persistence.core.errors import AuthorityRefusal
+    FakeManager.paused.clear()
+    r = FakeRunner([_entry("a")], outcome=AuthorityRefusal("not_found"))
+    assert _run(r) == 0
+    assert FakeManager.paused == [("a", "rekick: undriveable (not_found)")]
+
+
+def test_rekick_retries_a_retryable_refusal_then_gives_up_visibly(caplog):
+    from persistence.core.errors import AuthorityRefusal
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0
+    r = FakeRunner([_entry("a")], outcome=AuthorityRefusal("runtime_draining"))
+    with caplog.at_level("INFO", logger="gateway.run"):
+        kicks = [_run(r, NOW + i * 300) for i in range(5)]
+    assert kicks == [0, 0, 0, 0, 0] and "resumed" not in caplog.text
+    assert r.__dict__["_goal_rekick_futile"] == {}  # a refusal is not a futile resume
+    assert FakeManager.paused == [("a", "rekick: undriveable (refused 4x: runtime_draining)")]
+
+
+def test_rekick_refusal_count_resets_once_admitted():
+    from persistence.core.errors import AuthorityRefusal
+    FakeManager.paused.clear()
+    r = FakeRunner([_entry("a")], outcome=AuthorityRefusal("runtime_draining"))
+    assert _run(r) == 0 and r.__dict__["_goal_rekick_refused"] == {"a": 1}
+    r.outcome = True
+    assert _run(r, NOW + 300) == 1 and r.__dict__["_goal_rekick_refused"] == {}
+    assert FakeManager.paused == []
