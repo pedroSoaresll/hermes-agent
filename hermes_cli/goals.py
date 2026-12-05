@@ -116,7 +116,7 @@ LATCH_GATE_MARKER = "[latch gate]"
 CONTINUATION_PROMPT_LATCH_GATE_TEMPLATE = (
     "[Continuing toward your standing goal — a quality gate failed]\n"
     "Goal: {goal}\n\n"
-    "The goal is still open (attempt {attempt}/{max_retries}). Instructions from its gate:\n"
+    "The goal is still open (attempt {attempt}/{max_retries}). Instructions from its gate:\n"  # windows-footgun: ok (prose, not open())
     "{output}"
 )
 
@@ -1199,6 +1199,7 @@ class GoalManager:
         self._state.status = "active"
         self._state.paused_reason = None
         self._state.clear_wait()   # resuming starts fresh
+        self._state.last_turn_at = time.time()  # restarts the gateway re-kick's idle clock: resumed, not abandoned
         if reset_budget:
             self._state.turns_used = 0
             for gate in self._state.gates:  # kept attempts would exhaust a gate on its first resumed turn

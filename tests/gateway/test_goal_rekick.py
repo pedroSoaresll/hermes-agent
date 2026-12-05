@@ -68,10 +68,16 @@ def test_default_config_has_status_notices_all():
 class FakeStore:
     def __init__(self, entries, rows=None):
         self._e = entries
-        self.rows = rows or {}  # session id -> its state.db row (ended_at / end_reason)
+        self.rows = rows or {}  # session id -> its state.db row (end_reason); a session not listed has a live row
 
     def _persistence_for_session_id(self, sid):
         return SimpleNamespace(sessions=SimpleNamespace(get=self.rows.get))
+
+    def _is_session_ended_in_db(self, sid, session_key=None):  # the real store's verdict: ended or missing row
+        if sid not in self.rows:
+            return False
+        row = self.rows[sid]
+        return row is None or row.end_reason is not None
 
     def list_sessions(self):
         return self._e
@@ -99,6 +105,9 @@ class FakeRunner:
 
     def _profile_scope_for_source(self, source):
         return nullcontext()
+
+    def _profile_scope_key_for_source(self, source):
+        return None
 
     async def _run_in_executor_with_context(self, fn):
         return fn()
@@ -139,7 +148,7 @@ async def _fake_admit(runner, adapter, source, prompt):
 def _run(runner, now=NOW):
     with patch("gateway.run_goal_rekick.GoalManager", FakeManager), \
          patch("gateway.run_goal_rekick._admit_kick", _fake_admit), \
-         patch("gateway.run._profile_runtime_scope", lambda home: nullcontext()):
+         patch("gateway.run._profile_runtime_scope", lambda home, **kw: nullcontext()):
         return asyncio.run(rekick_stalled_goals(runner, now=now))
 
 
@@ -239,11 +248,13 @@ def test_rekick_pauses_a_goal_whose_session_ended_instead_of_reviving_it():
     """A webhook one-shot or a closed CLI session ended on purpose: a kick would run on a new goal-less session."""
     FakeManager.paused.clear()
     FakeManager.turns_used = 0
-    r = FakeRunner([_entry("a"), _entry("b")])
+    r = FakeRunner([_entry("a"), _entry("b"), _entry("c")])
     r.session_store.rows = {"a": SimpleNamespace(ended_at=NOW - 60, end_reason="webhook_complete"),
-                            "b": SimpleNamespace(ended_at=None, end_reason=None)}  # a restart mid-turn
+                            "b": SimpleNamespace(ended_at=None, end_reason=None),  # a restart mid-turn
+                            "c": None}  # hard-deleted: routing would re-home it onto a new session
     assert _run(r) == 1 and [k for k, _ in r.enqueued] == ["key-b"]
-    assert FakeManager.paused == [("a", "rekick: session ended (webhook_complete)")]
+    assert FakeManager.paused == [("a", "rekick: session ended (webhook_complete)"),
+                                  ("c", "rekick: session ended (no session row)")]
 
 
 def test_rekick_never_revives_a_goal_idle_over_a_day():
