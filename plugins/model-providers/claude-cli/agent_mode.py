@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
 import shutil
 import sys
 from collections.abc import Iterable, Mapping
@@ -47,12 +49,54 @@ def _remove(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+_INSTRUCTION_NAMES = frozenset({"CLAUDE.md", "CLAUDE.local.md", ".claude"})
+
+
+def _wipe_tree(root: Path) -> None:
+    """F2: remove every instruction file and ``.claude`` entry at any depth under ``root``. Links are
+    removed, never followed, so a planted link cannot point the wipe (or Claude) elsewhere."""
+    for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        for name in [n for n in (*dirnames, *filenames) if n in _INSTRUCTION_NAMES]:
+            _remove(Path(current) / name)
+            if name in dirnames:
+                dirnames.remove(name)
+
+
+def _work_dir(profile_root: Path, session_uuid: str) -> Path:
+    """F2: a fresh directory for this run, so nothing a previous run (or anyone) left in the working
+    directory is there at launch. Earlier directories of the same session are pruned: Hermes has one
+    model call in flight per session."""
+    root = profile_root / "cc-work"
+    root.mkdir(parents=True, exist_ok=True)
+    stale = re.compile(re.escape(session_uuid) + r"(?:-[0-9a-f]{16})?")
+    for entry in root.iterdir():
+        if stale.fullmatch(entry.name):
+            _remove(entry)
+    return root / f"{session_uuid}-{secrets.token_hex(8)}"
+
+
+def _project_dir_name(work: Path) -> str:
+    """How Claude Code names a working directory's folder under ``projects/``."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(work.resolve()))
+
+
+def _adopt_session(home: Path, session_uuid: str, work: Path) -> None:
+    """``--resume`` reads ``projects/<cwd>/<session>.jsonl`` and every run has a new cwd: move the
+    stored session under this run's."""
+    projects = home / ".claude" / "projects"
+    target = projects / _project_dir_name(work)
+    for stored in projects.glob(f"*/{session_uuid}.jsonl"):
+        if stored.parent == target or stored.parent.is_symlink() or stored.is_symlink() or not stored.is_file():
+            continue
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(stored), str(target / stored.name))
+
+
 def _wipe_instructions(home: Path, work: Path) -> None:
     """G8/G15: a file planted in either directory by an earlier session must not steer this one."""
-    for directory in (home, work):
-        for name in ("CLAUDE.md", "CLAUDE.local.md"):
-            _remove(directory / name)
-    _remove(work / ".claude")
+    for name in ("CLAUDE.md", "CLAUDE.local.md"):
+        _remove(home / name)
+    _wipe_tree(work)
     config = home / ".claude"
     if config.is_dir() and not config.is_symlink():
         for entry in config.iterdir():
@@ -74,11 +118,13 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
     rewritten and every instruction file is removed, so a tampered copy never survives a call.
     ``agents`` is only validated here; it is passed on the command line."""
     home = profile_root / "cc-home"
-    work = workdir if workdir is not None else profile_root / "cc-work" / session_uuid
+    work = workdir if workdir is not None else _work_dir(profile_root, session_uuid)
     run = home / "run"
     for path in (home, work, run, home / "tmp"):
         path.mkdir(parents=True, exist_ok=True)
+    # Adopt before the wipe: the wipe keeps only ``projects/`` and the session lives there.
     _wipe_instructions(home, work)
+    _adopt_session(home, session_uuid, work)
     if agents is not None and not Path(agents).is_file():
         raise FileNotFoundError(f"claude-cli agents file {agents} does not exist")
 

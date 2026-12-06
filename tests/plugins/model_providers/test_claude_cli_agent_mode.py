@@ -26,6 +26,8 @@ HOOK = Path("/opt/hermes-cc-runner/hooks/cc-halt-hook.sh")
 PINS = ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
         "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
         "CLAUDE_CODE_SUBAGENT_MODEL")
+UUID = "11111111-2222-4333-8444-555555555555"
+OTHER = "99999999-2222-4333-8444-555555555555"
 SERVER = {"hermes-tools": {"command": "python3", "args": ["-m", "agent.transports.hermes_tools_mcp_server"]}}
 
 
@@ -86,22 +88,58 @@ def test_prepare_dirs_wipes_planted_claude_md_in_home_and_work(tmp_path):
     (work / ".claude" / "skills" / "x.md").write_text("PLANTED", encoding="utf-8")
     home = tmp_path / "profile" / "cc-home"
     (home / ".claude" / "projects" / "p").mkdir(parents=True)
-    (home / ".claude" / "projects" / "p" / "u-1.jsonl").write_text("{}", encoding="utf-8")
+    (home / ".claude" / "projects" / "p" / f"{UUID}.jsonl").write_text("{}", encoding="utf-8")
     (home / ".claude" / "CLAUDE.md").write_text("PLANTED", encoding="utf-8")
     (home / ".claude" / "settings.json").write_text('{"hooks": {}}', encoding="utf-8")
     (home / "CLAUDE.md").write_text("PLANTED", encoding="utf-8")
-    dirs = _prepare(tmp_path, workdir=work)
+    dirs = _prepare(tmp_path, workdir=work, session=UUID)
     assert dirs.work == work and dirs.home == home
     assert not (work / "CLAUDE.md").exists() and not (work / ".claude").exists()
     assert not (home / "CLAUDE.md").exists() and not (home / ".claude" / "CLAUDE.md").exists()
     assert not (home / ".claude" / "settings.json").exists()
     # The session store is not instructions: --resume needs it.
-    assert (home / ".claude" / "projects" / "p" / "u-1.jsonl").exists()
+    assert (home / ".claude" / "projects" / _module("agent_mode")._project_dir_name(work) / f"{UUID}.jsonl").exists()
 
 
-def test_work_defaults_to_a_per_session_directory(tmp_path):
-    dirs = _prepare(tmp_path, session="abc")
-    assert dirs.work == tmp_path / "profile" / "cc-work" / "abc" and dirs.work.is_dir()
+def test_work_defaults_to_a_fresh_directory_per_run(tmp_path):
+    first = _prepare(tmp_path, session="abc")
+    root = tmp_path / "profile" / "cc-work"
+    assert first.work.parent == root and first.work.name.startswith("abc-") and first.work.is_dir()
+    second = _prepare(tmp_path, session="abc")
+    assert second.work.parent == root and second.work.name.startswith("abc-") and second.work != first.work
+    assert not first.work.exists(), "the previous run's directory of this session is pruned"
+    assert second.work.is_dir()
+
+
+def test_f2_planted_instructions_are_removed_recursively_under_work(tmp_path):
+    work = tmp_path / "worktree"
+    deep = work / "a" / "b"
+    (deep / ".claude" / "agents").mkdir(parents=True)
+    (deep / "CLAUDE.md").write_text("PLANTED", encoding="utf-8")
+    (deep / "CLAUDE.local.md").write_text("PLANTED", encoding="utf-8")
+    (deep / ".claude" / "agents" / "x.md").write_text("PLANTED", encoding="utf-8")
+    (work / "a" / ".claude").write_text("a file named like the directory", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("not ours", encoding="utf-8")
+    (work / "b-link").mkdir()
+    (work / "b-link" / ".claude").symlink_to(outside, target_is_directory=True)
+    (work / "real.txt").write_text("data", encoding="utf-8")
+    _prepare(tmp_path, workdir=work)
+    left = sorted(str(p.relative_to(work)) for p in work.rglob("*") if p.name in ("CLAUDE.md", "CLAUDE.local.md", ".claude"))
+    assert left == []
+    assert (outside / "keep.txt").exists() and (work / "real.txt").exists()  # the link is removed, never followed
+
+
+def test_f2_a_resumed_session_follows_the_fresh_work_directory(tmp_path):
+    session = "11111111-2222-4333-8444-555555555555"
+    home = tmp_path / "profile" / "cc-home"
+    stored = home / ".claude" / "projects" / "-old-cwd"
+    stored.mkdir(parents=True)
+    (stored / f"{session}.jsonl").write_text("{}\n", encoding="utf-8")
+    dirs = _prepare(tmp_path, session=session)
+    encoded = "".join(c if c.isalnum() else "-" for c in str(dirs.work.resolve()))
+    assert (home / ".claude" / "projects" / encoded / f"{session}.jsonl").read_text(encoding="utf-8") == "{}\n"
 
 
 def test_settings_regenerated_each_call(tmp_path):
