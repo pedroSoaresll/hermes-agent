@@ -1371,6 +1371,26 @@ Sessions that are mid-turn, the `protect_recent` most recently used ones, and an
 Agent cache pressure: anon RSS 6802MB over budget 6656MB — evicting 5 LRU session(s): ...
 ```
 
+## Barx Agent Runtime (Hermes as interface only)
+
+`agent.runtime: barx_agent` hands every turn of the profile to the Barx agent home: headless Claude Code
+running as its own `barx-agent` user, with its own tools, permissions, model and concurrency (set up by
+barx-infra `terraform/environments/hostinger/agent-home`). Hermes runs no model call and no tool for the turn.
+It passes the message to `barx-agent run --key <conversation>` and streams the reply and tool progress back
+to the chat. One Slack thread (or kanban card) keeps one Claude Code session, resumed on every later message.
+A failed run is reported in the chat; there is no fallback to another model.
+
+```yaml
+agent:
+  runtime: barx_agent
+  barx_agent:
+    command: ["sudo", "-n", "-u", "barx-agent", "-i", "--", "barx-agent"]   # the default
+```
+
+Leave `agent.runtime` unset to keep the normal Hermes loop. `agent.barx_agent.command` is only needed when
+the runner is installed somewhere else. A reply line `FILE: <name>` attaches that file from
+`/var/lib/barx-agent/outbox` to the chat reply.
+
 ## Context Engine
 
 The context engine controls how conversations are managed when approaching the model's token limit. The built-in `compressor` engine uses lossy summarization (see [Context Compression](../developer-guide/context-compression-and-caching.md)). Plugin engines can replace it with alternative strategies.

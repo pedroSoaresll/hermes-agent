@@ -1591,10 +1591,15 @@ def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optiona
     """The turn's result when it never enters the generic loop, else None. A ``pre_llm_call``
     veto finalizes with no inference request (the block message closes the transcript pair);
     the opt-in codex app-server runtime runs the whole turn in its subprocess
-    (agent/transports/codex_app_server_session.py)."""
+    (agent/transports/codex_app_server_session.py); ``agent.runtime: barx_agent`` hands it to the Barx
+    agent home (agent/barx_agent_runtime.py)."""
     if block_message:
         s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
         return _finalize_from_state(agent, s)
+    from agent import barx_agent_runtime
+    if barx_agent_runtime.runtime_enabled():
+        # Hermes is only the interface: the Barx agent home (headless Claude Code) runs the whole turn.
+        return barx_agent_runtime.run_turn(agent, user_message=s.user_message, messages=s.messages)
     return _codex_app_server_turn(agent, s) if agent.api_mode == "codex_app_server" else None
 
 
