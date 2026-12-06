@@ -132,6 +132,7 @@ from agent.credential_pool_model_cooldowns import pool_failure_reason
 from agent.custom_entry_pool import entry_scoped_pool, pool_for_aux_provider
 from agent.message_metadata import data_use_requirement
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
+from agent.provider_route_hooks import keeps_vision, vision_stand_ins
 from hermes_cli.config import get_hermes_home
 from hermes_cli.config_providers import _canonical_api_mode
 from agent.auxiliary_health import (
@@ -5467,10 +5468,8 @@ def _vision_auto_route(
         client, default_model = _vision_main_provider_client(main_provider, main_model, runtime, resolved_model, resolved_api_mode)
         if client is not None:
             return _finalize_vision_client(main_provider, client, default_model, resolved_model, async_mode)
-    # Aggregators use their dedicated vision model, not the user's main model.
-    for candidate in _VISION_AUTO_PROVIDER_ORDER:
-        if candidate == main_provider:
-            continue  # already tried above
+    # Aggregators use their dedicated vision model, not the user's main model (already tried above).
+    for candidate in vision_stand_ins(main_provider, _VISION_AUTO_PROVIDER_ORDER):
         sync_client, default_model = _resolve_strict_vision_backend(candidate)
         if sync_client is not None:
             return _finalize_vision_client(candidate, sync_client, default_model, resolved_model, async_mode)
@@ -7209,7 +7208,7 @@ def _resolve_call_client(
             model=resolved_model or model, base_url=resolved_base_url or base_url,
             api_key=resolved_api_key or api_key, async_mode=async_mode, main_runtime=main_runtime,
         )
-        if client is None and resolved_provider != "auto" and not resolved_base_url:
+        if client is None and resolved_provider != "auto" and not (resolved_base_url or keeps_vision(resolved_provider)):
             logger.warning("Vision provider %s unavailable, falling back to auto vision backends",
                            resolved_provider)
             effective_provider, client, final_model = resolve_vision_provider_client(

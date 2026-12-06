@@ -38,6 +38,7 @@ register_provider(ClaudeCLIProfile(
     supports_model_listing=False,
     supports_health_check=False,
     supports_vision=True,
+    vision_fallthrough=False,  # another vision backend would leave the haiku pin and the halt
     hidden=True,
     fallback_models=("claude-haiku-5.5-bedrock",),
     classify_api_error=classify,

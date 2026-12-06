@@ -180,6 +180,8 @@ class ProviderProfile:
     # consulted by ``agent.error_classifier.classify_api_error`` for THIS provider's failures only, after
     # the generic ``transform_api_error_classification`` plugin hooks and before the built-in pipeline.
     # Return ``{"reason": <FailoverReason name>, ...hint flags}`` to override, ``None`` to decline.
+    # ``error_context={"stay_on_provider": True}``: the turn is retried as the flags say and never moves to
+    # ``fallback_providers``, also once those retries are spent.
     auth_handler: Callable[[str, Any], Any] | None = None
     refresh_credential: Callable[[Any], Any] | None = None
     classify_api_error: Callable[..., Any] | None = None
@@ -769,6 +771,9 @@ class ProviderProfile:
     # propagates instead of falling back to the standard OpenAI client, and the auxiliary api-key
     # auto-discovery chain consults ``create_client(..., auxiliary_chain=True)``.
     strict_client: bool = False
+    # False when vision calls must never move off this provider: with it as the main provider, or as an
+    # unavailable ``auxiliary.vision.provider``, automatic vision routing stops instead of trying others.
+    vision_fallthrough: bool = True
 
     def implicit_max_output_tokens(self, *, model: str | None = None, base_url: str = "") -> int | None:
         """Default output-token budget reserved by context compaction when ``max_tokens`` is unset;

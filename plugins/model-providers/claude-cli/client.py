@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from agent.acp_openai_bridge import completion_to_stream_chunks
 from hermes_cli.auth import resolve_external_process_provider_credentials
+from hermes_constants import get_hermes_home
 
 from . import process
 from .settings import ClaudeCLISettings, load_settings
 from .wire import Reply, build_request, extract_tool_calls, parse_reply
+
+# One line per call, no prompt or reply text: the rollout gates are read from it.
+logger = logging.getLogger("hermes.claude_cli")
 
 # The child gets none of Hermes' environment beyond what it needs to start and reach the endpoint.
 _INHERITED_ENV = (
@@ -90,6 +96,7 @@ class ClaudeCLIClient:
         self.api_key = api_key or "claude-cli"
         self.base_url = base_url or "process://claude-cli"
         self.settings = load_settings()
+        self._home = get_hermes_home().name
         # ``args`` from a caller are ignored on purpose: extra argv could undo the model pin.
         self._command = command or resolve_external_process_provider_credentials("claude-cli")["command"]
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
@@ -117,16 +124,33 @@ class ClaudeCLIClient:
         with self._lock:
             self._running.add(interrupted)
             self.is_closed = False
+        started, spawned, reply, calls = time.monotonic(), [], None, []
+        outcome = "error"
         try:
-            reply = self._run(system, stdin, _seconds(timeout, self.settings.timeout_seconds), interrupted)
+            reply = self._run(system, stdin, _seconds(timeout, self.settings.timeout_seconds), interrupted, spawned)
+            calls, content = extract_tool_calls(reply.text) if offered else ([], reply.text)
+            outcome = "ok"
+        except Exception as exc:
+            outcome = type(exc).__name__
+            raise
         finally:
             with self._lock:
                 self._running.discard(interrupted)
-        calls, content = extract_tool_calls(reply.text) if offered else ([], reply.text)
+            self._log(outcome, started, spawned, reply, len(calls))
         completion = _completion(reply, self.settings.model, calls, content)
         return completion_to_stream_chunks(completion) if stream else completion
 
-    def _run(self, system: str, stdin: str, timeout: float, interrupted: threading.Event) -> Reply:
+    def _log(self, outcome: str, started: float, spawned: list[float], reply: Reply | None, calls: int) -> None:
+        now = time.monotonic()
+        at = spawned[0] if spawned else now
+        logger.info(
+            "claude-cli call outcome=%s model=%s queue_s=%.1f run_s=%.1f input=%d cache_read=%d output=%d "
+            "tool_calls=%d home=%s", outcome, self.settings.model, at - started, now - at,
+            reply.input_tokens if reply else 0, reply.cache_read_tokens if reply else 0,
+            reply.output_tokens if reply else 0, calls, self._home)
+
+    def _run(self, system: str, stdin: str, timeout: float, interrupted: threading.Event,
+             spawned: list[float]) -> Reply:
         settings = self.settings
         process.require_not_halted(settings.halt_files)
         with process.slot(settings.slot_dir, settings.max_concurrent, settings.queue_timeout_seconds, interrupted), \
@@ -140,6 +164,7 @@ class ClaudeCLIClient:
             argv = build_argv(self._command, settings.model, system_file)
             env = build_env(settings, home, tmp)
             process.require_not_halted(settings.halt_files)  # again: the wait for a slot can be long
+            spawned.append(time.monotonic())
             done = process.run(argv, stdin=stdin, env=env, cwd=work, scratch=scratch, timeout=timeout,
                                interrupted=interrupted)
         process.require_not_halted(settings.halt_files)  # a halt during the call: nothing it proposed runs

@@ -16,7 +16,8 @@ from typing import Any
 
 from agent.acp_openai_bridge import build_openai_tool_call, tool_specs_from_openai_tools
 
-from .errors import ClaudeCLIAPIError, ClaudeCLIError, ClaudeCLIModelError
+from .errors import ClaudeCLIAPIError, ClaudeCLIError, ClaudeCLIModelError, ClaudeCLIToolCallError
+from .settings import is_haiku
 
 TOOL_TAG = f"hermes_tool_call_{secrets.token_hex(4)}"
 _OPEN, _CLOSE = f"<{TOOL_TAG}>", f"</{TOOL_TAG}>"
@@ -162,7 +163,7 @@ def _checked_result(events: list[dict[str, Any]], returncode: int, stderr: str) 
                                 status if isinstance(status, int) else None)
     if not result.get("num_turns"):
         raise ClaudeCLIError(f"claude CLI answered without calling the model: {said[:500]}")
-    if others := [m for m in result.get("modelUsage") or {} if "haiku" not in m.lower()]:
+    if others := [m for m in result.get("modelUsage") or {} if not is_haiku(m)]:
         raise ClaudeCLIModelError(f"claude CLI used a model other than haiku: {', '.join(others)}")
     return result
 
@@ -193,11 +194,11 @@ def _one_call(text: str, start: int) -> tuple[Any, int]:
     try:
         body, end = json.JSONDecoder().raw_decode(text, start)
     except ValueError as exc:
-        raise ClaudeCLIError(f"claude-cli reply holds a malformed tool call: {exc}") from exc
+        raise ClaudeCLIToolCallError(f"claude-cli reply holds a malformed tool call: {exc}") from exc
     tail = text[end:].lstrip()
     name = body.get("name") if isinstance(body, dict) else None
     if not tail.startswith(_CLOSE) or not isinstance(name, str) or not name.strip():
-        raise ClaudeCLIError("claude-cli reply holds a malformed tool call: missing name or closing tag")
+        raise ClaudeCLIToolCallError("claude-cli reply holds a malformed tool call: missing name or closing tag")
     arguments = body.get("arguments", {})
     if not isinstance(arguments, str):
         arguments = json.dumps(arguments, ensure_ascii=False)

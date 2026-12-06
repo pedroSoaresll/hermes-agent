@@ -7,6 +7,8 @@ from typing import Any
 # Deterministic refusals: sending the same call again, elsewhere or with another key changes nothing.
 _STOP = {"reason": "unknown", "retryable": False, "should_fallback": False, "should_rotate_credential": False}
 _WAIT = {"reason": "overloaded", "retryable": True, "should_fallback": False, "should_rotate_credential": False}
+# A reply the model garbled: ask the same route again, never another one.
+_AGAIN = {"reason": "unknown", "retryable": True, "should_fallback": False, "should_rotate_credential": False}
 
 
 class ClaudeCLIError(RuntimeError):
@@ -27,6 +29,10 @@ class ClaudeCLIModelError(ClaudeCLIError):
     """The CLI used a model other than haiku."""
 
     claude_cli_verdict = _STOP
+
+
+class ClaudeCLIToolCallError(ClaudeCLIError):
+    claude_cli_verdict = _AGAIN
 
 
 class ClaudeCLIBusyError(ClaudeCLIError):
@@ -51,4 +57,5 @@ class ClaudeCLIAPIError(ClaudeCLIError):
 
 def classify(error: BaseException, **_: Any) -> dict[str, Any] | None:
     verdict = getattr(error, "claude_cli_verdict", None)
-    return dict(verdict) if verdict else None
+    # Every verdict of ours keeps the turn here, also after its retries are spent.
+    return {**verdict, "error_context": {"stay_on_provider": True}} if verdict else None

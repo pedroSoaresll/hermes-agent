@@ -13,7 +13,7 @@ model:
 claude_cli:
   base_url: http://10.42.0.44:47831   # required: the Anthropic Messages endpoint claude calls
   api_key_placeholder: placeholder    # non-secret value sent as ANTHROPIC_API_KEY
-  model: claude-haiku-5.5-bedrock     # must be a haiku model
+  model: claude-haiku-5.5-bedrock     # claude-haiku-<version>, optionally -bedrock; nothing else
   timeout_seconds: 600
   max_concurrent: 2                   # host-wide, across every profile and worker
   queue_timeout_seconds: 120
@@ -48,11 +48,37 @@ checked counts as present. A halt raised during a call discards the reply, so no
 run. Nothing here creates or removes a marker. A halted call is not retried and does not move to a
 fallback provider.
 
+## Failures and evidence
+
+Fallback providers (`fallback_providers`, a task's `fallback_chain`) leave claude.
+
+- A failed call that never moves to them: a halt and a model other than haiku (neither is retried),
+  no free slot and a malformed tool-call tag (both retried on this provider only, also once the
+  retries are spent).
+- Failures Hermes classifies itself, which can be retried and then move to a configured fallback: a
+  run that ends without a result (any exit code, a crash or a kill), a reply that never called the
+  model, a binary that cannot be started, a timeout, an upstream API error of any status (rate
+  limit, overload, server error, refused key or request), and replies that stay empty.
+- A client that cannot be built: when the `claude` binary is not found as a turn is set up, a
+  configured fallback takes the turn, and no halt marker is consulted on that path. A refused
+  `claude_cli` block fails a main turn instead, but an auxiliary call on `auto` can then use a
+  configured fallback.
+
+So a profile that must stay on claude keeps `fallback_providers` empty and sets no
+`auxiliary.<task>.fallback_chain`. Vision auto-routing never leaves this provider: when claude
+cannot serve a vision call (client not built, or the main model marked text-only) no other vision
+backend is tried and the call fails, and the same holds for an `auxiliary.vision.provider:
+claude-cli` pin.
+
+Every call that reaches the provider writes one INFO line on the logger `hermes.claude_cli`
+(outcome, model, queue and run seconds, token counts, tool call count, home directory name; never
+prompt or reply text). Each `claude` child gets `oom_score_adj` 1000 where `/proc` allows it.
+
 ## What does not go through claude
 
 - Any task, job or card that names its own provider or model: `auxiliary.<task>.provider`,
   `delegation.provider`, per-job cron pins, per-card kanban overrides, `/model` switches.
-- Fallback providers, when a call fails for another reason (rate limit, timeout, upstream error).
+- Fallback providers, in the cases "Failures and evidence" above says can reach them.
 - MoA presets, which name their own providers.
 - Calls that are not chat completions (speech, image generation, embeddings) and model calls made
   by outside services such as a memory server.

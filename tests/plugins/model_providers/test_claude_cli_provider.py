@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -561,3 +562,168 @@ def test_vision_auxiliary_resolves_to_claude_cli(fake):
     _configure()
     provider, client, _model = resolve_vision_provider_client()
     assert provider == "claude-cli" and client is not None
+
+
+# ── Rollout follow-ups ─────────────────────────────────────────────────────────
+
+
+def _sibling(client, name):
+    return sys.modules[type(client).__module__.rsplit(".", 1)[0] + "." + name]
+
+
+@pytest.mark.parametrize("model", [
+    "claude-opus-5.5-haiku", "not-haiku", "haiku", "claude-haiku-x/opus", "claude-haiku-", "claude-haiku-opus",
+    "claude-haiku-5-opus", "claude-haiku-5.5-opus", "claude-haiku-sonnet-4", "claude-haiku-4-5-fable",
+])
+def test_a_model_id_that_only_mentions_haiku_is_refused(fake, model):
+    _configure(model=model)
+    with pytest.raises(Exception, match="haiku"):
+        _client(fake)
+    assert fake.calls() == []
+
+
+def test_a_broken_tool_call_retries_but_never_leaves_claude(fake):
+    _configure()
+    client = _client(fake)
+    errors = _sibling(client, "errors")
+    wire = _sibling(client, "wire")
+    with pytest.raises(errors.ClaudeCLIToolCallError) as caught:
+        wire.extract_tool_calls(f"<{wire.TOOL_TAG}>{{not json")
+    verdict = errors.classify(caught.value)
+    assert verdict["retryable"] is True and verdict["should_fallback"] is False
+
+
+def test_each_call_writes_one_log_line_without_prompt_text(fake, caplog):
+    _configure()
+    with caplog.at_level("INFO", logger="hermes.claude_cli"):
+        _ask(_client(fake), [{"role": "user", "content": "SECRET-PROMPT-TEXT"}])
+    (line,) = [r.getMessage() for r in caplog.records if r.name == "hermes.claude_cli"]
+    assert line.startswith("claude-cli call outcome=ok model=")
+    for field in ("queue_s=", "run_s=", "input=", "cache_read=", "output=", "tool_calls=0", "home="):
+        assert field in line, field
+    assert "SECRET-PROMPT-TEXT" not in line
+
+
+def test_a_refused_call_is_logged_with_its_error(fake, caplog):
+    _configure()
+    client = _client(fake)
+    (get_hermes_home() / "claude-cli.halt").touch()
+    with caplog.at_level("INFO", logger="hermes.claude_cli"), pytest.raises(Exception, match="halt"):
+        _ask(client)
+    (line,) = [r.getMessage() for r in caplog.records if r.name == "hermes.claude_cli"]
+    assert "outcome=ClaudeCLIHaltedError" in line
+
+
+@pytest.mark.parametrize("before,after", [("-500", "1000"), ("0", "1000"), ("1000", "1000")])
+def test_the_child_is_preferred_by_the_oom_killer(fake, tmp_path, before, after):
+    _configure()
+    process = _sibling(_client(fake), "process")
+    node = tmp_path / "proc" / "42"
+    node.mkdir(parents=True)
+    (node / "oom_score_adj").write_text(before)
+    process.prefer_as_oom_victim(42, tmp_path / "proc")
+    assert (node / "oom_score_adj").read_text() == after
+
+
+def test_a_missing_proc_entry_is_ignored(fake, tmp_path):
+    _configure()
+    _sibling(_client(fake), "process").prefer_as_oom_victim(42, tmp_path / "absent")
+
+
+@pytest.mark.parametrize("model", [PINNED, "claude-haiku-5.5", "claude-haiku-4-5", "claude-haiku-4-5-20251001"])
+def test_a_versioned_haiku_id_is_accepted(fake, model):
+    _configure(model=model)
+    fake.script([{"text": "OK", "models": [model]}])
+    assert _ask(_client(fake)).choices[0].message.content == "OK"
+    (call,) = fake.calls()
+    assert _flag(call, "--model") == model
+
+
+@pytest.mark.parametrize("used", ["claude-haiku-opus", "claude-haiku-5-opus", "claude-opus-5.5-haiku"])
+def test_a_reply_from_a_model_that_only_looks_like_haiku_is_refused(fake, used):
+    _configure()
+    fake.script([{"text": tool_call("read_file", {"path": "x"}), "models": [used]}])
+    client = _client(fake)
+    with pytest.raises(_sibling(client, "errors").ClaudeCLIModelError):
+        _ask(client, tools=TOOLS)
+
+
+def test_a_garbled_auxiliary_tool_call_does_not_move_to_the_fallback(fake):
+    from agent.auxiliary_client import call_llm
+    from tests.fakes.fake_llm_provider import MODEL_ID, FakeLLMServer
+
+    fake.script([{"text": "<{TAG}>{not json</{TAG}>"}] * 12)
+    with FakeLLMServer(default_text="FALLBACK-ANSWER") as other:
+        _configure()
+        path = get_hermes_home() / "config.yaml"
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        config["fallback_providers"] = [{"provider": "custom", "model": MODEL_ID, "base_url": other.base_url,
+                                         "api_key": "sk-fake-e2e"}]
+        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="malformed tool call"):
+            call_llm(task="compression", messages=[{"role": "user", "content": "summarise"}], tools=TOOLS)
+        assert other.requests == []
+    assert fake.calls()
+
+
+# ── Vision never leaves claude ─────────────────────────────────────────────────
+
+
+@pytest.fixture
+def other_vision_backends(monkeypatch):
+    """Every non-claude vision backend stands ready; returns the names of those asked. Nothing is dialled."""
+    from agent import auxiliary_client
+
+    asked: list[str] = []
+    for name in list(auxiliary_client._STRICT_VISION_BACKENDS):
+        def ready(model, name=name):
+            asked.append(name)
+            return SimpleNamespace(api_key="sk-fake", base_url="http://127.0.0.1:9/v1"), "other-vision-model"
+        monkeypatch.setitem(auxiliary_client._STRICT_VISION_BACKENDS, name, ready)
+    return asked
+
+
+def _break_claude(how: str, monkeypatch, tmp_path, **config) -> None:
+    """Leave the claude-cli client unbuildable, with ``config`` merged into config.yaml."""
+    _configure(config.pop("main", None), **({"model": "claude-opus-5.5-bedrock"} if how == "bad block" else {}))
+    if how == "no binary":
+        monkeypatch.setenv("HERMES_CLAUDE_CLI_COMMAND", str(tmp_path / "absent" / "claude"))
+    path = get_hermes_home() / "config.yaml"
+    path.write_text(yaml.safe_dump({**yaml.safe_load(path.read_text(encoding="utf-8")), **config}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("how", ["no binary", "bad block"])
+def test_vision_auto_routing_stops_when_the_claude_client_cannot_be_built(
+        fake, monkeypatch, tmp_path, other_vision_backends, how):
+    from agent.auxiliary_client import call_llm, resolve_vision_provider_client
+
+    _break_claude(how, monkeypatch, tmp_path)
+    (get_hermes_home() / "claude-cli.halt").touch()
+    try:
+        resolved = resolve_vision_provider_client()[1]
+    except Exception:  # refusing loudly is as good as resolving nothing
+        resolved = None
+    assert resolved is None and other_vision_backends == []
+    with pytest.raises(Exception):
+        call_llm(task="vision", messages=[{"role": "user", "content": "what is in the picture"}])
+    assert other_vision_backends == [] and fake.calls() == []
+
+
+@pytest.mark.parametrize("main", [None, {"provider": "openrouter", "default": "vendor/other-model"}],
+                         ids=["claude main", "other main"])
+def test_an_unbuildable_claude_vision_pin_does_not_fall_back_to_auto(
+        fake, monkeypatch, tmp_path, other_vision_backends, main):
+    from agent.auxiliary_client import call_llm
+
+    _break_claude("bad block", monkeypatch, tmp_path, main=main, auxiliary={"vision": {"provider": "claude-cli"}})
+    with pytest.raises(Exception):
+        call_llm(task="vision", messages=[{"role": "user", "content": "what is in the picture"}])
+    assert other_vision_backends == []
+
+
+def test_vision_auto_routing_never_leaves_a_claude_main_model_marked_text_only(fake, other_vision_backends):
+    from agent.auxiliary_client import resolve_vision_provider_client
+
+    _configure({"provider": "claude-cli", "default": PINNED, "supports_vision": False})
+    assert resolve_vision_provider_client() == (None, None, None)
+    assert other_vision_backends == []

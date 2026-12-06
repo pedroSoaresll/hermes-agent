@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,12 @@ DEFAULT_MODEL = "claude-haiku-5.5-bedrock"
 _PLACEHOLDER_KEY = "claude-cli-placeholder"
 # The cc-exec lane's kill switch: one marker stops both. Configuration can only add markers.
 _LANE_HALT_MARKER = Path("/var/lib/hermes-cc-runner/halt")
+# An allow-list, not a prefix: after the family only version numbers, then the relay's own suffix.
+_HAIKU_ID = re.compile(r"claude-haiku-[0-9]+(?:[.-][0-9]+)*(?:-bedrock)?")
+
+
+def is_haiku(model: str) -> bool:
+    return _HAIKU_ID.fullmatch(model.lower()) is not None
 
 
 @dataclass(frozen=True)
@@ -46,7 +53,7 @@ def parse_settings(section: Mapping[str, Any]) -> ClaudeCLISettings:
         raise ClaudeCLIConfigError(
             "claude_cli.base_url must name the Anthropic Messages endpoint claude should call (http:// or https://)")
     model = _text(section, "model", DEFAULT_MODEL)
-    if "haiku" not in model.lower():
+    if not is_haiku(model):
         raise ClaudeCLIConfigError(f"claude_cli.model must be a haiku model, got {model!r}")
     max_concurrent = _positive(section, "max_concurrent", 2)
     if not isinstance(max_concurrent, int):

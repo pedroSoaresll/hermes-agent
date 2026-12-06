@@ -88,6 +88,42 @@ def test_a_halted_turn_starts_nothing_and_does_not_move_to_the_fallback(tmp_path
     assert marker.exists()
 
 
+def _turn_with_a_fallback_ready(nh: NativeHome, fake: ClaudeFake, **claude_cli):
+    """One chat turn with another provider configured as fallback: ``(result, requests it received)``."""
+    with FakeLLMServer(default_text="FALLBACK-ANSWER") as other:
+        path = nh.hermes_home / "config.yaml"
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        config["fallback_providers"] = [{"provider": "custom", "model": MODEL_ID, "base_url": other.base_url,
+                                         "api_key": "sk-fake-e2e"}]
+        # Four attempts, past the second retry where an overload would move early; no parking afterwards.
+        config["agent"] = {**(config.get("agent") or {}), "api_max_retries": 4, "auto_recovery_cycles": 0}
+        config["claude_cli"].update(claude_cli)
+        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        result = run_chat(nh, "Read canary.txt.", env={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)},
+                          args=("--toolsets", "file"))
+        return result, list(other.requests)
+
+
+def test_a_garbled_tool_call_is_retried_on_claude_and_never_moves_to_the_fallback(tmp_path):
+    nh, fake = _home(tmp_path, [{"text": "<{TAG}>{not json</{TAG}>"}] * 40)
+    result, elsewhere = _turn_with_a_fallback_ready(nh, fake)
+    assert not elsewhere, f"a garbled tool call moved the turn to the fallback: {result.describe()}"
+    assert len(fake.calls()) >= 2, result.describe()  # asked claude again
+
+
+def test_a_turn_that_finds_no_free_slot_never_moves_to_the_fallback(tmp_path):
+    import fcntl  # POSIX only, like the provider
+
+    nh, fake = _home(tmp_path, [{"text": "MUST-NOT-ANSWER"}])
+    slots = nh.hermes_home / "claude-cli" / "slots"
+    slots.mkdir(parents=True)
+    with open(slots / "slot-0.lock", "w", encoding="utf-8") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        result, elsewhere = _turn_with_a_fallback_ready(nh, fake, max_concurrent=1, queue_timeout_seconds=0.2)
+    assert not elsewhere, f"a busy host moved the turn to the fallback: {result.describe()}"
+    assert fake.calls() == [] and "no free slot" in result.stdout + result.stderr, result.describe()
+
+
 def test_delegated_children_also_run_on_claude(tmp_path):
     nh, fake = _home(tmp_path, [
         {"text": tool_call("delegate_task", {"goal": "CHILD-GOAL-marker: say hello"})},

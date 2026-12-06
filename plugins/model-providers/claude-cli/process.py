@@ -18,6 +18,16 @@ from .errors import (
 
 _POLL_SECONDS = 0.05
 _TERM_GRACE_SECONDS = 3.0
+_CHILD_OOM_SCORE_ADJ = 1000
+
+
+def prefer_as_oom_victim(pid: int, proc_root: Path = Path("/proc")) -> None:
+    """The child inherits the gateway unit's negative OOMScoreAdjust; raise it so a global OOM ends
+    the CLI before the host's pods. Never lowers it. Best effort: no /proc (macOS) leaves it."""
+    with contextlib.suppress(OSError, ValueError):
+        score = proc_root / str(pid) / "oom_score_adj"
+        if int(score.read_text(encoding="ascii")) < _CHILD_OOM_SCORE_ADJ:
+            score.write_text(str(_CHILD_OOM_SCORE_ADJ), encoding="ascii")
 
 
 def require_not_halted(markers: tuple[Path, ...]) -> None:
@@ -101,6 +111,7 @@ def run(argv: list[str], *, stdin: str, env: dict[str, str], cwd: Path, scratch:
         except OSError as exc:
             raise ClaudeCLIError(f"claude-cli could not start {argv[0]}: {exc}") from exc
         try:
+            prefer_as_oom_victim(proc.pid)
             while proc.poll() is None:
                 if interrupted.wait(_POLL_SECONDS):
                     raise ClaudeCLIInterruptedError("claude-cli call interrupted")
