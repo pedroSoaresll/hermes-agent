@@ -216,7 +216,7 @@ class TestBridgeSet:
         import hashlib
         from agent.transports.hermes_tools_mcp_server import idempotent_dispatch
         env = {"HERMES_MCP_RUN_ID": "run-1", "HERMES_HOME": str(tmp_path)}
-        key = hashlib.sha256("run-1\0kanban_complete\0t_1".encode()).hexdigest()
+        key = hashlib.sha256(b"run-1\0kanban_complete\0t_1").hexdigest()
         (tmp_path / "mcp-idempotency").mkdir()
         (tmp_path / "mcp-idempotency" / f"{key}.json").write_text("", encoding="utf-8")
         calls, dispatch = self._dispatcher()
@@ -232,5 +232,5 @@ class TestBridgeSet:
             raise RuntimeError("db locked")
         with pytest.raises(RuntimeError):
             idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, boom, env)
-        calls, dispatch = self._dispatcher()
+        _calls, dispatch = self._dispatcher()
         assert idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, dispatch, env) == "done-1"
