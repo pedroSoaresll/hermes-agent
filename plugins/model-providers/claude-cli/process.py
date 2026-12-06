@@ -1,0 +1,123 @@
+"""Halt markers, host-wide slots and the ``claude`` child's process group (POSIX)."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO
+
+from .errors import (
+    ClaudeCLIBusyError, ClaudeCLIError, ClaudeCLIHaltedError, ClaudeCLIInterruptedError, ClaudeCLITimeoutError)
+
+_POLL_SECONDS = 0.05
+_TERM_GRACE_SECONDS = 3.0
+_CHILD_OOM_SCORE_ADJ = 1000
+
+
+def prefer_as_oom_victim(pid: int, proc_root: Path = Path("/proc")) -> None:
+    """The child inherits the gateway unit's negative OOMScoreAdjust; raise it so a global OOM ends
+    the CLI before the host's pods. Never lowers it. Best effort: no /proc (macOS) leaves it."""
+    with contextlib.suppress(OSError, ValueError):
+        score = proc_root / str(pid) / "oom_score_adj"
+        if int(score.read_text(encoding="ascii")) < _CHILD_OOM_SCORE_ADJ:
+            score.write_text(str(_CHILD_OOM_SCORE_ADJ), encoding="ascii")
+
+
+def require_not_halted(markers: tuple[Path, ...]) -> None:
+    """Refuse while any marker exists. A marker that cannot be checked counts as present; nothing
+    here ever creates or removes one."""
+    for marker in markers:
+        try:
+            os.lstat(marker)  # a dangling link is a marker too
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ClaudeCLIHaltedError(f"claude-cli halt: marker {marker} cannot be checked ({exc.strerror})") from exc
+        raise ClaudeCLIHaltedError(f"claude-cli halt: marker {marker} is present")
+
+
+def _try_lock(path: Path) -> IO[str] | None:
+    import fcntl
+
+    handle = open(path, "a", encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+@contextlib.contextmanager
+def slot(directory: Path, count: int, wait_seconds: float, interrupted: threading.Event) -> Iterator[None]:
+    """Hold one of ``count`` file locks. Locks are per open file, so the limit holds across threads,
+    the gateway and every worker process, and a dead holder releases its slot by itself."""
+    directory.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        for index in range(count):
+            if handle := _try_lock(directory / f"slot-{index}.lock"):
+                with handle:
+                    yield
+                return
+        if time.monotonic() >= deadline:
+            raise ClaudeCLIBusyError(f"claude-cli: no free slot among {count} within {wait_seconds:g}s")
+        if interrupted.wait(_POLL_SECONDS):
+            raise ClaudeCLIInterruptedError("claude-cli call interrupted while waiting for a slot")
+
+
+def _signal_group(pgid: int, signum: int) -> None:
+    # Nothing left in the group (macOS answers EPERM for a group of only zombies).
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signum)
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    """Kill the CLI and everything it started; also run after a clean exit, for what it left behind."""
+    if proc.poll() is None:
+        _signal_group(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=_TERM_GRACE_SECONDS)
+    _signal_group(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):  # stuck in the kernel: do not stall the turn
+        proc.wait(timeout=_TERM_GRACE_SECONDS)
+
+
+@dataclass(frozen=True)
+class Finished:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def run(argv: list[str], *, stdin: str, env: dict[str, str], cwd: Path, scratch: Path, timeout: float,
+        interrupted: threading.Event) -> Finished:
+    """Run one CLI in its own session. Its streams are files, so a helper that keeps stdout open
+    cannot stall the reply and a CLI that stops reading cannot block the writer."""
+    paths = {name: scratch / name for name in ("stdin", "stdout", "stderr")}
+    paths["stdin"].write_text(stdin, encoding="utf-8")
+    deadline = time.monotonic() + timeout
+    with open(paths["stdin"], "rb") as source, open(paths["stdout"], "wb") as out, open(paths["stderr"], "wb") as err:
+        try:
+            proc = subprocess.Popen(argv, stdin=source, stdout=out, stderr=err, env=env, cwd=cwd,
+                                    start_new_session=True)
+        except OSError as exc:
+            raise ClaudeCLIError(f"claude-cli could not start {argv[0]}: {exc}") from exc
+        try:
+            prefer_as_oom_victim(proc.pid)
+            while proc.poll() is None:
+                if interrupted.wait(_POLL_SECONDS):
+                    raise ClaudeCLIInterruptedError("claude-cli call interrupted")
+                if time.monotonic() >= deadline:
+                    raise ClaudeCLITimeoutError(f"claude-cli call timed out after {timeout:g}s")
+        finally:
+            _kill_group(proc)
+    return Finished(-signal.SIGKILL if proc.returncode is None else proc.returncode, *(paths[n].read_text(encoding="utf-8", errors="replace")
+                                       for n in ("stdout", "stderr")))

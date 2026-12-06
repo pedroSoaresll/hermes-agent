@@ -7,7 +7,8 @@ side is ``providers.profile_for_host`` (the profile's declared ``hostnames``), c
 endpoint->profile lookup. Only profiles that override the hook are consulted: the base
 implementations are no-ops, and hosted (``plugins.isolation: host``) proxies define only the hooks
 their plugin overrides. ``model_forces_max_completion_tokens`` is the model-name answer to
-``max_tokens_param`` for endpoints no profile claims.
+``max_tokens_param`` for endpoints no profile claims. ``keeps_vision`` / ``vision_stand_ins`` answer which
+other backends may take a vision call a provider did not serve (``ProviderProfile.vision_fallthrough``).
 """
 
 from __future__ import annotations
@@ -171,3 +172,19 @@ def model_forces_max_completion_tokens(model: str) -> bool:
     """True for OpenAI families that reject ``max_tokens`` (HTTP 400 ``unsupported_parameter``)."""
     m = (model or "").strip().lower().rsplit("/", 1)[-1]
     return m.startswith(("gpt-4o", "gpt-4.1", "gpt-5", "o1", "o3", "o4"))
+
+
+def keeps_vision(provider: str) -> bool:
+    """True, and logged, when *provider*'s profile turns ``vision_fallthrough`` off."""
+    from providers import get_provider_profile
+
+    profile = get_provider_profile(provider) if provider else None
+    if getattr(profile, "vision_fallthrough", True):  # also no profile, or a hosted proxy without the field
+        return False
+    logger.warning("Vision: provider %s keeps vision calls to itself, not trying another backend", provider)
+    return True
+
+
+def vision_stand_ins(main_provider: str, order: tuple) -> tuple:
+    """The backends of *order* that may take a vision call *main_provider* did not serve."""
+    return () if keeps_vision(main_provider) else tuple(name for name in order if name != main_provider)
