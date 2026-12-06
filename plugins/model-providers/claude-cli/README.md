@@ -64,8 +64,12 @@ Fallback providers (`fallback_providers`, a task's `fallback_chain`) leave claud
   `claude_cli` block fails a main turn instead, but an auxiliary call on `auto` can then use a
   configured fallback.
 
-So a profile that must stay on claude keeps `fallback_providers` empty and sets no
-`auxiliary.<task>.fallback_chain`. Vision auto-routing never leaves this provider: when claude
+An auxiliary task has one more way out that needs no fallback configured: after a failure of the
+second kind, Hermes can retry it on the main agent model. A task pinned to claude-cli stays on claude
+only when the main model is claude-cli too.
+
+So a profile that must stay on claude runs its main model on claude-cli, keeps `fallback_providers`
+and `delegation.fallback_providers` empty and sets no `auxiliary.<task>.fallback_chain`. Vision auto-routing never leaves this provider: when claude
 cannot serve a vision call (client not built, or the main model marked text-only) no other vision
 backend is tried and the call fails, and the same holds for an `auxiliary.vision.provider:
 claude-cli` pin.

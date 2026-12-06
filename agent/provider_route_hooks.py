@@ -179,7 +179,7 @@ def keeps_vision(provider: str) -> bool:
     from providers import get_provider_profile
 
     profile = get_provider_profile(provider) if provider else None
-    if profile is None or profile.vision_fallthrough:
+    if getattr(profile, "vision_fallthrough", True):  # also no profile, or a hosted proxy without the field
         return False
     logger.warning("Vision: provider %s keeps vision calls to itself, not trying another backend", provider)
     return True

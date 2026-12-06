@@ -180,8 +180,8 @@ class ProviderProfile:
     # consulted by ``agent.error_classifier.classify_api_error`` for THIS provider's failures only, after
     # the generic ``transform_api_error_classification`` plugin hooks and before the built-in pipeline.
     # Return ``{"reason": <FailoverReason name>, ...hint flags}`` to override, ``None`` to decline.
-    # ``error_context={"stay_on_provider": True}``: the turn is retried as the flags say and never moves to
-    # ``fallback_providers``, also once those retries are spent.
+    # ``error_context={"stay_on_provider": True}`` beside ``should_fallback: False``: a retried failure also
+    # stays off ``fallback_providers`` early (overload, timeout) and once its retries are spent.
     auth_handler: Callable[[str, Any], Any] | None = None
     refresh_credential: Callable[[Any], Any] | None = None
     classify_api_error: Callable[..., Any] | None = None
