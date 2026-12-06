@@ -137,3 +137,100 @@ class TestMain:
         monkeypatch.setattr(m, "_build_server", lambda: CrashingServer())
         rc = m.main([])
         assert rc == 1
+
+
+class TestBridgeSet:
+    """The per-profile exported set and the terminal-call idempotency used by claude-cli agent mode
+    (plan 2026-12-06 Task 20). Identity comes from env the provider wrote, never from a tool argument."""
+
+    def test_unset_env_keeps_full_set(self):
+        from agent.transports.hermes_tools_mcp_server import EXPOSED_TOOLS, selected_tools
+        assert selected_tools({}) == EXPOSED_TOOLS
+        assert selected_tools({"HERMES_MCP_ALLOWED_TOOLS": ""}) == EXPOSED_TOOLS
+        assert "cronjob_manage" not in EXPOSED_TOOLS  # the codex transport must keep today's set
+
+    def test_allowed_tools_env_narrows_set(self):
+        from agent.transports.hermes_tools_mcp_server import selected_tools
+        env = {"HERMES_MCP_ALLOWED_TOOLS": " kanban_show, web_search ,kanban_show"}
+        assert selected_tools(env) == ("web_search", "kanban_show")  # canonical order, no duplicates
+
+    def test_cronjob_manage_exposed_only_when_named(self):
+        from agent.transports.hermes_tools_mcp_server import selected_tools
+        assert "cronjob_manage" not in selected_tools({"HERMES_MCP_ALLOWED_TOOLS": "kanban_show"})
+        assert selected_tools({"HERMES_MCP_ALLOWED_TOOLS": "kanban_show,cronjob_manage"}) == \
+            ("kanban_show", "cronjob_manage")
+
+    def test_unknown_allowed_tool_is_startup_error(self, monkeypatch, capsys):
+        import agent.transports.hermes_tools_mcp_server as m
+        import pytest
+        with pytest.raises(ValueError, match="terminal"):
+            m.selected_tools({"HERMES_MCP_ALLOWED_TOOLS": "kanban_show,terminal"})
+        monkeypatch.setenv("HERMES_MCP_ALLOWED_TOOLS", "terminal")
+        assert m.main([]) == 2
+        assert "terminal" in capsys.readouterr().err
+
+    def test_run_id_not_a_tool_argument(self):
+        import model_tools
+        from agent.transports.hermes_tools_mcp_server import EXPOSED_TOOLS, OPTIONAL_TOOLS
+        defs = {d["function"]["name"]: d["function"] for d in model_tools.get_tool_definitions(quiet_mode=True)
+                if d.get("type") == "function"}
+        exported = [defs[n] for n in (*EXPOSED_TOOLS, *OPTIONAL_TOOLS) if n in defs]
+        assert exported
+        for spec in exported:
+            properties = set((spec.get("parameters") or {}).get("properties") or {})
+            assert not properties & {"run_id", "session_id", "hermes_session_id", "mcp_run_id"}, spec["name"]
+
+    def _dispatcher(self):
+        calls = []
+
+        def dispatch(name, args):
+            calls.append((name, dict(args)))
+            return f"done-{len(calls)}"
+        return calls, dispatch
+
+    def test_kanban_complete_idempotent_per_run_id(self, tmp_path):
+        from agent.transports.hermes_tools_mcp_server import idempotent_dispatch
+        env = {"HERMES_MCP_RUN_ID": "run-1", "HERMES_HOME": str(tmp_path)}
+        calls, dispatch = self._dispatcher()
+        first = idempotent_dispatch("kanban_complete", {"task_id": "t_1", "summary": "ok"}, dispatch, env)
+        again = idempotent_dispatch("kanban_complete", {"task_id": "t_1", "summary": "ok again"}, dispatch, env)
+        assert first == again == "done-1" and len(calls) == 1  # one completion
+        # Another task, another tool and another run each get their own record.
+        idempotent_dispatch("kanban_complete", {"task_id": "t_2"}, dispatch, env)
+        idempotent_dispatch("kanban_block", {"task_id": "t_1", "reason": "x"}, dispatch, env)
+        idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, dispatch, {**env, "HERMES_MCP_RUN_ID": "run-2"})
+        assert len(calls) == 4
+        assert len(list((tmp_path / "mcp-idempotency").glob("*.json"))) == 4
+
+    def test_other_tools_and_an_unset_run_id_are_untouched(self, tmp_path):
+        from agent.transports.hermes_tools_mcp_server import idempotent_dispatch
+        env = {"HERMES_MCP_RUN_ID": "run-1", "HERMES_HOME": str(tmp_path)}
+        calls, dispatch = self._dispatcher()
+        for _ in range(2):
+            idempotent_dispatch("kanban_comment", {"task_id": "t_1", "body": "hi"}, dispatch, env)
+            idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, dispatch, {"HERMES_HOME": str(tmp_path)})
+        assert len(calls) == 4 and not (tmp_path / "mcp-idempotency").exists()
+
+    def test_a_claim_without_a_result_is_not_run_twice(self, tmp_path):
+        """A kill between claim and result leaves the outcome unknown: the repeat is told to look, never re-run."""
+        import hashlib
+        from agent.transports.hermes_tools_mcp_server import idempotent_dispatch
+        env = {"HERMES_MCP_RUN_ID": "run-1", "HERMES_HOME": str(tmp_path)}
+        key = hashlib.sha256("run-1\0kanban_complete\0t_1".encode()).hexdigest()
+        (tmp_path / "mcp-idempotency").mkdir()
+        (tmp_path / "mcp-idempotency" / f"{key}.json").write_text("", encoding="utf-8")
+        calls, dispatch = self._dispatcher()
+        out = idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, dispatch, env)
+        assert not calls and "kanban_show" in out and "error" in out
+
+    def test_a_failed_call_releases_its_claim(self, tmp_path):
+        import pytest
+        from agent.transports.hermes_tools_mcp_server import idempotent_dispatch
+        env = {"HERMES_MCP_RUN_ID": "run-1", "HERMES_HOME": str(tmp_path)}
+
+        def boom(name, args):
+            raise RuntimeError("db locked")
+        with pytest.raises(RuntimeError):
+            idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, boom, env)
+        calls, dispatch = self._dispatcher()
+        assert idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, dispatch, env) == "done-1"
