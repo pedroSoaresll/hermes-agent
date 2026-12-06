@@ -79,7 +79,7 @@ def slot(directory: Path, count: int, wait_seconds: float, interrupted: threadin
 def _signal_group(pgid: int, signum: int) -> None:
     # Nothing left in the group (macOS answers EPERM for a group of only zombies).
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pgid, signum)  # windows-footgun: ok — POSIX-only provider: a halted or unsupported host never reaches this
+        os.killpg(pgid, signum)  # windows-footgun: ok — the claude-cli provider is POSIX-only (module docstring); only the Linux host runs it
 
 
 def _kill_group(proc: subprocess.Popen[bytes]) -> None:
