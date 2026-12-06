@@ -127,8 +127,9 @@ def group_has_child(leader: int, proc_root: Path = Path("/proc")) -> bool:
                     return True
         return False
     with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):  # no /proc (macOS)
-        listing = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True,
-                                 timeout=5, check=False).stdout
+        listing = subprocess.run(
+            ["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=5, check=False).stdout
         for row in listing.splitlines():
             pid, pgid, state = row.split()[:3]
             if int(pgid) == leader and int(pid) != leader and not state.startswith("Z"):

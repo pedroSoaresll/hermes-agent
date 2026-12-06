@@ -178,7 +178,7 @@ class ClaudeCLIClient:
 
     def _create_agent(self, messages: list[dict[str, Any]], offered: Any, session_id: str,
                       interrupted: threading.Event, stream: bool) -> Any:
-        settings, tier_model = self.settings, tier_model_id(self.settings)
+        tier_model = tier_model_id(self.settings)
         with self._lock:
             self._running.add(interrupted)
             self.is_closed = False

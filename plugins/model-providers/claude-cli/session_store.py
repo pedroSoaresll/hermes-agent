@@ -40,7 +40,7 @@ def mark(home: Path, session: str, clean: bool, *, count: int = 0, prefix_digest
 
 def last_record(home: Path, session: str) -> dict[str, Any] | None:
     try:
-        lines = (home / _STATE).read_text(encoding="utf-8").splitlines()
+        lines = (home / _STATE).read_text(encoding="utf-8-sig").splitlines()
     except OSError:
         return None
     for line in reversed(lines):
