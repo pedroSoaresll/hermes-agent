@@ -11,7 +11,7 @@ model:
   provider: claude-cli
   default: claude-haiku-5.5-bedrock   # the wire model is claude_cli.model, whatever this says
 claude_cli:
-  base_url: http://127.0.0.1:47831    # required: the Anthropic Messages endpoint claude calls
+  base_url: http://10.42.0.44:47831   # required: the Anthropic Messages endpoint claude calls
   api_key_placeholder: placeholder    # non-secret value sent as ANTHROPIC_API_KEY
   model: claude-haiku-5.5-bedrock     # must be a haiku model
   timeout_seconds: 600

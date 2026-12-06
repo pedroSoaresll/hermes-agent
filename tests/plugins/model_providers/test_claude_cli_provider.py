@@ -103,6 +103,35 @@ def test_provider_is_hidden_and_only_selected_by_config(fake):
     assert not str(runtime["base_url"]).startswith("http")
 
 
+def test_a_secondary_profile_of_a_multiplexed_gateway_uses_its_own_block_and_the_root_halt(fake):
+    from agent.secret_scope import set_multiplex_active
+    from gateway.run import _profile_runtime_scope
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+
+    root = get_hermes_home()
+    (root / "config.yaml").write_text(yaml.safe_dump({"model": {"provider": "openrouter"}}), encoding="utf-8")
+    canary = root / "profiles" / "probe-worker"
+    canary.mkdir(parents=True)
+    (canary / "config.yaml").write_text(yaml.safe_dump({
+        "model": {"provider": "claude-cli", "default": PINNED},
+        "claude_cli": {"base_url": "http://127.0.0.1:19"},
+    }), encoding="utf-8")
+    set_multiplex_active(True)
+    try:
+        with _profile_runtime_scope(canary):
+            runtime = resolve_runtime_provider()
+            assert (runtime["provider"], runtime["command"]) == ("claude-cli", str(fake.command))
+            client = _client(fake)
+            _ask(client)
+            (root / "claude-cli.halt").touch()
+            with pytest.raises(Exception, match="halt"):
+                _ask(client)
+    finally:
+        set_multiplex_active(False)
+    (call,) = fake.calls()
+    assert call["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:19"
+
+
 def test_auto_resolution_never_picks_it(fake):
     from hermes_cli.auth import resolve_provider
     from providers import unlisted_provider_names

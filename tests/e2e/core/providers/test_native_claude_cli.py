@@ -1,7 +1,8 @@
 """The ``claude-cli`` provider through each way a turn starts.
 
-``hermes chat -q`` (what a kanban worker runs), a real gateway receiving a platform message (the path
-Slack and webhook turns take), a delegated child and a cron job run by that gateway. Only the
+``hermes chat -q``, a real gateway receiving a platform message (the path Slack and webhook turns
+take), a delegated child, a cron job run by that gateway and a Kanban card claimed by the real
+dispatcher and run by its profile's owner. Only the
 ``claude`` binary is faked; runtime resolution from ``config.yaml``, the agent loop, the tools and
 ``state.db`` are real: Claude proposes, Hermes executes.
 """
@@ -9,6 +10,7 @@ Slack and webhook turns take), a delegated child and a cron job run by that gate
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +20,7 @@ import pytest
 import hermes_yaml as yaml
 from tests.fakes.fake_llm_provider import MODEL_ID, FakeLLMServer
 from tests.e2e.core.delivery._fake_platform import GatewayProcess
+from tests.e2e.core.kanban._helpers import Board
 from tests.e2e.core.providers._native_helpers import NativeHome, latest_session, make_home, messages, run_chat
 from tests.fakes.providers.fake_claude_cli import PINNED, ClaudeFake, tool_call
 from tests.waiting import wait_until
@@ -25,6 +28,14 @@ from tests.waiting import wait_until
 pytestmark = [pytest.mark.platforms("posix"), pytest.mark.live_system_guard_bypass]
 
 CANARY = "CANARY-7731-claude-cli"
+
+
+@pytest.fixture(autouse=True)
+def installed_claude_is_unreachable(tmp_path, monkeypatch):
+    """A child that loses ``HERMES_CLAUDE_CLI_COMMAND`` resolves ``claude`` from PATH: that is a fake
+    too, which no test reads, so the scripted one comes up short."""
+    shadow = ClaudeFake(tmp_path / "path-shadow")
+    monkeypatch.setenv("PATH", f"{shadow.state}{os.pathsep}{os.environ['PATH']}")
 
 
 def _home(root: Path, turns: list[dict]) -> tuple[NativeHome, ClaudeFake]:
@@ -132,3 +143,35 @@ def test_gateway_and_cron_turns_run_on_claude_and_hermes_runs_the_tool(tmp_path)
     assert "GATEWAY-TOOL-42" in _transcript(second)  # the gateway's Hermes ran the command
     assert "CRON True CRON-REPLY-claude-cli" in fired.stdout, fired.stdout[-2000:] + fired.stderr[-4000:]
     assert "CRON-PROMPT-marker" in _transcript(cron)
+
+
+def test_a_kanban_card_runs_on_claude_in_its_profile_owner(tmp_path):
+    fake = ClaudeFake(tmp_path, [
+        {"text": tool_call("kanban_complete", {"summary": "CARD-SUMMARY-claude-cli"})},
+        {"text": "CARD-FINAL-claude-cli"},
+    ])
+    board = Board(tmp_path / "board", "http://127.0.0.1:9/v1",
+                  env_extra={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)})
+    (board.hermes_home / "config.yaml").write_text(yaml.safe_dump({
+        "model": {"provider": "claude-cli", "default": PINNED},
+        "claude_cli": {"base_url": "http://127.0.0.1:9"},
+        "auxiliary": {"title_generation": {"enabled": False}},
+        "memory": {"memory_enabled": False, "user_profile_enabled": False},
+        "kanban": {"dispatch_in_gateway": False},
+        "updates": {"check": False},
+    }), encoding="utf-8")
+    try:
+        tid = board.create("CARD-TITLE-marker")
+        board.dispatch()
+        # The trailer is the submitter's exit: stopping the owner earlier makes it start another.
+        wait_until(lambda: "[kanban-worker-exit] rc=" in board.worker_log(tid), timeout=120,
+                   what="the card attempt to finish through claude")
+    finally:
+        board.kill_workers()
+        subprocess.run([sys.executable, "-m", "hermes_cli.main", "gateway", "stop"], env=board.env(),
+                       capture_output=True, text=True, timeout=60, check=False)
+    first = fake.calls()[0]
+    assert tid in _transcript(first) + first["system"]
+    assert first["argv"][first["argv"].index("--model") + 1] == PINNED
+    assert board.task(tid)["status"] == "done", board.diag(tid)
+    assert board.runs(tid)[-1]["summary"] == "CARD-SUMMARY-claude-cli", board.diag(tid)
