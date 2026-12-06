@@ -80,6 +80,11 @@ _TERMINAL_TOOLS = frozenset({
 })
 
 
+def explicit_selection(env: Mapping[str, str]) -> bool:
+    """Whether the profile named its tools (``HERMES_MCP_ALLOWED_TOOLS``) rather than taking today's set."""
+    return bool((env.get("HERMES_MCP_ALLOWED_TOOLS") or "").strip())
+
+
 def selected_tools(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
     """The tools to export. ``HERMES_MCP_ALLOWED_TOOLS`` (comma list) narrows today's set, plus the
     optional ones it names; unset or empty means exactly ``EXPOSED_TOOLS``. A name in neither set is an error."""
@@ -128,11 +133,23 @@ def idempotent_dispatch(tool_name: str, args: dict[str, Any], dispatch: Callable
         os.close(fd)
         path.unlink(missing_ok=True)
         raise
+    if _is_error_payload(result):  # a refused or failed call is not a completion: a retry may try again
+        os.close(fd)
+        path.unlink(missing_ok=True)
+        return result
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps({"result": result}))
         fh.flush()
         os.fsync(fh.fileno())
     return result
+
+
+def _is_error_payload(result: Any) -> bool:
+    try:
+        body = json.loads(result) if isinstance(result, str) else result
+    except ValueError:
+        return False
+    return isinstance(body, dict) and bool(body.get("error"))
 
 
 def _build_server() -> Any:
@@ -156,12 +173,30 @@ def _build_server() -> Any:
         ),
     )
 
+    names = selected_tools()
+    explicit = explicit_selection(os.environ)
+    # Audit F1: kanban tools register only behind the ``kanban`` toolset, and ``cronjob_manage`` only in
+    # an interactive or gateway session. A profile that names them asked for them, and this process is
+    # that profile's bridge: it selects exactly the toolsets of the named tools (which is also how the
+    # kanban opt-in reaches the schema build) and declares the gateway session for itself.
+    toolsets = None
+    if explicit:
+        from tools.registry import invalidate_check_fn_cache, registry
+
+        if "cronjob_manage" in names:
+            os.environ.setdefault("HERMES_GATEWAY_SESSION", "1")
+        invalidate_check_fn_cache()  # an earlier verdict was taken before this env existed
+
+        toolsets = sorted({t for n in names if (t := registry.get_toolset_for_tool(n))})
     # Authoritative Hermes schemas so MCP clients see the same parameter docs the model does.
     all_defs = {
         td["function"]["name"]: td["function"]
-        for td in (get_tool_definitions(quiet_mode=True) or [])
+        for td in (get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True,
+                                        skip_tool_search_assembly=explicit) or [])
         if isinstance(td, dict) and td.get("type") == "function"
     }
+    if explicit and (missing := [n for n in names if n not in all_defs]):
+        raise ValueError(f"HERMES_MCP_ALLOWED_TOOLS names tools that are not registered in this process: {', '.join(missing)}")
 
     def _make_handler(tool_name: str, schema: dict | None, description: str):
         # The SDK derives the input schema from the callable's signature, so synthesize it from the JSON Schema.
@@ -183,7 +218,6 @@ def _build_server() -> Any:
         return _dispatch
 
     exposed_count = 0
-    names = selected_tools()
     for name in names:
         spec = all_defs.get(name)
         if spec is None:

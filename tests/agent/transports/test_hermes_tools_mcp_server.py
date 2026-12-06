@@ -234,3 +234,53 @@ class TestBridgeSet:
             idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, boom, env)
         _calls, dispatch = self._dispatcher()
         assert idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, dispatch, env) == "done-1"
+
+    def test_a_released_claim_after_an_error_payload(self, tmp_path):
+        """A transient tool error is not a completion: the same run may try again."""
+        from agent.transports.hermes_tools_mcp_server import idempotent_dispatch
+        env = {"HERMES_MCP_RUN_ID": "run-1", "HERMES_HOME": str(tmp_path)}
+        answers = iter(['{"error": "database is locked"}', '{"ok": true}', '{"never": 1}'])
+
+        def dispatch(name, args):
+            return next(answers)
+
+        assert "locked" in idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, dispatch, env)
+        assert idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, dispatch, env) == '{"ok": true}'
+        assert idempotent_dispatch("kanban_complete", {"task_id": "t_1"}, dispatch, env) == '{"ok": true}'
+
+
+class TestBuiltServer:
+    """What ``_build_server`` really registers (audit F1: kanban tools exist only behind the toolset)."""
+
+    @staticmethod
+    def _build(monkeypatch, tmp_path, allowed, defs=None):
+        import contextvars
+        import mcp.server
+        import model_tools
+        import agent.transports.hermes_tools_mcp_server as m
+
+        class Stub:
+            def __init__(self, *a, **k):
+                self.names = []
+
+            def add_tool(self, fn, name=None, description=None):
+                self.names.append(name)
+
+        monkeypatch.setattr(mcp.server, "MCPServer", Stub, raising=False)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setenv("HERMES_MCP_ALLOWED_TOOLS", allowed)
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+        if defs is not None:
+            monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **kw: defs)
+        return contextvars.copy_context().run(m._build_server)
+
+    def test_kanban_and_cronjob_register_without_the_profile_toolset(self, monkeypatch, tmp_path):
+        server = self._build(monkeypatch, tmp_path, "kanban_show,kanban_complete,cronjob_manage")
+        assert sorted(server.names) == ["cronjob_manage", "kanban_complete", "kanban_show"]
+
+    def test_a_named_tool_that_is_not_registered_is_a_startup_error(self, monkeypatch, tmp_path):
+        import pytest
+        defs = [{"type": "function", "function": {"name": "kanban_show", "description": "d", "parameters": {}}}]
+        with pytest.raises(ValueError, match="web_search"):
+            self._build(monkeypatch, tmp_path, "kanban_show,web_search", defs=defs)

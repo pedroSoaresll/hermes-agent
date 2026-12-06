@@ -294,9 +294,22 @@ def test_a_compressed_history_starts_a_fresh_session(fake):
     assert "--resume" not in second["argv"] and "summary of earlier work" in _stdin(second)
 
 
-def test_watchdog_spares_live_child(fake):
+def _mini_stream(tmp_path, text="SURVIVED"):
+    lines = [
+        {"type": "system", "subtype": "init", "tools": []},
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}},
+        {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "result": text,
+         "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 2},
+         "modelUsage": {PINNED: {}}},
+    ]
+    path = tmp_path / "mini.jsonl"
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_watchdog_spares_a_tool_process_started_after_the_stream_began(fake, tmp_path):
     _configure(inactivity_seconds=0.5, hard_cap_seconds=60)
-    fake.script([{"sleep": 2, "grandchild": True, "text": "SURVIVED"}])
+    fake.script([{"stream": str(_mini_stream(tmp_path)), "pause_after_first": 2, "child_after_first": True}])
     assert _ask(_client(fake)).choices[0].message.content == "SURVIVED"
 
 
@@ -309,13 +322,44 @@ def test_watchdog_kills_silent_without_child(fake):
     assert time.monotonic() - started < 5
 
 
-def test_watchdog_hard_cap_kills(fake):
+def test_watchdog_ignores_the_mcp_servers_that_were_already_running(fake, tmp_path):
+    """Review focus 4: claude keeps its stdio MCP servers alive for the whole session, so a child that
+    existed when the stream began is not a running tool."""
+    _configure(inactivity_seconds=0.5, hard_cap_seconds=60)
+    fake.script([{"stream": str(_mini_stream(tmp_path)), "grandchild": True, "pause_after_first": 6}])
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="silent"):
+        _ask(_client(fake))
+    assert time.monotonic() - started < 5
+
+
+def test_watchdog_hard_cap_kills(fake, tmp_path):
     _configure(inactivity_seconds=60, hard_cap_seconds=0.8)
-    fake.script([{"sleep": 6, "grandchild": True}])
+    fake.script([{"stream": str(_mini_stream(tmp_path)), "child_after_first": True, "pause_after_first": 6}])
     started = time.monotonic()
     with pytest.raises(TimeoutError, match="hard cap"):
         _ask(_client(fake))
     assert time.monotonic() - started < 5
+
+
+def test_a_stop_after_tools_ran_returns_their_rows_instead_of_an_error(fake, tmp_path):
+    """Hermes retries an error and a retry starts a fresh session that never saw these calls: the side
+    effects would run twice. The rows and a notice are the answer instead."""
+    from agent import executed_rows
+
+    _configure(inactivity_seconds=60, hard_cap_seconds=1.2)
+    head = tmp_path / "head.jsonl"
+    head.write_text("\n".join(FIXTURE.read_text(encoding="utf-8").splitlines()[:7]) + "\n", encoding="utf-8")
+    fake.script([{"stream": str(head), "pause_after_lines": 7, "pause_after_first": 8, "child_after_first": True}, {}])
+    completion = _ask(_client(fake))
+    text = completion.choices[0].message.content
+    assert "stopped" in text and "hard cap" in text and "3 tool call" in text
+    assistant, *tools = executed_rows.take("sess-1")
+    assert [c["function"]["name"] for c in assistant["tool_calls"]] == ["Bash", "Read", "Edit"]
+    assert tools[0]["content"] == "hello-spike" and "no result" in tools[2]["content"]
+    # The killed run left the session unclean: the next call starts a fresh one.
+    _ask(_client(fake), [{"role": "user", "content": "go on"}])
+    assert "--resume" not in fake.calls()[-1]["argv"]
 
 
 def test_halt_marker_mid_run_kills_within_2s(fake):
@@ -409,8 +453,13 @@ def test_every_model_in_every_result_is_checked(fake, tmp_path):
     path.write_text("\n".join(mixed) + "\n", encoding="utf-8")
     _configure()
     fake.script([{"stream": str(path)}])
-    with pytest.raises(RuntimeError, match="model other than haiku"):
-        _ask(_client(fake))
+    # Tools had already run, so the violation is reported in the reply (and the rows kept), not raised:
+    # a retry would run them again.
+    from agent import executed_rows
+
+    text = _ask(_client(fake)).choices[0].message.content
+    assert "model other than haiku" in text and "stopped" in text
+    assert executed_rows.take("sess-1")
 
 
 def test_sonnet_tier_accepts_sonnet_and_rejects_haiku_usage(fake, tmp_path):

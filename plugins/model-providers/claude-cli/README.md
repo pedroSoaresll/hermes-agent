@@ -70,8 +70,15 @@ Claude Code runs the shell, file, web, git, docker and kubectl tools itself, und
   `mcp.json` and the system-prompt addendum are rewritten on every call; planted `CLAUDE.md` and
   `.claude/` are removed (the session store is kept). Sessions run without `--bare`, because
   `--bare` skips the halt hook.
-- Liveness: `inactivity_seconds` (300) without a stream line kills the group unless it has a child
-  process or a tool call is in flight; `hard_cap_seconds` (3600) kills regardless.
+- Liveness: `inactivity_seconds` (300) without a stream line kills the group unless a process started
+  since the stream began (a tool's, not a long-lived MCP server's) is still running or a tool call is
+  in flight; `hard_cap_seconds` (3600) kills regardless. Hermes aborts a model call after its API
+  timeout (`HERMES_API_TIMEOUT` or `providers.claude-cli.request_timeout_seconds`, default 1800 s)
+  whatever the heartbeat says, so the run ends itself at 90% of that timeout: raise it together with
+  `hard_cap_seconds` for runs longer than about 27 minutes.
+- A run that ends badly after tools ran (timeout, halt, crash, wrong model) is answered with a notice
+  and the rows of what ran, never raised: Hermes would retry on a fresh session that never saw them and
+  repeat Bash and Edit. The session stays unclean, so the next call starts a seeded fresh one.
 - Rows: what Claude Code ran reaches Hermes as history (`executed_by: claude-cli`, `agent/executed_rows.py`
   and `persist_executed_rows`) and is never dispatched again. Hermes still runs `memory`, `clarify`,
   `session_search` and `send_message`, through the tagged-text contract.

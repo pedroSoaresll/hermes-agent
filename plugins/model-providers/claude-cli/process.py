@@ -109,32 +109,36 @@ class Finished:
     stderr: str
 
 
-def group_has_child(leader: int, proc_root: Path = Path("/proc")) -> bool:
-    """Whether the process group led by ``leader`` holds a live process other than the leader: a
-    silent ``docker build`` or ``tofu plan`` is a child, not a hang. Zombies do not count."""
+def descendants(leader: int, proc_root: Path = Path("/proc")) -> set[int]:
+    """Pids of the live (non-zombie) descendants of ``leader``, found through parent links so a child
+    that started its own session or group still counts. Empty when nothing can be listed."""
+    parents: dict[int, int] = {}
     try:
         entries = [e for e in proc_root.iterdir() if e.name.isdigit()]
     except OSError:
         entries = None
     if entries is not None:
         for entry in entries:
-            if int(entry.name) == leader:
-                continue
             with contextlib.suppress(OSError, ValueError, IndexError):
                 stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
-                state, _ppid, pgrp = stat[stat.rindex(")") + 2:].split()[:3]
-                if int(pgrp) == leader and state not in ("Z", "X"):
-                    return True
-        return False
-    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):  # no /proc (macOS)
-        listing = subprocess.run(
-            ["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=5, check=False).stdout
-        for row in listing.splitlines():
-            pid, pgid, state = row.split()[:3]
-            if int(pgid) == leader and int(pid) != leader and not state.startswith("Z"):
-                return True
-    return False
+                state, ppid = stat[stat.rindex(")") + 2:].split()[:2]
+                if state not in ("Z", "X"):
+                    parents[int(entry.name)] = int(ppid)
+    else:
+        with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):  # no /proc (macOS)
+            listing = subprocess.run(
+                ["ps", "-A", "-o", "pid=,ppid=,stat="], capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=5, check=False).stdout
+            for row in listing.splitlines():
+                pid, ppid, state = row.split()[:3]
+                if not state.startswith("Z"):
+                    parents[int(pid)] = int(ppid)
+    found: set[int] = set()
+    frontier = {leader}
+    while frontier:
+        frontier = {pid for pid, ppid in parents.items() if ppid in frontier and pid not in found}
+        found |= frontier
+    return found
 
 
 class _Tail:
@@ -166,7 +170,7 @@ def run(argv: list[str], *, stdin: str, env: dict[str, str], cwd: Path, scratch:
     cannot stall the reply and a CLI that stops reading cannot block the writer.
 
     Agent mode adds: ``on_line`` (each stdout line, as it appears), ``inactivity`` (kill after that
-    many seconds without a line, unless the group has a child or ``alive()``), ``hard_cap`` (kill
+    many seconds without a line, unless a process started since the first line is still running or ``alive()``), ``hard_cap`` (kill
     after that many seconds regardless) and ``halt_files`` (polled every second, a marker kills the
     group; nothing here writes one)."""
     paths = {name: scratch / name for name in ("stdin", "stdout", "stderr")}
@@ -181,6 +185,9 @@ def run(argv: list[str], *, stdin: str, env: dict[str, str], cwd: Path, scratch:
             raise ClaudeCLIError(f"claude-cli could not start {argv[0]}: {exc}") from exc
         tail = _Tail(paths["stdout"]) if on_line else None
         last_line = next_halt_check = started
+        # What ran when the stream began (``claude`` keeps its stdio MCP servers alive for the whole
+        # session): only a process that appears later is a tool at work. No line yet: nothing is spared.
+        baseline: set[int] | None = None
         try:
             prefer_as_oom_victim(proc.pid)
             while proc.poll() is None:
@@ -192,10 +199,12 @@ def run(argv: list[str], *, stdin: str, env: dict[str, str], cwd: Path, scratch:
                 if now >= deadline:
                     raise ClaudeCLITimeoutError(f"claude-cli call timed out after {timeout:g}s")
                 if tail and (lines := tail.read()):
+                    if baseline is None:
+                        baseline = descendants(proc.pid)
                     last_line = now
                     _deliver(on_line, lines)
                 if inactivity is not None and now - last_line > inactivity:
-                    if group_has_child(proc.pid) or (alive is not None and alive()):
+                    if (baseline is not None and descendants(proc.pid) - baseline) or (alive is not None and alive()):
                         last_line = now  # a long silent tool is working, not hung
                     else:
                         raise ClaudeCLITimeoutError(

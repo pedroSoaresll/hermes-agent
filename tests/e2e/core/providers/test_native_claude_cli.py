@@ -237,3 +237,21 @@ def test_agent_mode_turn_records_what_claude_code_ran_and_hermes_runs_nothing_tw
     assert len(calls) == len(tool_rows) == 9
     assert any(r["content"] == "hello-spike" for r in tool_rows)
     assert [r for r in rows if r["role"] == "assistant"].count(assistant) == 1
+
+
+def test_agent_run_longer_than_the_api_timeout_ends_itself_before_hermes_cuts_it(tmp_path):
+    """Hermes' stale-call watchdog aborts a model call after the API timeout whatever the heartbeat says, and
+    a retried agent turn would repeat Bash and Edit. The provider ends its own run a little earlier, keeps
+    the rows of what ran and answers with a notice: one claude call, no retry."""
+    capture = Path(__file__).resolve().parents[3] / "plugins/model_providers/fixtures/claude_cli_agent_stream.jsonl"
+    fake = ClaudeFake(tmp_path, [{"stream": str(capture), "line_delay": 0.3}, {}])
+    nh = make_home(tmp_path, {"provider": "claude-cli", "default": PINNED},
+                   env_file={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)},
+                   extra_config={"claude_cli": {"base_url": "http://127.0.0.1:9", "execution": "claude"}})
+    result = run_chat(nh, "Run the checks.", env={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command),
+                                                  "HERMES_API_TIMEOUT": "6"}, args=("--toolsets", "terminal,file"))
+    assert result.returncode == 0, result.describe()
+    assert len(fake.calls()) == 1, result.describe()
+    assert "Claude Code stopped before it finished" in result.stdout, result.describe()
+    rows = messages(nh, latest_session(nh))
+    assert any(r["role"] == "tool" for r in rows), rows

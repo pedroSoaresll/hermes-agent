@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import dataclasses
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -20,7 +21,7 @@ from agent import executed_rows
 from hermes_constants import get_hermes_home
 
 from . import agent_mode, process, session_store, transcript
-from .errors import ClaudeCLIBusyError, ClaudeCLIError
+from .errors import ClaudeCLIBusyError, ClaudeCLIError, ClaudeCLIInterruptedError
 from .settings import ClaudeCLISettings, load_settings, tier_model_id
 from .wire import BUSY_LINE, RESIDUAL_TOOLS, Reply, build_agent_request, build_request, extract_tool_calls, parse_reply
 
@@ -142,7 +143,7 @@ class ClaudeCLIClient:
         busy = False
         if session_id:
             try:
-                return self._create_agent(messages or [], offered, session_id, interrupted, stream)
+                return self._create_agent(messages or [], offered, session_id, interrupted, stream, timeout)
             except _ExecutionSlotsBusy:
                 busy = True  # spec section 6: file a card instead of waiting for a slot
         system, stdin = build_request(messages or [], offered)
@@ -177,14 +178,15 @@ class ClaudeCLIClient:
         return get_session_env("HERMES_SESSION_ID").strip()
 
     def _create_agent(self, messages: list[dict[str, Any]], offered: Any, session_id: str,
-                      interrupted: threading.Event, stream: bool) -> Any:
+                      interrupted: threading.Event, stream: bool, timeout: Any) -> Any:
         tier_model = tier_model_id(self.settings)
         with self._lock:
             self._running.add(interrupted)
             self.is_closed = False
         started, spawned, reply, calls, outcome = time.monotonic(), [], None, [], "error"
         try:
-            reply, rows, text = self._run_agent(messages, offered, session_id, interrupted, spawned)
+            reply, rows, text = self._run_agent(
+                messages, offered, session_id, interrupted, spawned, _seconds(timeout, math.inf))
             calls, content = extract_tool_calls(text) if offered else ([], text)
             if dropped := [c for c in calls if c.function.name not in RESIDUAL_TOOLS]:
                 logger.warning("claude-cli agent reply named tools Hermes does not run for it: %s",
@@ -203,8 +205,12 @@ class ClaudeCLIClient:
         return completion_to_stream_chunks(completion) if stream else completion
 
     def _run_agent(self, messages: list[dict[str, Any]], offered: Any, session_id: str,
-                   interrupted: threading.Event, spawned: list[float]) -> tuple[Reply, list[dict[str, Any]], str]:
+                   interrupted: threading.Event, spawned: list[float],
+                   api_timeout: float) -> tuple[Reply, list[dict[str, Any]], str]:
         settings = self.settings
+        # Hermes aborts a model call after its API timeout, heartbeat or not, and retries it: end the run
+        # a little earlier ourselves so the rows of what ran survive.
+        hard_cap = settings.hard_cap_seconds if math.isinf(api_timeout) else min(settings.hard_cap_seconds, api_timeout * 0.9)
         process.require_not_halted(settings.halt_files)
         stack = contextlib.ExitStack()
         try:
@@ -249,20 +255,27 @@ class ClaudeCLIClient:
                         in_flight.discard(event.call_id)
                 beat("claude-cli: working")
 
-            with tempfile.TemporaryDirectory(prefix="claude-cli-", ignore_cleanup_errors=True) as directory:
-                process.require_not_halted(settings.halt_files)
-                session_store.mark(home, run_uuid, False)  # a death from here on leaves the session unclean
-                spawned.append(time.monotonic())
-                done = process.run(
-                    argv, stdin=request.stdin, env=env, cwd=dirs.work, scratch=Path(directory),
-                    timeout=settings.hard_cap_seconds, interrupted=interrupted, on_line=on_line,
-                    inactivity=settings.inactivity_seconds, hard_cap=settings.hard_cap_seconds,
-                    alive=lambda: bool(in_flight), halt_files=settings.halt_files)
-            process.require_not_halted(settings.halt_files)  # a halt during the call: its reply is not used
-            reply = parse_reply(done.stdout, done.returncode, done.stderr, settings.allowed_model)
-            results = [e for e in events if isinstance(e, transcript.Result)]
-            for result in results:
-                transcript.check_models(result.model_usage, settings.allowed_model)
+            try:
+                with tempfile.TemporaryDirectory(prefix="claude-cli-", ignore_cleanup_errors=True) as directory:
+                    process.require_not_halted(settings.halt_files)
+                    session_store.mark(home, run_uuid, False)  # a death from here on leaves the session unclean
+                    spawned.append(time.monotonic())
+                    done = process.run(
+                        argv, stdin=request.stdin, env=env, cwd=dirs.work, scratch=Path(directory),
+                        timeout=hard_cap + 1, interrupted=interrupted, on_line=on_line,
+                        inactivity=settings.inactivity_seconds, hard_cap=hard_cap,
+                        alive=lambda: bool(in_flight), halt_files=settings.halt_files)
+                process.require_not_halted(settings.halt_files)  # a halt during the call: its reply is not used
+                reply = parse_reply(done.stdout, done.returncode, done.stderr, settings.allowed_model)
+                results = [e for e in events if isinstance(e, transcript.Result)]
+                for result in results:
+                    transcript.check_models(result.model_usage, settings.allowed_model)
+            except ClaudeCLIInterruptedError:
+                raise
+            except ClaudeCLIError as exc:
+                if not any(isinstance(e, transcript.ToolStarted) for e in events):
+                    raise  # nothing ran: Hermes' retry is safe
+                return self._stopped(exc, events)
             usage = transcript.sum_usage(results)
             text = (results[-1].text if results else "") or "".join(
                 e.text for e in events if isinstance(e, transcript.Text))
@@ -272,6 +285,19 @@ class ClaudeCLIClient:
             session_store.mark(home, run_uuid, True, count=request.count,
                                prefix_digest=session_store.digest(request.prefix))
             return reply, transcript.to_rows(events), text
+
+    @staticmethod
+    def _stopped(error: ClaudeCLIError, events: list[Any]) -> tuple[Reply, list[dict[str, Any]], str]:
+        """A run that ended badly after tools had run. Raising would make Hermes retry on a fresh
+        session that never saw those calls, and Bash and Edit would run twice. The rows and a notice
+        are the answer instead; the session stays unclean, so the next call starts fresh and seeded."""
+        rows = transcript.to_rows(events)
+        ran = len(rows) - 1 if rows else 0
+        logger.warning("claude-cli agent run stopped after %d tool call(s): %s", ran, error)
+        text = (f"[Claude Code stopped before it finished: {error}. {ran} tool call(s) ran before that and are "
+                "recorded above; nothing was rolled back. Check their effects before repeating any of them.]")
+        return Reply(text=text, reasoning="", truncated=False, input_tokens=0, cache_read_tokens=0,
+                     cache_write_tokens=0, output_tokens=0), rows, text
 
     def _log(self, outcome: str, started: float, spawned: list[float], reply: Reply | None, calls: int) -> None:
         now = time.monotonic()

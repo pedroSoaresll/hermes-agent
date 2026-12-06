@@ -98,9 +98,18 @@ def _assistant(blocks: list[dict[str, Any]], tag: str) -> None:
 
 
 def _replay_stream(turn: dict[str, Any]) -> int:
-    """Agent mode: print a recorded stream-json capture line by line, as ``claude`` would."""
-    for line in Path(turn["stream"]).read_text(encoding="utf-8").splitlines():
+    """Agent mode: print a recorded stream-json capture line by line, as ``claude`` would.
+    ``pause_after_lines`` lines in, go silent for ``pause_after_first`` seconds; ``child_after_first`` starts
+    a sleeping child at that point (a tool's process), where ``grandchild`` starts one before any output
+    (an MCP server)."""
+    pause_at = int(turn.get("pause_after_lines", 1))
+    for number, line in enumerate(Path(turn["stream"]).read_text(encoding="utf-8").splitlines(), start=1):
         print(line, flush=True)
+        if number == pause_at:
+            if turn.get("child_after_first"):
+                time.sleep(0.4)  # health: allow HX013 -- the tool starts after the reader has seen the first line
+                subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+            time.sleep(float(turn.get("pause_after_first", 0)))  # health: allow HX013 -- the scripted silence is the test
         time.sleep(float(turn.get("line_delay", 0)))  # health: allow HX013 -- pacing the replay is the point
     return int(turn.get("exit", 0))
 
