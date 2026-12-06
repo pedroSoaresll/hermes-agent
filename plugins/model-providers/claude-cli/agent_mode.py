@@ -1,0 +1,140 @@
+"""Agent mode (``claude_cli.execution: claude``): Claude Code runs the tools itself.
+
+This module owns what the chat path never needed: a persistent per-profile ``cc-home`` (the session
+store ``--resume`` reads), a per-call regenerated ``settings.json`` (the PreToolUse halt hook),
+``mcp.json`` (the bridge servers, each with an explicit env) and the system-prompt addendum, and the
+argv and environment that go with them. Nothing here is reachable while ``execution`` is ``hermes``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from hermes_constants import get_hermes_home
+
+from .settings import ClaudeCLISettings, tier_model_id
+
+# Parent variables copied through by name: paths and profile names only, never a token.
+_PATH_ENV = ("GH_CONFIG_DIR", "AWS_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+             "AWS_DEFAULT_REGION", "AWS_REGION", "DOCKER_HOST", "DOCKER_CONFIG")
+_NO_KUBE = "/dev/null"
+# Not instructions: ``--resume`` needs the session store, so it is the one thing a wipe keeps.
+_KEEP_IN_CONFIG_DIR = frozenset({"projects"})
+
+
+@dataclass(frozen=True)
+class RunDirs:
+    home: Path
+    work: Path
+    settings: Path
+    mcp: Path
+    append: Path
+
+
+def _remove(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _wipe_instructions(home: Path, work: Path) -> None:
+    """G8/G15: a file planted in either directory by an earlier session must not steer this one."""
+    for directory in (home, work):
+        for name in ("CLAUDE.md", "CLAUDE.local.md"):
+            _remove(directory / name)
+    _remove(work / ".claude")
+    config = home / ".claude"
+    if config.is_dir() and not config.is_symlink():
+        for entry in config.iterdir():
+            if entry.name not in _KEEP_IN_CONFIG_DIR:
+                _remove(entry)
+    else:
+        _remove(config)
+
+
+def _write(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o600)
+
+
+def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mcp_servers: Mapping[str, Any],
+                 agents: Path | None, append_text: str, hook: Path | str, *, hermes_session_id: str = "",
+                 hermes_home: Path | None = None, allowed_tools: Iterable[str] = ()) -> RunDirs:
+    """Create and refresh the run directories. Safe to call on every spawn: the generated files are
+    rewritten and every instruction file is removed, so a tampered copy never survives a call.
+    ``agents`` is only validated here; it is passed on the command line."""
+    home = profile_root / "cc-home"
+    work = workdir if workdir is not None else profile_root / "cc-work" / session_uuid
+    run = home / "run"
+    for path in (home, work, run, home / "tmp"):
+        path.mkdir(parents=True, exist_ok=True)
+    _wipe_instructions(home, work)
+    if agents is not None and not Path(agents).is_file():
+        raise FileNotFoundError(f"claude-cli agents file {agents} does not exist")
+
+    settings = {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": str(hook)}]}]}}
+    identity = {
+        "HERMES_HOME": str(hermes_home if hermes_home is not None else get_hermes_home()),
+        "HERMES_SESSION_ID": hermes_session_id,
+        "HERMES_MCP_RUN_ID": session_uuid,  # stable across the fresh session that follows a SIGKILL
+        "HERMES_MCP_ALLOWED_TOOLS": ",".join(allowed_tools),
+    }
+    servers = {}
+    for name, spec in mcp_servers.items():
+        entry = dict(spec)
+        # Explicit, never the parent env (F13): the identity keys come last so a server cannot override them.
+        entry["env"] = {**(spec.get("env") or {}), **identity}
+        servers[name] = entry
+    dirs = RunDirs(home=home, work=work, settings=run / "settings.json", mcp=run / "mcp.json",
+                   append=run / "append-system-prompt.txt")
+    _write(dirs.settings, json.dumps(settings, indent=2))
+    _write(dirs.mcp, json.dumps({"mcpServers": servers}, indent=2))
+    _write(dirs.append, append_text)
+    return dirs
+
+
+def build_agent_argv(command: str, model: str, dirs: RunDirs, session_uuid: str, resume: bool,
+                     agents: Path | None, bare: bool) -> list[str]:
+    """No ``--tools "" ``, no ``--no-session-persistence``: Claude Code has its own tools and its own
+    session. Caller-supplied argv does not exist here (F2). ``bare`` is False in production: ``--bare``
+    skips settings hooks, which would drop the halt hook (spike A-S2, F4)."""
+    argv = [command, "-p"]
+    if bare:
+        argv.append("--bare")
+    argv += [
+        "--dangerously-skip-permissions", "--model", model,
+        "--setting-sources", "project", "--settings", str(dirs.settings),
+        "--strict-mcp-config", "--mcp-config", str(dirs.mcp),
+        "--append-system-prompt-file", str(dirs.append),
+    ]
+    if agents is not None:
+        argv += ["--agents", str(agents)]
+    argv += ["--resume" if resume else "--session-id", session_uuid]
+    argv += ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+    return argv
+
+
+def build_agent_env(settings: ClaudeCLISettings, dirs: RunDirs, profile: str) -> dict[str, str]:
+    from .client import _MODEL_ENV, build_env
+
+    env = build_env(settings, dirs.home, dirs.home / "tmp")
+    # Compaction is Claude's own in agent mode: Hermes cannot compress while a call is running.
+    for name in ("DISABLE_COMPACT", "DISABLE_AUTO_COMPACT"):
+        env.pop(name, None)
+    env.update(dict.fromkeys(_MODEL_ENV, tier_model_id(settings)))
+    env.update({name: os.environ[name] for name in _PATH_ENV if name in os.environ})
+    if profile == "sre-ops":
+        if kube := os.environ.get("KUBECONFIG"):
+            env["KUBECONFIG"] = kube
+        else:
+            env["KUBECONFIG"] = _NO_KUBE
+    else:
+        env["KUBECONFIG"] = _NO_KUBE
+    return env
