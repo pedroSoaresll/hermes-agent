@@ -3,14 +3,20 @@ tools itself. Plan 2026-12-06 Tasks 16 and 18. The ``claude`` binary is always t
 
 from __future__ import annotations
 
+import fcntl
 import importlib
 import json
+import os
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
+import hermes_yaml as yaml
+from hermes_constants import get_hermes_home
 from providers import get_provider_profile
-from tests.fakes.providers.fake_claude_cli import PINNED
+from tests.fakes.providers.fake_claude_cli import PINNED, ClaudeFake
 
 pytestmark = [pytest.mark.platforms("posix"), pytest.mark.live_system_guard_bypass]
 
@@ -167,3 +173,248 @@ def test_allowed_model_sonnet_moves_argv_and_pins(tmp_path):
     env = _module("agent_mode").build_agent_env(_settings(allowed_model="sonnet"), dirs, "reviewer")
     for name in PINS:
         assert env[name] == SONNET, name
+
+
+# ── Sessions, the watchdog and the client path (plan Task 18) ──────────────────
+
+FIXTURE = Path(__file__).parent / "fixtures" / "claude_cli_agent_stream.jsonl"
+TOOLS = [{"type": "function", "function": {"name": "memory", "description": "Remember", "parameters": {"type": "object"}}},
+         {"type": "function", "function": {"name": "terminal", "description": "Shell", "parameters": {"type": "object"}}}]
+
+
+@pytest.fixture
+def fake(tmp_path, monkeypatch):
+    fake = ClaudeFake(tmp_path)
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_COMMAND", str(fake.command))
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess-1")
+    return fake
+
+
+def _configure(**claude_cli) -> None:
+    config = {"model": {"provider": "claude-cli", "default": PINNED},
+              "claude_cli": {"base_url": BASE_URL, "execution": "claude", **claude_cli}}
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+
+
+def _client(fake):
+    return get_provider_profile("claude-cli").create_client(
+        api_key="claude-cli", base_url="process://claude-cli", command=str(fake.command), args=[])
+
+
+def _ask(client, messages=None, **kwargs):
+    kwargs.setdefault("tools", TOOLS)
+    return client.chat.completions.create(
+        model=PINNED, messages=messages or [{"role": "user", "content": "hi"}], **kwargs)
+
+
+def _flag(call, name):
+    return call["argv"][call["argv"].index(name) + 1]
+
+
+def _stdin(call) -> str:
+    content = json.loads(call["stdin"])["message"]["content"]
+    return "\n".join(block["text"] for block in content if block["type"] == "text")
+
+
+def _stream_turn(tmp_path, **extra):
+    return {"stream": str(FIXTURE), **extra}
+
+
+def test_session_uuid_stable_and_distinct():
+    store = _module("session_store")
+    assert store.session_uuid("a") == store.session_uuid("a") != store.session_uuid("b")
+    assert len(store.session_uuid("a")) == 36
+
+
+def test_resume_only_after_clean(tmp_path):
+    store = _module("session_store")
+    assert store.should_resume(tmp_path, "u", compressed=False) is False  # never ran
+    store.mark(tmp_path, "u", clean=False)
+    assert store.should_resume(tmp_path, "u", compressed=False) is False  # a run that never finished
+    store.mark(tmp_path, "u", clean=True)
+    assert store.should_resume(tmp_path, "u", compressed=False) is True
+    assert store.should_resume(tmp_path, "u", compressed=True) is False  # Hermes compressed since
+    assert store.should_resume(tmp_path, "other", compressed=False) is False
+    store.mark(tmp_path, "u", clean=False)  # the next run died
+    assert store.should_resume(tmp_path, "u", compressed=False) is False
+
+
+def _history(extra=()):
+    return [{"role": "system", "content": "SOUL"}, {"role": "user", "content": "first question"}, *extra]
+
+
+def _answered(text):
+    return [{"role": "assistant", "content": text,
+             "tool_calls": [{"id": "toolu_x", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "toolu_x", "name": "Bash", "content": "TOOL-OUT", "executed_by": "claude-cli"},
+            {"role": "assistant", "content": "ANSWER-ONE"}]
+
+
+def test_a_clean_session_is_resumed_with_only_the_new_messages(fake):
+    _configure()
+    client = _client(fake)
+    _ask(client, _history())
+    follow_up = [*_history(), *_answered(""), {"role": "user", "content": "second question"}]
+    _ask(client, follow_up)
+    first, second = fake.calls()
+    assert "--session-id" in first["argv"] and "--resume" not in first["argv"]
+    assert _flag(second, "--resume") == _flag(first, "--session-id") and "--session-id" not in second["argv"]
+    assert "second question" in _stdin(second) and "first question" not in _stdin(second)
+    assert "--tools" not in first["argv"] and "--system-prompt-file" not in first["argv"]
+    assert "SOUL" in first["system"]
+
+
+def test_fresh_after_kill_seeded_with_text_transcript(fake):
+    _configure(hard_cap_seconds=0.6, inactivity_seconds=60)
+    fake.script([{"sleep": 5}, {}])
+    client = _client(fake)
+    with pytest.raises(RuntimeError, match="hard cap"):
+        _ask(client, _history())
+    follow_up = [*_history(), *_answered(""), {"role": "user", "content": "second question"}]
+    _configure()
+    _ask(_client(fake), follow_up)
+    killed, fresh = fake.calls()
+    assert "--resume" not in fresh["argv"]
+    assert _flag(fresh, "--session-id") == _flag(killed, "--session-id")  # same id: the MCP run id stays stable
+    seed = _stdin(fresh)
+    assert "first question" in seed and "second question" in seed and "TOOL-OUT" in seed
+    assert "hermes_tool_call" not in seed and "toolu_x" not in seed.replace("call toolu_x", "")
+
+
+def test_a_compressed_history_starts_a_fresh_session(fake):
+    _configure()
+    client = _client(fake)
+    _ask(client, _history())
+    compressed = [{"role": "system", "content": "SOUL"}, {"role": "user", "content": "[summary of earlier work]"},
+                  {"role": "user", "content": "second question"}]
+    _ask(client, compressed)
+    _first, second = fake.calls()
+    assert "--resume" not in second["argv"] and "summary of earlier work" in _stdin(second)
+
+
+def test_watchdog_spares_live_child(fake):
+    _configure(inactivity_seconds=0.5, hard_cap_seconds=60)
+    fake.script([{"sleep": 2, "grandchild": True, "text": "SURVIVED"}])
+    assert _ask(_client(fake)).choices[0].message.content == "SURVIVED"
+
+
+def test_watchdog_kills_silent_without_child(fake):
+    _configure(inactivity_seconds=0.5, hard_cap_seconds=60)
+    fake.script([{"sleep": 6}])
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="silent"):
+        _ask(_client(fake))
+    assert time.monotonic() - started < 5
+
+
+def test_watchdog_hard_cap_kills(fake):
+    _configure(inactivity_seconds=60, hard_cap_seconds=0.8)
+    fake.script([{"sleep": 6, "grandchild": True}])
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="hard cap"):
+        _ask(_client(fake))
+    assert time.monotonic() - started < 5
+
+
+def test_halt_marker_mid_run_kills_within_2s(fake):
+    _configure(inactivity_seconds=60, hard_cap_seconds=60)
+    fake.script([{"sleep": 8, "grandchild": True}])
+    marker = get_hermes_home() / "claude-cli.halt"
+    outcome: list[object] = []
+
+    def run():
+        try:
+            _ask(_client(fake))
+        except RuntimeError as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not fake.calls() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    marker.touch()  # the operator's act: nothing in the provider creates or removes it
+    raised = time.monotonic()
+    before = marker.stat().st_mtime_ns
+    thread.join(timeout=10)
+    assert outcome and "halt" in str(outcome[0])
+    assert time.monotonic() - raised < 3
+    assert marker.exists() and marker.stat().st_mtime_ns == before
+    pid = fake.calls()[0]["pid"]
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_exec_full_falls_back_to_chat_argv(fake):
+    _configure(exec_pool=2)
+    slots = get_hermes_home() / "claude-cli" / "slots"
+    slots.mkdir(parents=True)
+    held = [open(slots / f"exec-{i}.lock", "w", encoding="utf-8") for i in range(2)]
+    try:
+        for handle in held:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        started = time.monotonic()
+        completion = _ask(_client(fake))
+        assert time.monotonic() - started < 10  # no 120 s queue
+    finally:
+        for handle in held:
+            handle.close()
+    (call,) = fake.calls()
+    assert _flag(call, "--tools") == "" and "--no-session-persistence" in call["argv"]
+    assert "--settings" not in call["argv"] and "file a cc-exec card" in call["system"]
+    assert completion.choices[0].message.content == "FAKE-DEFAULT"
+
+
+def test_without_a_bound_session_or_tools_the_call_stays_in_chat_mode(fake, monkeypatch):
+    _configure()
+    _ask(_client(fake), tools=None)  # a title or compression call offers no tools
+    monkeypatch.delenv("HERMES_SESSION_ID")
+    _ask(_client(fake))
+    for call in fake.calls():
+        assert _flag(call, "--tools") == "" and "--settings" not in call["argv"]
+
+
+def test_agent_mode_e2e_fake_claude(fake, tmp_path):
+    from agent import executed_rows
+    from tools.environments.base import set_activity_callback
+
+    _configure()
+    fake.script([_stream_turn(tmp_path)])
+    beats: list[str] = []
+    set_activity_callback(beats.append)
+    try:
+        completion = _ask(_client(fake))
+    finally:
+        set_activity_callback(None)
+    assert completion.choices[0].message.content.startswith("The workflow from step 5 finished")
+    assert completion.model == PINNED
+    assert {"claude-cli: Bash", "claude-cli: Edit", "claude-cli: mcp__hermes-tools__kanban_show"} <= set(beats)
+    rows = executed_rows.take("sess-1")
+    assistant, *tools = rows
+    assert len(assistant["tool_calls"]) == len(tools) == 9  # ten calls, the sub-agent's own one is nested
+    assert all(t["executed_by"] == "claude-cli" for t in tools)
+    assert executed_rows.take("sess-1") == []  # taken once
+    usage = completion.usage
+    assert usage.prompt_tokens > 0 and usage.completion_tokens > 0
+
+
+def test_every_model_in_every_result_is_checked(fake, tmp_path):
+    lines = FIXTURE.read_text(encoding="utf-8").splitlines()
+    mixed = [line.replace('"modelUsage": {"claude-haiku-5.5-bedrock"', '"modelUsage": {"claude-opus-5.5-bedrock"')
+             if '"duration_api_ms"' in line else line for line in lines]
+    assert mixed != lines
+    path = tmp_path / "mixed.jsonl"
+    path.write_text("\n".join(mixed) + "\n", encoding="utf-8")
+    _configure()
+    fake.script([{"stream": str(path)}])
+    with pytest.raises(RuntimeError, match="model other than haiku"):
+        _ask(_client(fake))
+
+
+def test_sonnet_tier_accepts_sonnet_and_rejects_haiku_usage(fake, tmp_path):
+    _configure(allowed_model="sonnet")
+    fake.script([{"text": "OK", "models": [SONNET]}, {"text": "NO", "models": [PINNED]}])
+    assert _ask(_client(fake)).choices[0].message.content == "OK"
+    with pytest.raises(RuntimeError, match="model other than sonnet"):
+        _ask(_client(fake))
+    assert _flag(fake.calls()[0], "--model") == SONNET

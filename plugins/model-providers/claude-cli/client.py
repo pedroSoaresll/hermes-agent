@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import logging
 import os
 import tempfile
@@ -14,11 +16,13 @@ from typing import Any
 
 from agent.acp_openai_bridge import completion_to_stream_chunks
 from hermes_cli.auth import resolve_external_process_provider_credentials
+from agent import executed_rows
 from hermes_constants import get_hermes_home
 
-from . import process
-from .settings import ClaudeCLISettings, load_settings
-from .wire import Reply, build_request, extract_tool_calls, parse_reply
+from . import agent_mode, process, session_store, transcript
+from .errors import ClaudeCLIBusyError, ClaudeCLIError
+from .settings import ClaudeCLISettings, load_settings, tier_model_id
+from .wire import BUSY_LINE, RESIDUAL_TOOLS, Reply, build_agent_request, build_request, extract_tool_calls, parse_reply
 
 # One line per call, no prompt or reply text: the rollout gates are read from it.
 logger = logging.getLogger("hermes.claude_cli")
@@ -87,6 +91,20 @@ def _completion(reply: Reply, model: str, tool_calls: list[Any], content: str) -
         choices=[SimpleNamespace(message=message, finish_reason=finish)], usage=usage, model=model)
 
 
+class _ExecutionSlotsBusy(ClaudeCLIError):
+    """Internal: no exec slot is free, so this turn runs in chat mode."""
+
+
+def _activity_callback():
+    """Hermes' per-thread activity heartbeat, so a long run never looks idle to the gateway."""
+    with contextlib.suppress(Exception):
+        from tools.environments.base import get_activity_callback
+
+        if callback := get_activity_callback():
+            return callback
+    return lambda _text: None
+
+
 class ClaudeCLIClient:
     # Already a complete chat-completions client: never wrap it in a wire adapter.
     HERMES_SKIP_TRANSPORT_WRAP = True
@@ -119,8 +137,17 @@ class ClaudeCLIClient:
                 stream: bool = False, interrupted: threading.Event | None = None, **_: Any) -> Any:
         # ``model`` is deliberately unused: the wire model is the configured haiku pin.
         offered = None if tool_choice == "none" else tools
-        system, stdin = build_request(messages or [], offered)
         interrupted = interrupted or threading.Event()
+        session_id = self._agent_session(offered)
+        busy = False
+        if session_id:
+            try:
+                return self._create_agent(messages or [], offered, session_id, interrupted, stream)
+            except _ExecutionSlotsBusy:
+                busy = True  # spec section 6: file a card instead of waiting for a slot
+        system, stdin = build_request(messages or [], offered)
+        if busy:
+            system += "\n\n" + BUSY_LINE
         with self._lock:
             self._running.add(interrupted)
             self.is_closed = False
@@ -139,6 +166,112 @@ class ClaudeCLIClient:
             self._log(outcome, started, spawned, reply, len(calls))
         completion = _completion(reply, self.settings.model, calls, content)
         return completion_to_stream_chunks(completion) if stream else completion
+
+    def _agent_session(self, offered: Any) -> str:
+        """The Hermes session id when this call runs in agent mode, else "". Only the agent loop gets
+        it: it offers tools and runs inside a session. Titles, compression and the goal judge do not."""
+        if self.settings.execution != "claude" or not offered:
+            return ""
+        from gateway.session_context import get_session_env
+
+        return get_session_env("HERMES_SESSION_ID").strip()
+
+    def _create_agent(self, messages: list[dict[str, Any]], offered: Any, session_id: str,
+                      interrupted: threading.Event, stream: bool) -> Any:
+        settings, tier_model = self.settings, tier_model_id(self.settings)
+        with self._lock:
+            self._running.add(interrupted)
+            self.is_closed = False
+        started, spawned, reply, calls, outcome = time.monotonic(), [], None, [], "error"
+        try:
+            reply, rows, text = self._run_agent(messages, offered, session_id, interrupted, spawned)
+            calls, content = extract_tool_calls(text) if offered else ([], text)
+            if dropped := [c for c in calls if c.function.name not in RESIDUAL_TOOLS]:
+                logger.warning("claude-cli agent reply named tools Hermes does not run for it: %s",
+                               ", ".join(c.function.name for c in dropped))
+                calls = [c for c in calls if c.function.name in RESIDUAL_TOOLS]
+            executed_rows.put(session_id, rows)
+            outcome = "ok"
+        except Exception as exc:
+            outcome = type(exc).__name__
+            raise
+        finally:
+            with self._lock:
+                self._running.discard(interrupted)
+            self._log(outcome, started, spawned, reply, len(calls))
+        completion = _completion(reply, tier_model, calls, content)
+        return completion_to_stream_chunks(completion) if stream else completion
+
+    def _run_agent(self, messages: list[dict[str, Any]], offered: Any, session_id: str,
+                   interrupted: threading.Event, spawned: list[float]) -> tuple[Reply, list[dict[str, Any]], str]:
+        settings = self.settings
+        process.require_not_halted(settings.halt_files)
+        stack = contextlib.ExitStack()
+        try:
+            # Zero wait: a full exec pool means "file a card", not a 120 s queue.
+            stack.enter_context(process.slot(settings.slot_dir, settings.exec_pool, 0.0, interrupted, pool="exec"))
+        except ClaudeCLIBusyError as exc:
+            raise _ExecutionSlotsBusy(str(exc)) from exc
+        with stack:
+            profile_root = get_hermes_home()
+            run_uuid = session_store.session_uuid(session_id)
+            home = profile_root / "cc-home"
+            record = session_store.last_record(home, run_uuid)
+            probe = build_agent_request(messages, None, resume=False)
+            # Compressed or edited history: what Claude holds no longer matches what Hermes sends.
+            compressed = not (record and len(probe.prefix) >= record.get("count", 0)
+                              and session_store.digest(probe.prefix[:record.get("count", 0)]) == record.get("digest"))
+            resume = session_store.should_resume(home, run_uuid, compressed) and \
+                session_store.session_exists(home, run_uuid)
+            request = build_agent_request(messages, offered, resume=resume)
+            if not resume:
+                session_store.discard(home, run_uuid)
+            agents = settings.slot_dir.parent / "agents" / f"{self._home}.json"
+            agents = agents if agents.is_file() else None
+            dirs = agent_mode.prepare_dirs(
+                profile_root, run_uuid, None, settings.mcp_servers or agent_mode.default_mcp_servers(), agents,
+                request.system, settings.halt_hook, hermes_session_id=session_id,
+                allowed_tools=settings.mcp_allowed_tools)
+            model = tier_model_id(settings)
+            argv = agent_mode.build_agent_argv(self._command, model, dirs, run_uuid, resume, agents, bare=False)
+            env = agent_mode.build_agent_env(settings, dirs, self._home)
+
+            translator, events, in_flight = transcript.Translator(), [], set()
+            beat = _activity_callback()
+
+            def on_line(line: str) -> None:
+                for event in translator.feed(line):
+                    events.append(event)
+                    if isinstance(event, transcript.ToolStarted):
+                        in_flight.add(event.call_id)
+                        beat(f"claude-cli: {event.name}")
+                    elif isinstance(event, transcript.ToolFinished):
+                        in_flight.discard(event.call_id)
+                beat("claude-cli: working")
+
+            with tempfile.TemporaryDirectory(prefix="claude-cli-", ignore_cleanup_errors=True) as directory:
+                process.require_not_halted(settings.halt_files)
+                session_store.mark(home, run_uuid, False)  # a death from here on leaves the session unclean
+                spawned.append(time.monotonic())
+                done = process.run(
+                    argv, stdin=request.stdin, env=env, cwd=dirs.work, scratch=Path(directory),
+                    timeout=settings.hard_cap_seconds, interrupted=interrupted, on_line=on_line,
+                    inactivity=settings.inactivity_seconds, hard_cap=settings.hard_cap_seconds,
+                    alive=lambda: bool(in_flight), halt_files=settings.halt_files)
+            process.require_not_halted(settings.halt_files)  # a halt during the call: its reply is not used
+            reply = parse_reply(done.stdout, done.returncode, done.stderr, settings.allowed_model)
+            results = [e for e in events if isinstance(e, transcript.Result)]
+            for result in results:
+                transcript.check_models(result.model_usage, settings.allowed_model)
+            usage = transcript.sum_usage(results)
+            text = (results[-1].text if results else "") or "".join(
+                e.text for e in events if isinstance(e, transcript.Text))
+            reply = dataclasses.replace(
+                reply, text=text, input_tokens=usage["input_tokens"], cache_read_tokens=usage["cache_read_input_tokens"],
+                cache_write_tokens=usage["cache_creation_input_tokens"], output_tokens=usage["output_tokens"])
+            session_store.mark(home, run_uuid, True, count=request.count,
+                               prefix_digest=session_store.digest(request.prefix))
+            return reply, transcript.to_rows(events), text
 
     def _log(self, outcome: str, started: float, spawned: list[float], reply: Reply | None, calls: int) -> None:
         now = time.monotonic()

@@ -17,7 +17,7 @@ from typing import Any
 from agent.acp_openai_bridge import build_openai_tool_call, tool_specs_from_openai_tools
 
 from .errors import ClaudeCLIAPIError, ClaudeCLIError, ClaudeCLIModelError, ClaudeCLIToolCallError
-from .settings import is_haiku
+from .settings import model_allowed
 
 TOOL_TAG = f"hermes_tool_call_{secrets.token_hex(4)}"
 _OPEN, _CLOSE = f"<{TOOL_TAG}>", f"</{TOOL_TAG}>"
@@ -94,7 +94,7 @@ def _history_call(call: Any, names: dict[str, str]) -> str:
     return _OPEN + json.dumps({"id": call_id, "name": name, "arguments": arguments}, ensure_ascii=False) + _CLOSE
 
 
-def _message_blocks(message: dict[str, Any], names: dict[str, str]) -> list[dict[str, Any]]:
+def _message_blocks(message: dict[str, Any], names: dict[str, str], tool_json: bool = True) -> list[dict[str, Any]]:
     role = str(message.get("role") or "user")
     text, images = _split_content(message.get("content"))
     if role == "tool":
@@ -102,7 +102,7 @@ def _message_blocks(message: dict[str, Any], names: dict[str, str]) -> list[dict
         label = f"Tool result (call {call_id}, {names.get(call_id) or message.get('name') or 'tool'})"
     else:
         label = _LABELS.get(role, "Context")
-        calls = [_history_call(call, names) for call in message.get("tool_calls") or []]
+        calls = [_history_call(call, names) for call in message.get("tool_calls") or []] if tool_json else []
         text = "\n".join(part for part in (text, *calls) if part)
         if not text and not images:
             return []
@@ -123,6 +123,49 @@ def build_request(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | 
         blocks.extend(_message_blocks(message, names))
     line = json.dumps({"type": "user", "message": {"role": "user", "content": blocks}}, ensure_ascii=False)
     return "\n\n".join(system), line + "\n"
+
+
+# ── Agent-mode request ─────────────────────────────────────────────────────────
+
+# What Hermes still runs in agent mode (spec section 3, Q3): everything else is Claude Code's own.
+RESIDUAL_TOOLS = ("memory", "clarify", "session_search", "send_message")
+BUSY_LINE = "Execution slots are busy: file a cc-exec card (kanban_create) for any work that needs a shell or files."
+_AGENT_PREAMBLE = (
+    "You are the language model behind the Hermes agent, running as Claude Code with its own tools "
+    "(shell, files, web, git). Do the work yourself with them and report what you did. The user turn "
+    "carries the conversation so far, one labelled block per message; reply with the next Assistant "
+    "message only, without a label. Never claim an action happened unless a tool result shows it."
+)
+
+
+@dataclass(frozen=True)
+class AgentRequest:
+    system: str
+    stdin: str
+    count: int  # non-system messages this call carried or already had in its session
+    prefix: list[dict[str, Any]]  # those messages, for the next call's compression check
+
+
+def build_agent_request(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, *,
+                        resume: bool) -> AgentRequest:
+    """``--append-system-prompt-file`` text and the stdin line. A fresh session gets the whole
+    transcript as text (no tool-call JSON: Claude Code never made those calls); a resumed one only
+    what follows its own last reply, since the rest is already in its session."""
+    system = [_AGENT_PREAMBLE]
+    rest = [m for m in messages if isinstance(m, dict)]
+    while rest and rest[0].get("role") in ("system", "developer"):
+        system.append(_split_content(rest.pop(0).get("content"))[0])
+    if specs := tool_specs_from_openai_tools(tools, allowlist=RESIDUAL_TOOLS):
+        system.append(_TOOL_CONTRACT + "\n" + json.dumps(specs, ensure_ascii=False))
+    start = 0
+    if resume:
+        start = next((i + 1 for i in range(len(rest) - 1, -1, -1) if rest[i].get("role") == "assistant"), 0)
+    names: dict[str, str] = {}
+    blocks = [{"type": "text", "text": _HEADER}]
+    for message in rest[start:]:
+        blocks.extend(_message_blocks(message, names, tool_json=False))
+    line = json.dumps({"type": "user", "message": {"role": "user", "content": blocks}}, ensure_ascii=False)
+    return AgentRequest("\n\n".join(system), line + "\n", len(rest), rest)
 
 
 # ── Reply ──────────────────────────────────────────────────────────────────────
@@ -151,7 +194,8 @@ def _events(stdout: str) -> list[dict[str, Any]]:
     return events
 
 
-def _checked_result(events: list[dict[str, Any]], returncode: int, stderr: str) -> dict[str, Any]:
+def _checked_result(events: list[dict[str, Any]], returncode: int, stderr: str,
+                    tier: str = "haiku") -> dict[str, Any]:
     result = next((e for e in reversed(events) if e.get("type") == "result"), None)
     if result is None:
         raise ClaudeCLIError(f"claude CLI exited {returncode} without a result: {stderr.strip()[-2000:]}")
@@ -163,14 +207,14 @@ def _checked_result(events: list[dict[str, Any]], returncode: int, stderr: str) 
                                 status if isinstance(status, int) else None)
     if not result.get("num_turns"):
         raise ClaudeCLIError(f"claude CLI answered without calling the model: {said[:500]}")
-    if others := [m for m in result.get("modelUsage") or {} if not is_haiku(m)]:
-        raise ClaudeCLIModelError(f"claude CLI used a model other than haiku: {', '.join(others)}")
+    if others := [m for m in result.get("modelUsage") or {} if not model_allowed(m, tier)]:
+        raise ClaudeCLIModelError(f"claude CLI used a model other than {tier}: {', '.join(others)}")
     return result
 
 
-def parse_reply(stdout: str, returncode: int, stderr: str) -> Reply:
+def parse_reply(stdout: str, returncode: int, stderr: str, tier: str = "haiku") -> Reply:
     events = _events(stdout)
-    result = _checked_result(events, returncode, stderr)
+    result = _checked_result(events, returncode, stderr, tier)
     blocks = [block for e in events if e.get("type") == "assistant"
               for block in (e.get("message") or {}).get("content") or []]
     # Every assistant event counts: after a max-tokens continuation ``result`` holds only the last part.

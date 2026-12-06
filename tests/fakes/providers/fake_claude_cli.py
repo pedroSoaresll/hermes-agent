@@ -97,7 +97,17 @@ def _assistant(blocks: list[dict[str, Any]], tag: str) -> None:
         _emit({"type": "assistant", "message": {"role": "assistant", "content": [block]}})
 
 
+def _replay_stream(turn: dict[str, Any]) -> int:
+    """Agent mode: print a recorded stream-json capture line by line, as ``claude`` would."""
+    for line in Path(turn["stream"]).read_text(encoding="utf-8").splitlines():
+        print(line, flush=True)
+        time.sleep(float(turn.get("line_delay", 0)))  # health: allow HX013 -- pacing the replay is the point
+    return int(turn.get("exit", 0))
+
+
 def _replay(turn: dict[str, Any], tag: str) -> int:
+    if turn.get("stream"):
+        return _replay_stream(turn)
     _emit({"type": "system", "subtype": "init", "tools": []})
     parts = turn.get("parts") or [turn.get("text", "FAKE-DEFAULT")]
     if "thinking" in turn:
@@ -122,13 +132,17 @@ def _replay(turn: dict[str, Any], tag: str) -> int:
 def main(argv: list[str]) -> int:
     state = Path(argv[2])  # argv[1] is the launcher's --fake-state
     args = argv[3:]
-    system_file = _option(args, "--system-prompt-file")
+    system_file = _option(args, "--system-prompt-file") or _option(args, "--append-system-prompt-file")
     system = Path(system_file).read_text(encoding="utf-8") if system_file else ""
     stdin = sys.stdin.read()
     index = _register(state, {
         "argv": args, "env": dict(os.environ), "cwd": os.getcwd(), "pid": os.getpid(),
         "pgid": os.getpgrp(), "system": system, "stdin": stdin, "started": time.time(),
     })
+    if session := _option(args, "--session-id"):  # a real CLI stores the session where --resume finds it
+        store = Path(os.environ.get("CLAUDE_CONFIG_DIR", ".")) / "projects" / "fake"
+        store.mkdir(parents=True, exist_ok=True)
+        (store / f"{session}.jsonl").write_text("{}\n", encoding="utf-8")
     turns = json.loads((state / "turns.json").read_text(encoding="utf-8"))
     turn = turns[index] if index < len(turns) else {}
     if turn.get("grandchild"):

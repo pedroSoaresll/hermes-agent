@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import signal
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
@@ -18,6 +19,7 @@ from hermes_cli.process_identity import release_process_group_once_empty, spawn_
 from .errors import (
     ClaudeCLIBusyError, ClaudeCLIError, ClaudeCLIHaltedError, ClaudeCLIInterruptedError, ClaudeCLITimeoutError)
 
+logger = logging.getLogger("hermes.claude_cli")
 _POLL_SECONDS = 0.05
 _TERM_GRACE_SECONDS = 3.0
 _CHILD_OOM_SCORE_ADJ = 1000
@@ -107,28 +109,111 @@ class Finished:
     stderr: str
 
 
+def group_has_child(leader: int, proc_root: Path = Path("/proc")) -> bool:
+    """Whether the process group led by ``leader`` holds a live process other than the leader: a
+    silent ``docker build`` or ``tofu plan`` is a child, not a hang. Zombies do not count."""
+    try:
+        entries = [e for e in proc_root.iterdir() if e.name.isdigit()]
+    except OSError:
+        entries = None
+    if entries is not None:
+        for entry in entries:
+            if int(entry.name) == leader:
+                continue
+            with contextlib.suppress(OSError, ValueError, IndexError):
+                stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
+                state, _ppid, pgrp = stat[stat.rindex(")") + 2:].split()[:3]
+                if int(pgrp) == leader and state not in ("Z", "X"):
+                    return True
+        return False
+    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):  # no /proc (macOS)
+        listing = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True,
+                                 timeout=5, check=False).stdout
+        for row in listing.splitlines():
+            pid, pgid, state = row.split()[:3]
+            if int(pgid) == leader and int(pid) != leader and not state.startswith("Z"):
+                return True
+    return False
+
+
+class _Tail:
+    """New complete lines of a file another process is appending to."""
+
+    def __init__(self, path: Path) -> None:
+        self._path, self._offset, self._partial = path, 0, b""
+
+    def read(self, final: bool = False) -> list[str]:
+        try:
+            with open(self._path, "rb") as fh:
+                fh.seek(self._offset)
+                data = fh.read()
+        except OSError:
+            return []
+        self._offset += len(data)
+        *lines, self._partial = (self._partial + data).split(b"\n")
+        if final and self._partial:
+            lines.append(self._partial)
+            self._partial = b""
+        return [line.decode("utf-8-sig", errors="replace") + "\n" for line in lines]
+
+
 def run(argv: list[str], *, stdin: str, env: dict[str, str], cwd: Path, scratch: Path, timeout: float,
-        interrupted: threading.Event) -> Finished:
+        interrupted: threading.Event, on_line: Callable[[str], None] | None = None,
+        inactivity: float | None = None, hard_cap: float | None = None,
+        alive: Callable[[], bool] | None = None, halt_files: tuple[Path, ...] = ()) -> Finished:
     """Run one CLI in its own session. Its streams are files, so a helper that keeps stdout open
-    cannot stall the reply and a CLI that stops reading cannot block the writer."""
+    cannot stall the reply and a CLI that stops reading cannot block the writer.
+
+    Agent mode adds: ``on_line`` (each stdout line, as it appears), ``inactivity`` (kill after that
+    many seconds without a line, unless the group has a child or ``alive()``), ``hard_cap`` (kill
+    after that many seconds regardless) and ``halt_files`` (polled every second, a marker kills the
+    group; nothing here writes one)."""
     paths = {name: scratch / name for name in ("stdin", "stdout", "stderr")}
     paths["stdin"].write_text(stdin, encoding="utf-8")
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     with open(paths["stdin"], "rb") as source, open(paths["stdout"], "wb") as out, open(paths["stderr"], "wb") as err:
         try:
             # Owned: the CLI and its group die with the gateway however it dies, so no orphan keeps a slot.
             proc = spawn_owned(argv, purpose="claude-cli", stdin=source, stdout=out, stderr=err, env=env, cwd=cwd)
         except OSError as exc:
             raise ClaudeCLIError(f"claude-cli could not start {argv[0]}: {exc}") from exc
+        tail = _Tail(paths["stdout"]) if on_line else None
+        last_line = next_halt_check = started
         try:
             prefer_as_oom_victim(proc.pid)
             while proc.poll() is None:
                 if interrupted.wait(_POLL_SECONDS):
                     raise ClaudeCLIInterruptedError("claude-cli call interrupted")
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if hard_cap is not None and now - started >= hard_cap:
+                    raise ClaudeCLITimeoutError(f"claude-cli call hit its hard cap of {hard_cap:g}s")
+                if now >= deadline:
                     raise ClaudeCLITimeoutError(f"claude-cli call timed out after {timeout:g}s")
+                if tail and (lines := tail.read()):
+                    last_line = now
+                    _deliver(on_line, lines)
+                if inactivity is not None and now - last_line > inactivity:
+                    if group_has_child(proc.pid) or (alive is not None and alive()):
+                        last_line = now  # a long silent tool is working, not hung
+                    else:
+                        raise ClaudeCLITimeoutError(
+                            f"claude-cli call silent for {inactivity:g}s with no tool running")
+                if halt_files and now >= next_halt_check:
+                    next_halt_check = now + 1.0
+                    require_not_halted(halt_files)
         finally:
             _kill_group(proc)
             release_process_group_once_empty(proc.pid, proc=proc)
+        if tail:
+            _deliver(on_line, tail.read(final=True))
     return Finished(-_SIGKILL if proc.returncode is None else proc.returncode,
                     *(paths[n].read_text(encoding="utf-8-sig", errors="replace") for n in ("stdout", "stderr")))
+
+
+def _deliver(on_line: Callable[[str], None], lines: list[str]) -> None:
+    for line in lines:
+        try:
+            on_line(line)
+        except Exception:  # a translator bug must never kill a running session
+            logger.exception("claude-cli on_line callback failed")

@@ -54,6 +54,7 @@ class ClaudeCLISettings:
     hard_cap_seconds: float = 3600
     halt_hook: str = DEFAULT_HALT_HOOK
     mcp_allowed_tools: tuple[str, ...] = ()
+    mcp_servers: Mapping[str, Any] | None = None
 
 
 def tier_model_id(settings: ClaudeCLISettings) -> str:
@@ -97,6 +98,10 @@ def parse_settings(section: Mapping[str, Any]) -> ClaudeCLISettings:
     tools = [t.strip() for t in tools.split(",")] if isinstance(tools, str) else tools
     if not isinstance(tools, (list, tuple)) or not all(isinstance(t, str) for t in tools):
         raise ClaudeCLIConfigError("claude_cli.mcp_allowed_tools must be a comma list of tool names")
+    servers = section.get("mcp_servers")
+    if servers is not None and not (isinstance(servers, Mapping) and all(
+            isinstance(v, Mapping) and isinstance(v.get("command"), str) for v in servers.values())):
+        raise ClaudeCLIConfigError("claude_cli.mcp_servers must map a name to a server with a command")
     extra = section.get("halt_files") or []
     if not isinstance(extra, list) or not all(isinstance(p, str) and Path(p).is_absolute() for p in extra):
         raise ClaudeCLIConfigError("claude_cli.halt_files must be a list of absolute paths")
@@ -118,6 +123,7 @@ def parse_settings(section: Mapping[str, Any]) -> ClaudeCLISettings:
         hard_cap_seconds=_positive(section, "hard_cap_seconds", 3600),
         halt_hook=_text(section, "halt_hook", DEFAULT_HALT_HOOK),
         mcp_allowed_tools=tuple(t for t in map(str.strip, tools) if t),
+        mcp_servers=servers,
     )
 
 
