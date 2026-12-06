@@ -727,3 +727,87 @@ def test_vision_auto_routing_never_leaves_a_claude_main_model_marked_text_only(f
     _configure({"provider": "claude-cli", "default": PINNED, "supports_vision": False})
     assert resolve_vision_provider_client() == (None, None, None)
     assert other_vision_backends == []
+
+
+# ── Agent-mode settings, tier and slot pools (plan 2026-12-06 Task 15) ─────────
+
+
+def _module(name: str):
+    import importlib
+
+    return importlib.import_module(f"{type(get_provider_profile('claude-cli')).__module__}.{name}")
+
+
+def _parse(**section):
+    return _module("settings").parse_settings({"base_url": BASE_URL, **section})
+
+
+def test_execution_defaults_to_hermes():
+    settings = _parse()
+    assert settings.execution == "hermes"
+    assert settings.allowed_model == "haiku"
+    assert (settings.exec_pool, settings.inactivity_seconds, settings.hard_cap_seconds) == (2, 300, 3600)
+    assert _parse(execution="claude", allowed_model="sonnet").execution == "claude"
+
+
+@pytest.mark.parametrize("section", [
+    {"execution": "codex"}, {"execution": ""}, {"execution": True}, {"allowed_model": "opus"},
+    {"exec_pool": 0}, {"inactivity_seconds": -1}, {"hard_cap_seconds": 0},
+])
+def test_execution_rejects_unknown(section):
+    errors = _module("errors")
+    if section == {"execution": ""}:  # an empty value is "unset", not a mode
+        assert _parse(**section).execution == "hermes"
+        return
+    with pytest.raises(errors.ClaudeCLIConfigError):
+        _parse(**section)
+
+
+def test_default_argv_byte_identical(tmp_path):
+    # F1, copied literally: the default provider path must never drift.
+    argv = _module("client").build_argv("claude", PINNED, tmp_path / "system.txt")
+    assert argv == [
+        "claude", "-p", "--bare", "--dangerously-skip-permissions", "--model", PINNED, "--tools", "",
+        "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
+        "--system-prompt-file", str(tmp_path / "system.txt"),
+        "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    ]
+
+
+def _hold_one(directory: Path, prefix: str):
+    """The first lock of ``prefix`` that is free, taken through the provider's own slot()."""
+    process = _module("process")
+    return process.slot(directory, 1, 0.1, threading.Event(), pool=prefix)
+
+
+def test_exec_pool_uses_exec_prefix(tmp_path):
+    tmp_path = tmp_path / "slots"
+    with _hold_one(tmp_path, "exec"):
+        assert [p.name for p in tmp_path.iterdir()] == ["exec-0.lock"]
+        # Holding exec-0 leaves chat alone, and chat does not satisfy exec.
+        with _hold_one(tmp_path, "chat"):
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["exec-0.lock", "slot-0.lock"]
+        with pytest.raises(RuntimeError, match="slot"):
+            with _hold_one(tmp_path, "exec"):
+                pass
+
+
+def test_chat_pool_unchanged_prefix(tmp_path):
+    tmp_path = tmp_path / "slots"
+    process = _module("process")
+    with process.slot(tmp_path, 2, 0.1, threading.Event()):  # no pool argument: today's call
+        assert [p.name for p in tmp_path.iterdir()] == ["slot-0.lock"]
+    with pytest.raises(ValueError):
+        with process.slot(tmp_path, 1, 0.1, threading.Event(), pool="other"):
+            pass
+
+
+def test_allowed_model_sonnet_accepts_sonnet_rejects_opus():
+    settings = _module("settings")
+    assert settings.model_allowed("claude-sonnet-5.5-bedrock", "sonnet")
+    assert settings.model_allowed("claude-haiku-5.5-bedrock", "haiku")
+    assert not settings.model_allowed("claude-opus-5.5-bedrock", "sonnet")
+    assert not settings.model_allowed("claude-haiku-5.5-bedrock", "sonnet")
+    assert not settings.model_allowed("claude-sonnet-5.5-bedrock", "haiku")
+    assert not settings.model_allowed("claude-sonnet-5.5-bedrock-evil", "sonnet")
+    assert not settings.model_allowed("claude-haiku-5.5-bedrock", "opus")

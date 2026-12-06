@@ -21,6 +21,7 @@ from .errors import (
 _POLL_SECONDS = 0.05
 _TERM_GRACE_SECONDS = 3.0
 _CHILD_OOM_SCORE_ADJ = 1000
+_POOL_PREFIX = {"chat": "slot", "exec": "exec"}
 _SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 
@@ -59,14 +60,20 @@ def _try_lock(path: Path) -> IO[str] | None:
 
 
 @contextlib.contextmanager
-def slot(directory: Path, count: int, wait_seconds: float, interrupted: threading.Event) -> Iterator[None]:
+def slot(directory: Path, count: int, wait_seconds: float, interrupted: threading.Event, *,
+         pool: str = "chat") -> Iterator[None]:
     """Hold one of ``count`` file locks. Locks are per open file, so the limit holds across threads,
-    the gateway and every worker process, and a dead holder releases its slot by itself."""
+    the gateway and every worker process, and a dead holder releases its slot by itself. Two pools
+    share the directory: ``chat`` (``slot-N.lock``) and ``exec`` (``exec-N.lock``, agent mode and the
+    cc-exec lane); one never takes the other's lock."""
+    if pool not in _POOL_PREFIX:
+        raise ValueError(f"unknown slot pool {pool!r}")
+    prefix = _POOL_PREFIX[pool]
     directory.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + wait_seconds
     while True:
         for index in range(count):
-            if handle := _try_lock(directory / f"slot-{index}.lock"):
+            if handle := _try_lock(directory / f"{prefix}-{index}.lock"):
                 with handle:
                     yield
                 return
