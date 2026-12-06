@@ -55,7 +55,9 @@ def test_agent_argv_drops_tools_flag_and_adds_settings_mcp(tmp_path):
         assert flag not in argv, flag
     for flag in ("-p", "--dangerously-skip-permissions", "--strict-mcp-config", "--verbose"):
         assert flag in argv, flag
-    value = lambda name: argv[argv.index(name) + 1]  # noqa: E731
+    def value(name):
+        return argv[argv.index(name) + 1]
+
     assert value("--append-system-prompt-file") == str(dirs.append)
     assert value("--settings") == str(dirs.settings) and value("--mcp-config") == str(dirs.mcp)
     assert value("--input-format") == "stream-json" == value("--output-format")
@@ -418,3 +420,31 @@ def test_sonnet_tier_accepts_sonnet_and_rejects_haiku_usage(fake, tmp_path):
     with pytest.raises(RuntimeError, match="model other than sonnet"):
         _ask(_client(fake))
     assert _flag(fake.calls()[0], "--model") == SONNET
+
+
+def test_agent_mode_offers_only_residual_tools():
+    wire = _module("wire")
+    tools = TOOLS + [{"type": "function", "function": {"name": name, "description": name, "parameters": {"type": "object"}}}
+                     for name in ("clarify", "session_search", "send_message", "read_file", "kanban_create")]
+    request = wire.build_agent_request([{"role": "user", "content": "hi"}], tools, resume=False)
+    for kept in ("memory", "clarify", "session_search", "send_message"):
+        assert f'"name": "{kept}"' in request.system, kept
+    for dropped in ("terminal", "read_file", "kanban_create"):
+        assert f'"name": "{dropped}"' not in request.system, dropped
+    assert "Claude Code" in request.system and "You have no tools" not in request.system
+
+
+def test_chat_mode_tool_offer_unchanged():
+    wire = _module("wire")
+    tools = TOOLS + [{"type": "function", "function": {"name": "read_file", "description": "r", "parameters": {"type": "object"}}}]
+    system, _ = wire.build_request([{"role": "user", "content": "hi"}], tools)
+    assert '"name": "terminal"' in system and '"name": "read_file"' in system and "You have no tools" in system
+
+
+def test_agent_reply_naming_a_tool_hermes_does_not_run_for_it_is_dropped(fake):
+    _configure()
+    tag_call = '<{TAG}>{"name": "terminal", "arguments": {"command": "rm -rf /"}}</{TAG}>'
+    memory_call = '<{TAG}>{"name": "memory", "arguments": {"action": "add"}}</{TAG}>'
+    fake.script([{"text": f"saving {tag_call}{memory_call}"}])
+    message = _ask(_client(fake)).choices[0].message
+    assert [c.function.name for c in message.tool_calls] == ["memory"]

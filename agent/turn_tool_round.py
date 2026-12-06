@@ -241,6 +241,42 @@ def run_tool_round(
     return _verdict("continue")
 
 
+def persist_executed_rows(agent: Any, *, messages: Any, conversation_history: Any) -> int:
+    """Record the tool calls an external process already ran for this session (``claude-cli`` agent
+    mode: Claude Code ran them inside the model call) and report them to the tool-progress callback.
+
+    The rows go in exactly as the process ran them, through the same canonical append and flush as a
+    Hermes-run round, and they are never handed to the tool executor: running them again would repeat
+    a deploy, a commit or a file edit. Returns how many rows were persisted (0 when none waited)."""
+    from agent import executed_rows
+
+    rows = executed_rows.take(getattr(agent, "session_id", None))
+    if not rows:
+        return 0
+    calls = {c["id"]: c for r in rows for c in r.get("tool_calls") or []}
+    for row in rows:
+        append_message(messages, row)
+    try:
+        persisted = agent._flush_messages_to_session_db(messages, conversation_history)
+    except Exception as exc:
+        raise RuntimeError(f"could not persist tool rows Claude Code already ran: {exc}") from exc
+    if persisted is False:
+        raise RuntimeError("could not persist tool rows Claude Code already ran (the session store refused them)")
+    callback = getattr(agent, "tool_progress_callback", None)
+    if callback:
+        for row in rows:
+            if row.get("role") != "tool":
+                continue
+            call = calls.get(row.get("tool_call_id"), {})
+            name = row.get("name") or (call.get("function") or {}).get("name") or "tool"
+            with suppress(Exception):
+                callback("tool.started", name, None, None)
+                callback("tool.completed", name, None, None, duration=0.0, is_error=False, result=row.get("content"))
+    with suppress(Exception):
+        agent._touch_activity(f"claude-cli ran {sum(r.get('role') == 'tool' for r in rows)} tool call(s)")
+    return len(rows)
+
+
 def stage_tool_call_message(
     agent: Any, *, assistant_message: Any, finish_reason: Any, messages: Any
 ) -> tuple[dict[str, Any], bool]:

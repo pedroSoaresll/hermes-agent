@@ -60,7 +60,7 @@ from agent.turn_proactive_prune import route_change_offload
 from agent.turn_request_assembly import assemble_api_request
 from agent.turn_response_check import check_api_response
 from agent.turn_response_intake import normalize_model_response
-from agent.turn_tool_round import run_tool_round
+from agent.turn_tool_round import persist_executed_rows, run_tool_round
 from hermes_logging import set_session_context
 from tools.skill_provenance import set_current_write_origin
 from utils import base_url_host_matches
@@ -1758,6 +1758,8 @@ def _run_conversation_turn(
                 return _ri.result
             if _ri.action == "continue":
                 continue
+            # Calls an external process (claude-cli agent mode) already ran are history, not work to do.
+            persist_executed_rows(agent, messages=s.messages, conversation_history=s.conversation_history)
             _v = _run_phase(
                 run_tool_round if s.assistant_message.tool_calls else finish_text_response, agent, s
             )
