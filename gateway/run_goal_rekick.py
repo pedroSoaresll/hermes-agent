@@ -4,11 +4,16 @@ The continuation lives only in the in-memory adapter FIFO, and a failed or inter
 active goal can sit idle until the user writes again. A scan at startup and every few minutes commits one canonical
 continuation prompt to the session authority's FIFO (``admit_route_wake``, as heartbeats and /loop ticks are admitted):
 the adapter FIFO is drained only by a running turn, so it never wakes an idle session. Only an admitted kick counts
-toward ``MAX_FUTILE_REKICKS``; a route the authority cannot drive pauses its goal with the reason, never silently.
+toward the futile count; a route the authority cannot drive pauses its goal with the reason, never silently.
 Never while ``hermes pause`` holds the emergency stop (the global one, or the goal's own profile's), never into a
 session whose row ended or is gone (a webhook one-shot, a closed CLI session: the turn would run on a new goal-less
 session), never a goal idle past ``MAX_IDLE_SECONDS`` (``/goal resume`` restarts that clock). Each session is read and
-written in its own profile scope. A wait barrier that lifted (timer ran out, process finished) parks the goal no longer.
+written in its own profile scope.
+
+A kick whose turn made no progress (``turns_used`` unchanged) is futile; a model-provider outage makes every resumed
+turn fail, so after ``MAX_FUTILE_REKICKS`` of them the spacing between kicks doubles (``rekick_backoff``, capped at
+``MAX_BACKOFF_SECONDS``) instead of pausing the goal: an outage must never pause a goal for good. Progress resets the
+spacing; the 24h ``MAX_IDLE_SECONDS`` retirement is the final bound on retries. A wait barrier that lifted (timer ran out, process finished) parks the goal no longer.
 """
 from __future__ import annotations
 
@@ -25,9 +30,19 @@ logger = logging.getLogger("gateway.run")
 
 STALE_AFTER_SECONDS = 600.0
 SCAN_EVERY_SECONDS = 300.0
-MAX_FUTILE_REKICKS = 3  # resumes with no turn counted in between: the turn itself keeps failing
+MAX_FUTILE_REKICKS = 3  # futile kicks (no turn counted in between) before the backoff starts
+MAX_BACKOFF_SECONDS = 3600.0  # the longest spacing between kicks of a goal whose turns keep failing
+_MAX_FUTILE_COUNT = MAX_FUTILE_REKICKS + 16  # the stored count stops here: the backoff is capped long before
 MAX_IDLE_SECONDS = 86400.0  # older than this a goal is abandoned, not stalled: paused, never revived
 PRODUCER = "goal-continuation"  # the identity ``_post_turn_goal_continuation`` admits a local continuation under
+
+
+def rekick_backoff(count: int) -> float:
+    """Seconds a goal with *count* consecutive futile kicks waits before the next one (0.0: the normal spacing)."""
+    if count <= MAX_FUTILE_REKICKS:
+        return 0.0
+    exponent = min(count, _MAX_FUTILE_COUNT) - MAX_FUTILE_REKICKS
+    return min(STALE_AFTER_SECONDS * 2 ** exponent, MAX_BACKOFF_SECONDS)
 
 
 def is_stalled(state: Any, now: float, stale_after: float = STALE_AFTER_SECONDS) -> bool:
@@ -83,8 +98,9 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
     refused = runner.__dict__.setdefault("_goal_rekick_refused", {})  # sid -> retryable refusals since last admit
 
     def busy(entry, source):
-        if now - kicked.get(entry.session_id, 0.0) < STALE_AFTER_SECONDS:
-            return True  # kicked recently: do not double-kick while that turn is still queued
+        spacing = max(STALE_AFTER_SECONDS, rekick_backoff(futile.get(entry.session_id, (0, None))[0]))
+        if now - kicked.get(entry.session_id, 0.0) < spacing:
+            return True  # kicked recently: no double-kick while that turn is queued, and backed off while turns fail
         adapter = runner._delivery_adapter_for(source)
         if adapter and entry.session_key in getattr(adapter, "_active_sessions", {}):
             return True
@@ -108,13 +124,13 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
                     continue
                 count, last_turns = futile.get(entry.session_id, (0, None))
                 turns = getattr(mgr.state, "turns_used", 0)
-                count = count + 1 if turns == last_turns else 1
-                if count > MAX_FUTILE_REKICKS:
-                    mgr.pause(f"rekick-cap: {MAX_FUTILE_REKICKS} resumes made no progress")
-                    futile.pop(entry.session_id, None)
-                    continue
+                count = min(count + 1, _MAX_FUTILE_COUNT) if turns == last_turns else 1
+                if count == MAX_FUTILE_REKICKS + 1 and turns == last_turns:
+                    logger.warning("goal re-kick: session %s made no progress after %d resumes; backing off to every "
+                                   "%ds", entry.session_id, MAX_FUTILE_REKICKS,
+                                   max(STALE_AFTER_SECONDS, rekick_backoff(count)))
                 prompt = mgr.next_continuation_prompt()
-                if prompt:  # counted toward the cap only once admitted
+                if prompt:  # counted only once admitted
                     found.append((entry, sources[id(entry)], prompt, (count, turns)))
             except Exception:
                 logger.warning("goal re-kick: scanning session %s failed; retrying on the next scan",

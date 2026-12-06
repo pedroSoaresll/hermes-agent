@@ -191,8 +191,8 @@ async def test_a_profile_pause_stops_only_that_profiles_goals(two_profiles, poll
     (t.named / 'ESTOP').unlink()
     del t.admitted[:]
     with _profile_runtime_scope(getattr(t, poller_scope)):
-        assert await rekick_stalled_goals(t.runner, now=t.now + 3 * 700) == 1  # default: its re-kick cap is spent
-    assert t.admitted == [('work', t.named)]
+        assert await rekick_stalled_goals(t.runner, now=t.now + 3 * 700) == 2  # default: kicked again, never paused
+    assert sorted(t.admitted) == sorted([('work', t.named), ('default', t.home)])
 
 
 @pytest.mark.asyncio
