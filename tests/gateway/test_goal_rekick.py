@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+from itertools import pairwise
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from gateway.run_goal_rekick import is_stalled, rekick_candidates, rekick_stalled_goals
+from gateway.run_goal_rekick import (
+    MAX_BACKOFF_SECONDS, MAX_FUTILE_REKICKS, MAX_IDLE_SECONDS, STALE_AFTER_SECONDS, is_stalled, rekick_backoff,
+    rekick_candidates, rekick_stalled_goals,
+)
 from gateway.run_goals import goal_notice_allowed
 from persistence.core.errors import AuthorityRefusal
 
@@ -172,13 +176,75 @@ def test_rekick_does_not_double_kick_within_the_stale_window():
     assert _run(r) == 1 and _run(r) == 0
 
 
-def test_rekick_pauses_a_goal_whose_turns_keep_failing():
+@pytest.mark.parametrize("count,expected", [
+    (0, 0.0), (1, 0.0), (MAX_FUTILE_REKICKS, 0.0),
+    (MAX_FUTILE_REKICKS + 1, STALE_AFTER_SECONDS * 2),
+    (MAX_FUTILE_REKICKS + 2, STALE_AFTER_SECONDS * 4),
+    (MAX_FUTILE_REKICKS + 3, MAX_BACKOFF_SECONDS),
+    (MAX_FUTILE_REKICKS + 10, MAX_BACKOFF_SECONDS),
+    (10**9, MAX_BACKOFF_SECONDS),  # a huge count must not overflow the exponent
+])
+def test_rekick_backoff_table(count, expected):
+    assert rekick_backoff(count) == expected
+    assert MAX_BACKOFF_SECONDS == 3600.0
+
+
+def _outage(r, scans):
+    """Scan every 100s of a fake clock; return the clock times at which a kick happened."""
+    return [t for t in range(0, scans * 100, 100) if _run(r, NOW + t)]
+
+
+def test_an_outage_never_pauses_a_goal_and_the_kick_spacing_backs_off(caplog):
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0  # every resumed turn fails: turns_used never moves
+    r = FakeRunner([_entry("a")])
+    with caplog.at_level("WARNING", logger="gateway.run"):
+        times = _outage(r, 160)
+    gaps = [b - a for a, b in pairwise(times)]
+    assert gaps == [600, 600, 600, 1200, 2400, 3600, 3600]  # 4th kick onward: the backoff
+    assert FakeManager.paused == []
+    warned = [rec for rec in caplog.records if "no progress after" in rec.getMessage()]
+    assert len(warned) == 1 and "backing off" in warned[0].getMessage()
+
+
+def test_progress_after_backoff_resets_the_spacing():
     FakeManager.paused.clear()
     FakeManager.turns_used = 0
     r = FakeRunner([_entry("a")])
-    kicks = [_run(r, NOW + i * 700) for i in range(5)]
-    assert kicks == [1, 1, 1, 0, 0]
-    assert FakeManager.paused == [("a", "rekick-cap: 3 resumes made no progress")]
+    now = NOW
+    for _ in range(MAX_FUTILE_REKICKS + 2):  # deep into backoff
+        assert _run(r, now) == 1
+        now += max(STALE_AFTER_SECONDS, rekick_backoff(r.__dict__["_goal_rekick_futile"]["a"][0])) + 1
+    FakeManager.turns_used = 7  # the outage ended: a turn ran
+    assert _run(r, now) == 1 and r.__dict__["_goal_rekick_futile"]["a"][0] == 1
+    assert _run(r, now + STALE_AFTER_SECONDS - 1) == 0
+    assert _run(r, now + STALE_AFTER_SECONDS + 1) == 1
+
+
+def test_a_goal_idle_past_the_limit_is_still_retired_during_backoff():
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0
+    r = FakeRunner([_entry("a")])
+    now = NOW
+    for _ in range(MAX_FUTILE_REKICKS + 2):
+        assert _run(r, now) == 1
+        now += max(STALE_AFTER_SECONDS, rekick_backoff(r.__dict__["_goal_rekick_futile"]["a"][0])) + 1
+    assert _run(r, NOW + MAX_IDLE_SECONDS - 3600 + 1) == 0  # last turn NOW-3600: now idle past the limit
+    assert FakeManager.paused and FakeManager.paused[0][1].startswith("rekick: idle")
+    assert "a" not in r.__dict__["_goal_rekick_futile"]
+
+
+def test_backoff_is_per_session():
+    FakeManager.paused.clear()
+    FakeManager.turns_used = 0
+    r = FakeRunner([_entry("a")])
+    now = NOW
+    for _ in range(MAX_FUTILE_REKICKS + 2):  # "a" is deep in backoff
+        assert _run(r, now) == 1
+        now += max(STALE_AFTER_SECONDS, rekick_backoff(r.__dict__["_goal_rekick_futile"]["a"][0])) + 1
+    r.session_store._e.append(_entry("b"))
+    assert _run(r, now - 100) == 1 and r.enqueued[-1][0] == "key-b"  # "b" is kicked at once, "a" still waits
+    assert _run(r, now) == 1 and r.enqueued[-1][0] == "key-a"  # and "a" runs once its own spacing elapsed
 
 
 def test_rekick_budget_resets_when_the_goal_made_progress():
