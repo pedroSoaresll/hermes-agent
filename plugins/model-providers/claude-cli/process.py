@@ -13,12 +13,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
+
 from .errors import (
     ClaudeCLIBusyError, ClaudeCLIError, ClaudeCLIHaltedError, ClaudeCLIInterruptedError, ClaudeCLITimeoutError)
 
 _POLL_SECONDS = 0.05
 _TERM_GRACE_SECONDS = 3.0
 _CHILD_OOM_SCORE_ADJ = 1000
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 
 def prefer_as_oom_victim(pid: int, proc_root: Path = Path("/proc")) -> None:
@@ -76,7 +79,7 @@ def slot(directory: Path, count: int, wait_seconds: float, interrupted: threadin
 def _signal_group(pgid: int, signum: int) -> None:
     # Nothing left in the group (macOS answers EPERM for a group of only zombies).
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pgid, signum)
+        os.killpg(pgid, signum)  # windows-footgun: ok — the claude-cli provider is POSIX-only (module docstring); only the Linux host runs it
 
 
 def _kill_group(proc: subprocess.Popen[bytes]) -> None:
@@ -85,7 +88,7 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
         _signal_group(proc.pid, signal.SIGTERM)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=_TERM_GRACE_SECONDS)
-    _signal_group(proc.pid, signal.SIGKILL)
+    _signal_group(proc.pid, _SIGKILL)
     with contextlib.suppress(subprocess.TimeoutExpired):  # stuck in the kernel: do not stall the turn
         proc.wait(timeout=_TERM_GRACE_SECONDS)
 
@@ -106,8 +109,8 @@ def run(argv: list[str], *, stdin: str, env: dict[str, str], cwd: Path, scratch:
     deadline = time.monotonic() + timeout
     with open(paths["stdin"], "rb") as source, open(paths["stdout"], "wb") as out, open(paths["stderr"], "wb") as err:
         try:
-            proc = subprocess.Popen(argv, stdin=source, stdout=out, stderr=err, env=env, cwd=cwd,
-                                    start_new_session=True)
+            # Owned: the CLI and its group die with the gateway however it dies, so no orphan keeps a slot.
+            proc = spawn_owned(argv, purpose="claude-cli", stdin=source, stdout=out, stderr=err, env=env, cwd=cwd)
         except OSError as exc:
             raise ClaudeCLIError(f"claude-cli could not start {argv[0]}: {exc}") from exc
         try:
@@ -119,5 +122,6 @@ def run(argv: list[str], *, stdin: str, env: dict[str, str], cwd: Path, scratch:
                     raise ClaudeCLITimeoutError(f"claude-cli call timed out after {timeout:g}s")
         finally:
             _kill_group(proc)
-    return Finished(-signal.SIGKILL if proc.returncode is None else proc.returncode, *(paths[n].read_text(encoding="utf-8", errors="replace")
-                                       for n in ("stdout", "stderr")))
+            release_process_group_once_empty(proc.pid, proc=proc)
+    return Finished(-_SIGKILL if proc.returncode is None else proc.returncode,
+                    *(paths[n].read_text(encoding="utf-8-sig", errors="replace") for n in ("stdout", "stderr")))
