@@ -138,15 +138,42 @@ def test_env_has_no_gateway_secret(tmp_path, monkeypatch):
     monkeypatch.setenv("GH_CONFIG_DIR", "/var/lib/hermes/gh")
     monkeypatch.setenv("AWS_PROFILE", "barx-ops")
     dirs = _prepare(tmp_path)
-    env = _module("agent_mode").build_agent_env(_settings(), dirs, "reviewer")
+    env = _module("agent_mode").build_agent_env(_settings(env_allow=["GH_CONFIG_DIR"]), dirs, "reviewer")
     assert "SLACK_BOT_TOKEN" not in env and "GH_TOKEN" not in env and "HERMES_HOME" not in env
-    assert env["GH_CONFIG_DIR"] == "/var/lib/hermes/gh" and env["AWS_PROFILE"] == "barx-ops"
+    assert env["GH_CONFIG_DIR"] == "/var/lib/hermes/gh" and "AWS_PROFILE" not in env  # only what the profile named
     assert "xoxb-must-not-leak" not in json.dumps(env) + dirs.mcp.read_text(encoding="utf-8")
     assert env["ANTHROPIC_BASE_URL"] == BASE_URL and env["HOME"] == str(dirs.home)
     assert env["CLAUDE_CONFIG_DIR"] == str(dirs.home / ".claude")
     # Compaction is Claude's own inside a call: Hermes cannot compress mid-call.
     assert "DISABLE_COMPACT" not in env and "DISABLE_AUTO_COMPACT" not in env
     assert env["CLAUDE_CODE_DISABLE_ATTACHMENTS"] == "1" and env["CLAUDE_CODE_MAX_RETRIES"] == "0"
+
+
+_PATH_NAMES = ("GH_CONFIG_DIR", "AWS_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+               "AWS_DEFAULT_REGION", "AWS_REGION", "DOCKER_HOST", "DOCKER_CONFIG")
+
+
+def test_f1_a_profile_gets_no_credential_env_it_was_not_granted(tmp_path, monkeypatch):
+    for name in _PATH_NAMES:
+        monkeypatch.setenv(name, f"/gateway/{name}")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-gateway")
+    mode = _module("agent_mode")
+    env = mode.build_agent_env(_settings(), _prepare(tmp_path), "reviewer")
+    assert not set(_PATH_NAMES) & set(env), "an ungranted profile inherited the gateway's credential paths"
+    assert "GITHUB_TOKEN" not in env
+    # A grant is per profile: reviewer names one variable, another profile with no grant gets none.
+    granted = mode.build_agent_env(_settings(env_allow=["GH_CONFIG_DIR"]), _prepare(tmp_path), "reviewer")
+    assert granted["GH_CONFIG_DIR"] == "/gateway/GH_CONFIG_DIR" and "AWS_PROFILE" not in granted
+    assert "GH_CONFIG_DIR" not in mode.build_agent_env(_settings(), _prepare(tmp_path), "other")
+    # sre-ops keeps the infrastructure paths it always had.
+    sre = mode.build_agent_env(_settings(), _prepare(tmp_path), "sre-ops")
+    assert sre["AWS_PROFILE"] == "/gateway/AWS_PROFILE" and sre["DOCKER_HOST"] == "/gateway/DOCKER_HOST"
+
+
+def test_f1_a_grant_cannot_name_a_secret(tmp_path):
+    from_settings = _module("settings")
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="env_allow"):
+        from_settings.parse_settings({"base_url": BASE_URL, "env_allow": ["SLACK_BOT_TOKEN"]})
 
 
 @pytest.mark.parametrize("profile, expected", [("reviewer", "/dev/null"), ("default", "/dev/null"),

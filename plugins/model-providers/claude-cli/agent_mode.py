@@ -19,11 +19,8 @@ from typing import Any
 
 from hermes_constants import get_hermes_home
 
-from .settings import ClaudeCLISettings, tier_model_id
+from .settings import PROFILE_ENV_GRANTS, ClaudeCLISettings, tier_model_id
 
-# Parent variables copied through by name: paths and profile names only, never a token.
-_PATH_ENV = ("GH_CONFIG_DIR", "AWS_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
-             "AWS_DEFAULT_REGION", "AWS_REGION", "DOCKER_HOST", "DOCKER_CONFIG")
 _NO_KUBE = "/dev/null"
 # Not instructions: ``--resume`` needs the session store, so it is the one thing a wipe keeps.
 _KEEP_IN_CONFIG_DIR = frozenset({"projects"})
@@ -135,7 +132,9 @@ def build_agent_env(settings: ClaudeCLISettings, dirs: RunDirs, profile: str) ->
     for name in ("DISABLE_COMPACT", "DISABLE_AUTO_COMPACT"):
         env.pop(name, None)
     env.update(dict.fromkeys(_MODEL_ENV, tier_model_id(settings)))
-    env.update({name: os.environ[name] for name in _PATH_ENV if name in os.environ})
+    # F1: an allowlist per profile (built-in grant plus ``claude_cli.env_allow``), never the whole path set.
+    granted = (*PROFILE_ENV_GRANTS.get(profile, ()), *settings.env_allow)
+    env.update({name: os.environ[name] for name in dict.fromkeys(granted) if name in os.environ})
     if profile == "sre-ops":
         if kube := os.environ.get("KUBECONFIG"):
             env["KUBECONFIG"] = kube

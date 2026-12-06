@@ -23,6 +23,13 @@ _SONNET_ID = re.compile(r"claude-sonnet-[0-9]+(?:[.-][0-9]+)*(?:-bedrock)?")
 TIERS = {"haiku": _HAIKU_ID, "sonnet": _SONNET_ID}
 SONNET_MODEL = "claude-sonnet-5.5-bedrock"
 EXECUTIONS = ("hermes", "claude")
+# Parent variables an agent-mode child may be granted, by name: paths and profile names only, never a
+# token. A profile receives none of them unless it names them in ``claude_cli.env_allow`` (or has a
+# built-in grant below): the gateway's own AWS, GitHub and Docker locations are not every profile's.
+GRANTABLE_ENV = ("GH_CONFIG_DIR", "AWS_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+                 "AWS_DEFAULT_REGION", "AWS_REGION", "DOCKER_HOST", "DOCKER_CONFIG")
+# Built-in grants by profile name; ``env_allow`` adds to them, never beyond ``GRANTABLE_ENV``.
+PROFILE_ENV_GRANTS: Mapping[str, tuple[str, ...]] = {"sre-ops": GRANTABLE_ENV}
 DEFAULT_HALT_HOOK = "/opt/hermes-cc-runner/hooks/cc-halt-hook.sh"
 
 
@@ -55,6 +62,7 @@ class ClaudeCLISettings:
     halt_hook: str = DEFAULT_HALT_HOOK
     mcp_allowed_tools: tuple[str, ...] = ()
     mcp_servers: Mapping[str, Any] | None = None
+    env_allow: tuple[str, ...] = ()
 
 
 def tier_model_id(settings: ClaudeCLISettings) -> str:
@@ -98,6 +106,12 @@ def parse_settings(section: Mapping[str, Any]) -> ClaudeCLISettings:
     tools = [t.strip() for t in tools.split(",")] if isinstance(tools, str) else tools
     if not isinstance(tools, (list, tuple)) or not all(isinstance(t, str) for t in tools):
         raise ClaudeCLIConfigError("claude_cli.mcp_allowed_tools must be a comma list of tool names")
+    env_allow = section.get("env_allow") or ()
+    env_allow = [n.strip() for n in env_allow.split(",")] if isinstance(env_allow, str) else env_allow
+    if not isinstance(env_allow, (list, tuple)) or not all(isinstance(n, str) for n in env_allow) or \
+            any(n.strip() and n.strip() not in GRANTABLE_ENV for n in env_allow):
+        names = ", ".join(GRANTABLE_ENV)
+        raise ClaudeCLIConfigError(f"claude_cli.env_allow must list names from: {names}")
     servers = section.get("mcp_servers")
     if servers is not None and not (isinstance(servers, Mapping) and all(
             isinstance(v, Mapping) and isinstance(v.get("command"), str) for v in servers.values())):
@@ -124,6 +138,7 @@ def parse_settings(section: Mapping[str, Any]) -> ClaudeCLISettings:
         halt_hook=_text(section, "halt_hook", DEFAULT_HALT_HOOK),
         mcp_allowed_tools=tuple(t for t in map(str.strip, tools) if t),
         mcp_servers=servers,
+        env_allow=tuple(dict.fromkeys(n for n in map(str.strip, env_allow) if n)),
     )
 
 
