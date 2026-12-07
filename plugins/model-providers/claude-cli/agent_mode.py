@@ -41,6 +41,7 @@ class RunDirs:
     settings: Path
     mcp: Path
     append: Path
+    tmp: Path
 
 
 def default_mcp_servers() -> dict[str, Any]:
@@ -306,6 +307,27 @@ def _wipe_config_dir(config: Path, session_uuid: str, live: set[str] = frozenset
                     f"claude-cli agent mode: cannot remove {folder}: {exc.strerror}; refusing to run next to it") from exc
 
 
+def _session_dir_name(session_uuid: str) -> str:
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", session_uuid)
+    if name in ("", ".", ".."):
+        raise ClaudeCLIConfigError(f"claude-cli agent mode: {session_uuid!r} cannot name a run directory")
+    return name
+
+
+def _session_dirs(parent: Path, own: str, live: set[str]) -> Path:
+    """H3: ``run/`` and ``tmp/`` hold one directory per session, so a peer's prepare never rewrites the
+    files a running ``claude`` is about to read. A live peer's directory stays; this session's own is
+    recreated empty; anything else (a finished session's, a non-directory, a link) goes."""
+    for entry in parent.iterdir():
+        if entry.name in live and not entry.is_symlink() and entry.is_dir():
+            continue
+        _remove(entry)
+    path = parent / own
+    path.mkdir()
+    path.chmod(0o700)
+    return path
+
+
 def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
     path.chmod(0o600)
@@ -326,12 +348,14 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
             "refuses to start without it")
     home = profile_root / "cc-home"
     work = workdir if workdir is not None else _work_dir(profile_root, session_uuid)
-    run = home / "run"
-    for path in (home, work, run, home / "tmp"):
+    own = _session_dir_name(session_uuid)
+    for path in (home, work, home / "run", home / "tmp"):
         path.mkdir(parents=True, exist_ok=True)
     _clear_ancestors(work, profile_root)
+    live = live_sessions(profile_root, session_uuid)
     # Adopt before the wipe: the wipe keeps only ``projects/`` and the session lives there.
-    _wipe_instructions(home, work, session_uuid, live_sessions(profile_root, session_uuid))
+    _wipe_instructions(home, work, session_uuid, live)
+    run, tmp = _session_dirs(home / "run", own, live), _session_dirs(home / "tmp", own, live)
     _adopt_session(home, session_uuid, work)
     if agents is not None and not Path(agents).is_file():
         raise FileNotFoundError(f"claude-cli agents file {agents} does not exist")
@@ -350,7 +374,7 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
         entry["env"] = {**(spec.get("env") or {}), **identity}
         servers[name] = entry
     dirs = RunDirs(home=home, work=work, settings=run / "settings.json", mcp=run / "mcp.json",
-                   append=run / "append-system-prompt.txt")
+                   append=run / "append-system-prompt.txt", tmp=tmp)
     _write(dirs.settings, json.dumps(settings, indent=2))
     _write(dirs.mcp, json.dumps({"mcpServers": servers}, indent=2))
     _write(dirs.append, append_text)
@@ -381,7 +405,7 @@ def build_agent_argv(command: str, model: str, dirs: RunDirs, session_uuid: str,
 def build_agent_env(settings: ClaudeCLISettings, dirs: RunDirs, profile: str) -> dict[str, str]:
     from .client import _MODEL_ENV, build_env
 
-    env = build_env(settings, dirs.home, dirs.home / "tmp")
+    env = build_env(settings, dirs.home, dirs.tmp)
     # Compaction is Claude's own in agent mode: Hermes cannot compress while a call is running.
     for name in ("DISABLE_COMPACT", "DISABLE_AUTO_COMPACT"):
         env.pop(name, None)

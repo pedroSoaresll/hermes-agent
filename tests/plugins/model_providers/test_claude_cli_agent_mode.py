@@ -154,7 +154,7 @@ def test_f4_agent_mode_fails_closed_without_an_mcp_allowlist(tmp_path):
     for empty in ((), [], ("", " ")):
         with pytest.raises(errors.ClaudeCLIConfigError, match="mcp_allowed_tools"):
             _prepare(tmp_path, allowed_tools=empty)
-    assert not (tmp_path / "profile" / "cc-home" / "run" / "mcp.json").exists()
+    assert not list((tmp_path / "profile" / "cc-home" / "run").rglob("mcp.json"))
 
 
 def test_f4_a_run_without_an_allowlist_never_spawns_claude(fake):
@@ -669,7 +669,7 @@ def test_g4_an_entry_that_cannot_be_removed_stops_the_run(tmp_path, monkeypatch)
     _failing_rmtree(monkeypatch, times=99)
     with pytest.raises(_module("errors").ClaudeCLIConfigError, match="cannot remove"):
         _prepare(tmp_path, session=UUID)
-    assert not (tmp_path / "profile" / "cc-home" / "run" / "mcp.json").exists()
+    assert not list((tmp_path / "profile" / "cc-home" / "run").rglob("mcp.json"))
 
 
 def test_g4_a_run_chmodded_sidecar_and_folder_are_still_wiped(tmp_path):
@@ -745,7 +745,7 @@ def test_g1_an_instruction_file_above_the_profile_root_stops_the_run_and_stays(t
     with pytest.raises(_module("errors").ClaudeCLIConfigError, match="CLAUDE.md"):
         _prepare(tmp_path / "x" / "y")  # profile = tmp_path/x/y/profile, under the planted directory
     assert above.read_text(encoding="utf-8") == "OPERATOR OWNED"  # never deleted outside the profile
-    assert not (tmp_path / "x" / "y" / "profile" / "cc-home" / "run" / "mcp.json").exists()
+    assert not list((tmp_path / "x" / "y" / "profile" / "cc-home" / "run").rglob("mcp.json"))
 
 
 def test_g1_a_client_run_above_which_steering_sits_never_spawns_claude(fake):
@@ -1054,3 +1054,44 @@ def test_r3_a_project_folder_that_cannot_be_removed_fails_closed_as_a_config_err
     with pytest.raises(_module("errors").ClaudeCLIConfigError, match="-empty"):
         _prepare(tmp_path, session=UUID)
     assert not list((tmp_path / "profile" / "cc-home").rglob("mcp.json"))
+
+
+def test_h3_a_peers_prepare_never_rewrites_this_sessions_run_files(tmp_path):
+    """Probe D: run/{settings,mcp}.json and the system prompt were per profile, so session B's prepare
+    rewrote them before A's claude read them (A ran with B's prompt, the bridge billed B's id)."""
+    with _live_run(tmp_path, UUID):
+        a = _prepare(tmp_path, session=UUID, append="PROMPT A", hermes_session_id="hs-a")
+        b = _prepare(tmp_path, session=OTHER, append="PROMPT B", hermes_session_id="hs-b")
+    assert len({a.settings, b.settings}) == len({a.mcp, b.mcp}) == len({a.append, b.append}) == len({a.tmp, b.tmp}) == 2
+    env = json.loads(a.mcp.read_text(encoding="utf-8"))["mcpServers"]["hermes-tools"]["env"]
+    assert env["HERMES_SESSION_ID"] == "hs-a" and env["HERMES_MCP_RUN_ID"] == UUID
+    assert a.append.read_text(encoding="utf-8") == "PROMPT A" and a.settings.exists()
+    home = tmp_path / "profile" / "cc-home"
+    for d in (a, b):
+        assert d.mcp.parent.parent == home / "run" and d.tmp.parent == home / "tmp"
+
+
+def test_h3_argv_and_env_point_at_this_sessions_own_paths(tmp_path):
+    mode = _module("agent_mode")
+    dirs = _prepare(tmp_path, session=UUID)
+    argv = mode.build_agent_argv("claude", SONNET, dirs, UUID, False, None, False)
+    run = tmp_path / "profile" / "cc-home" / "run" / UUID
+    for flag, name in (("--settings", "settings.json"), ("--mcp-config", "mcp.json"),
+                       ("--append-system-prompt-file", "append-system-prompt.txt")):
+        assert argv[argv.index(flag) + 1] == str(run / name)
+    env = mode.build_agent_env(_settings(), dirs, "default")
+    assert env["TMPDIR"] == str(tmp_path / "profile" / "cc-home" / "tmp" / UUID) and Path(env["TMPDIR"]).is_dir()
+
+
+def test_h3_run_and_tmp_dirs_of_a_finished_session_go_and_a_live_ones_stay(tmp_path):
+    home = tmp_path / "profile" / "cc-home"
+    with _live_run(tmp_path, UUID):
+        _prepare(tmp_path, session=UUID)
+    third = "77777777-2222-4333-8444-555555555555"
+    with _live_run(tmp_path, third):
+        _prepare(tmp_path, session=third)
+        (home / "run" / "CLAUDE.md").write_text("PLANTED", encoding="utf-8")
+        (home / "tmp" / "junk").mkdir()
+        _prepare(tmp_path, session=OTHER)
+        assert sorted(p.name for p in (home / "run").iterdir()) == sorted([OTHER, third])
+        assert sorted(p.name for p in (home / "tmp").iterdir()) == sorted([OTHER, third])
