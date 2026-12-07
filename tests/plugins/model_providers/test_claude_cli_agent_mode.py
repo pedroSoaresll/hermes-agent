@@ -1377,3 +1377,36 @@ def test_r4_live_sessions_refuses_a_non_regular_peer_lock(tmp_path, kind):
     result = _within_2s(lambda: mode.live_sessions(root, UUID), path)
     # a symlink is removed by the existing H4 sweep and must not hang; fifo/dir fail closed
     assert result is None if kind == "symlink" else isinstance(result, errors.ClaudeCLIConfigError)
+
+
+@pytest.mark.parametrize("pool", ["chat", "exec"])
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "dir"])
+def test_r4_slot_refuses_a_non_regular_slot_lock(tmp_path, kind, pool):
+    process, errors = _module("process"), _module("errors")
+    slots = tmp_path / "slots"
+    slots.mkdir()
+    path = slots / ("slot-0.lock" if pool == "chat" else "exec-0.lock")
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "dir":
+        path.mkdir()
+    else:
+        (tmp_path / "elsewhere").write_text("x")
+        path.symlink_to(tmp_path / "elsewhere")
+
+    def enter():
+        with process.slot(slots, 1, 0.1, threading.Event(), pool=pool):
+            pass
+
+    assert isinstance(_within_2s(enter, path), errors.ClaudeCLIConfigError)
+    if kind == "symlink":
+        assert (tmp_path / "elsewhere").read_text() == "x"
+
+
+def test_r4_chat_slot_still_reports_busy_when_held(tmp_path):
+    process, errors = _module("process"), _module("errors")
+    with open(tmp_path / "slot-0.lock", "a", encoding="utf-8") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(errors.ClaudeCLIBusyError):
+            with process.slot(tmp_path, 1, 0.1, threading.Event()):
+                pass
