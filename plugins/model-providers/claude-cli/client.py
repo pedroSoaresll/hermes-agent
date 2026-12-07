@@ -223,28 +223,31 @@ class ClaudeCLIClient:
             run_uuid = session_store.session_uuid(session_id)
             # G3: resume decision and wipe are one step against the other sessions of this profile. The run
             # lock is taken inside the guard, where no peer probe is holding it, and outlives it.
-            with agent_mode.profile_guard(profile_root):
-                try:
-                    stack.enter_context(agent_mode.run_lock(profile_root, run_uuid))
-                except ClaudeCLIBusyError as exc:
-                    raise _ExecutionSlotsBusy(str(exc)) from exc
-                home = profile_root / "cc-home"
-                record = session_store.last_record(home, run_uuid)
-                probe = build_agent_request(messages, None, resume=False)
-                # Compressed or edited history: what Claude holds no longer matches what Hermes sends.
-                compressed = not (record and len(probe.prefix) >= record.get("count", 0)
-                                  and session_store.digest(probe.prefix[:record.get("count", 0)]) == record.get("digest"))
-                resume = session_store.should_resume(home, run_uuid, compressed) and \
-                    session_store.session_exists(home, run_uuid)
-                request = build_agent_request(messages, offered, resume=resume)
-                if not resume:
-                    session_store.discard(home, run_uuid)
-                agents = settings.slot_dir.parent / "agents" / f"{self._home}.json"
-                agents = agents if agents.is_file() else None
-                dirs = agent_mode.prepare_dirs(
-                    profile_root, run_uuid, None, settings.mcp_servers or agent_mode.default_mcp_servers(), agents,
-                    request.system, settings.halt_hook, hermes_session_id=session_id,
-                    allowed_tools=settings.mcp_allowed_tools)
+            # H6: the guard also spans the re-check and the spawn; process.run releases it as soon as claude
+            # exists, and the stack releases it on any way out before that.
+            guard = stack.enter_context(contextlib.ExitStack())
+            guard.enter_context(agent_mode.profile_guard(profile_root))
+            try:
+                stack.enter_context(agent_mode.run_lock(profile_root, run_uuid))
+            except ClaudeCLIBusyError as exc:
+                raise _ExecutionSlotsBusy(str(exc)) from exc
+            home = profile_root / "cc-home"
+            record = session_store.last_record(home, run_uuid)
+            probe = build_agent_request(messages, None, resume=False)
+            # Compressed or edited history: what Claude holds no longer matches what Hermes sends.
+            compressed = not (record and len(probe.prefix) >= record.get("count", 0)
+                              and session_store.digest(probe.prefix[:record.get("count", 0)]) == record.get("digest"))
+            resume = session_store.should_resume(home, run_uuid, compressed) and \
+                session_store.session_exists(home, run_uuid)
+            request = build_agent_request(messages, offered, resume=resume)
+            if not resume:
+                session_store.discard(home, run_uuid)
+            agents = settings.slot_dir.parent / "agents" / f"{self._home}.json"
+            agents = agents if agents.is_file() else None
+            dirs = agent_mode.prepare_dirs(
+                profile_root, run_uuid, None, settings.mcp_servers or agent_mode.default_mcp_servers(), agents,
+                request.system, settings.halt_hook, hermes_session_id=session_id,
+                allowed_tools=settings.mcp_allowed_tools)
             model = tier_model_id(settings)
             argv = agent_mode.build_agent_argv(self._command, model, dirs, run_uuid, resume, agents, bare=False)
             env = agent_mode.build_agent_env(settings, dirs, self._home)
@@ -272,7 +275,7 @@ class ClaudeCLIClient:
                         argv, stdin=request.stdin, env=env, cwd=dirs.work, scratch=Path(directory),
                         timeout=hard_cap + 1, interrupted=interrupted, on_line=on_line,
                         inactivity=settings.inactivity_seconds, hard_cap=hard_cap,
-                        alive=lambda: bool(in_flight), halt_files=settings.halt_files)
+                        alive=lambda: bool(in_flight), halt_files=settings.halt_files, on_spawned=guard.close)
                 process.require_not_halted(settings.halt_files)  # a halt during the call: its reply is not used
                 reply = parse_reply(done.stdout, done.returncode, done.stderr, settings.allowed_model)
                 results = [e for e in events if isinstance(e, transcript.Result)]

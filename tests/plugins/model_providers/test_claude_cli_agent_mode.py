@@ -1249,3 +1249,57 @@ def test_h2_empty_dirs_and_runtime_state_above_the_root_still_run(tmp_path):
     (config / "todos" / "t.json").write_text("[]", encoding="utf-8")
     dirs = _prepare(tmp_path / "x")
     assert dirs.mcp.is_file()
+
+
+def _guard_free() -> bool:
+    """True when nobody holds the profile guard (flock conflicts between two opens in one process)."""
+    path = _module("agent_mode").state_dir(get_hermes_home()) / "wipe.lock"
+    with open(path, "a", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        return True
+
+
+def test_h6_the_profile_guard_is_held_from_prepare_through_the_spawn_then_released(fake, tmp_path, monkeypatch):
+    """H6: a peer's prepare could run between this run's prepare and its exec. The guard now spans
+    prepare, the re-check and the spawn, and is released as soon as the process exists."""
+    mode, process = _module("agent_mode"), _module("process")
+    seen: dict[str, bool] = {}
+    real_verify, real_spawn, real_oom = mode.verify_before_exec, process.spawn_owned, process.prefer_as_oom_victim
+
+    def verify(*args, **kwargs):
+        seen["verify"] = _guard_free()
+        return real_verify(*args, **kwargs)
+
+    def spawn(*args, **kwargs):
+        seen["spawn"] = _guard_free()
+        return real_spawn(*args, **kwargs)
+
+    def after_spawn(pid):
+        seen["after"] = _guard_free()
+        return real_oom(pid)
+
+    monkeypatch.setattr(mode, "verify_before_exec", verify)
+    monkeypatch.setattr(process, "spawn_owned", spawn)
+    monkeypatch.setattr(process, "prefer_as_oom_victim", after_spawn)
+    _configure()
+    fake.script([_stream_turn(tmp_path)])
+    _ask(_client(fake))
+    assert seen == {"verify": False, "spawn": False, "after": True}
+    assert _guard_free()
+
+
+def test_h6_a_refusal_before_the_spawn_releases_the_profile_guard(fake, monkeypatch):
+    mode = _module("agent_mode")
+
+    def refuse(*_args, **_kwargs):
+        raise _module("errors").ClaudeCLIConfigError("refused before exec")
+
+    monkeypatch.setattr(mode, "verify_before_exec", refuse)
+    _configure()
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="refused before exec"):
+        _ask(_client(fake))
+    assert fake.calls() == [] and _guard_free()

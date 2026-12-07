@@ -165,14 +165,16 @@ class _Tail:
 def run(argv: list[str], *, stdin: str, env: dict[str, str], cwd: Path, scratch: Path, timeout: float,
         interrupted: threading.Event, on_line: Callable[[str], None] | None = None,
         inactivity: float | None = None, hard_cap: float | None = None,
-        alive: Callable[[], bool] | None = None, halt_files: tuple[Path, ...] = ()) -> Finished:
+        alive: Callable[[], bool] | None = None, halt_files: tuple[Path, ...] = (),
+        on_spawned: Callable[[], None] | None = None) -> Finished:
     """Run one CLI in its own session. Its streams are files, so a helper that keeps stdout open
     cannot stall the reply and a CLI that stops reading cannot block the writer.
 
     Agent mode adds: ``on_line`` (each stdout line, as it appears), ``inactivity`` (kill after that
     many seconds without a line, unless a process started since the first line is still running or ``alive()``), ``hard_cap`` (kill
     after that many seconds regardless) and ``halt_files`` (polled every second, a marker kills the
-    group; nothing here writes one)."""
+    group; nothing here writes one) and ``on_spawned`` (called once the process exists, before the
+    wait: agent mode releases its profile guard there)."""
     paths = {name: scratch / name for name in ("stdin", "stdout", "stderr")}
     paths["stdin"].write_text(stdin, encoding="utf-8")
     started = time.monotonic()
@@ -183,6 +185,13 @@ def run(argv: list[str], *, stdin: str, env: dict[str, str], cwd: Path, scratch:
             proc = spawn_owned(argv, purpose="claude-cli", stdin=source, stdout=out, stderr=err, env=env, cwd=cwd)
         except OSError as exc:
             raise ClaudeCLIError(f"claude-cli could not start {argv[0]}: {exc}") from exc
+        if on_spawned is not None:
+            try:
+                on_spawned()
+            except BaseException:
+                _kill_group(proc)
+                release_process_group_once_empty(proc.pid, proc=proc)
+                raise
         tail = _Tail(paths["stdout"]) if on_line else None
         last_line = next_halt_check = started
         # What ran when the stream began (``claude`` keeps its stdio MCP servers alive for the whole
