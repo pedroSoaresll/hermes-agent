@@ -97,7 +97,26 @@ def _assistant(blocks: list[dict[str, Any]], tag: str) -> None:
         _emit({"type": "assistant", "message": {"role": "assistant", "content": [block]}})
 
 
+def _replay_stream(turn: dict[str, Any]) -> int:
+    """Agent mode: print a recorded stream-json capture line by line, as ``claude`` would.
+    ``pause_after_lines`` lines in, go silent for ``pause_after_first`` seconds; ``child_after_first`` starts
+    a sleeping child at that point (a tool's process), where ``grandchild`` starts one before any output
+    (an MCP server)."""
+    pause_at = int(turn.get("pause_after_lines", 1))
+    for number, line in enumerate(Path(turn["stream"]).read_text(encoding="utf-8").splitlines(), start=1):
+        print(line, flush=True)
+        if number == pause_at:
+            if turn.get("child_after_first"):
+                time.sleep(0.4)  # health: allow HX013 -- the tool starts after the reader has seen the first line
+                subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+            time.sleep(float(turn.get("pause_after_first", 0)))  # health: allow HX013 -- the scripted silence is the test
+        time.sleep(float(turn.get("line_delay", 0)))  # health: allow HX013 -- pacing the replay is the point
+    return int(turn.get("exit", 0))
+
+
 def _replay(turn: dict[str, Any], tag: str) -> int:
+    if turn.get("stream"):
+        return _replay_stream(turn)
     _emit({"type": "system", "subtype": "init", "tools": []})
     parts = turn.get("parts") or [turn.get("text", "FAKE-DEFAULT")]
     if "thinking" in turn:
@@ -122,13 +141,17 @@ def _replay(turn: dict[str, Any], tag: str) -> int:
 def main(argv: list[str]) -> int:
     state = Path(argv[2])  # argv[1] is the launcher's --fake-state
     args = argv[3:]
-    system_file = _option(args, "--system-prompt-file")
+    system_file = _option(args, "--system-prompt-file") or _option(args, "--append-system-prompt-file")
     system = Path(system_file).read_text(encoding="utf-8") if system_file else ""
     stdin = sys.stdin.read()
     index = _register(state, {
         "argv": args, "env": dict(os.environ), "cwd": os.getcwd(), "pid": os.getpid(),
         "pgid": os.getpgrp(), "system": system, "stdin": stdin, "started": time.time(),
     })
+    if session := _option(args, "--session-id"):  # a real CLI stores the session where --resume finds it
+        store = Path(os.environ.get("CLAUDE_CONFIG_DIR", ".")) / "projects" / "fake"
+        store.mkdir(parents=True, exist_ok=True)
+        (store / f"{session}.jsonl").write_text("{}\n", encoding="utf-8")
     turns = json.loads((state / "turns.json").read_text(encoding="utf-8"))
     turn = turns[index] if index < len(turns) else {}
     if turn.get("grandchild"):

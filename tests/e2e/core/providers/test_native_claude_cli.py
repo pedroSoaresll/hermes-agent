@@ -211,3 +211,49 @@ def test_a_kanban_card_runs_on_claude_in_its_profile_owner(tmp_path):
     assert first["argv"][first["argv"].index("--model") + 1] == PINNED
     assert board.task(tid)["status"] == "done", board.diag(tid)
     assert board.runs(tid)[-1]["summary"] == "CARD-SUMMARY-claude-cli", board.diag(tid)
+
+
+def test_agent_mode_turn_records_what_claude_code_ran_and_hermes_runs_nothing_twice(tmp_path):
+    """``execution: claude``: Claude Code ran Bash, Read, Edit and more inside the call (the golden capture).
+    The session holds those rows once and the reply is Claude's own text; Hermes' ``terminal`` never ran."""
+    capture = Path(__file__).resolve().parents[3] / "plugins/model_providers/fixtures/claude_cli_agent_stream.jsonl"
+    fake = ClaudeFake(tmp_path, [{"stream": str(capture)}])
+    nh = make_home(tmp_path, {"provider": "claude-cli", "default": PINNED},
+                   env_file={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)},
+                   extra_config={"claude_cli": {"base_url": "http://127.0.0.1:9", "execution": "claude",
+                                                "mcp_allowed_tools": "kanban_show"}})
+    result = run_chat(nh, "Run the checks.", env={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)},
+                      args=("--toolsets", "terminal,file"))
+    assert result.returncode == 0, result.describe()
+    assert "The workflow from step 5 finished" in result.stdout, result.describe()
+
+    (call,) = fake.calls()
+    assert "--settings" in call["argv"] and "--tools" not in call["argv"]
+    rows = messages(nh, latest_session(nh))
+    roles = [r["role"] for r in rows]
+    assert roles[0] == "user" and roles[-1] == "assistant", rows
+    assistant = next(r for r in rows if r["role"] == "assistant" and r.get("tool_calls"))
+    tool_rows = [r for r in rows if r["role"] == "tool"]
+    calls = json.loads(assistant["tool_calls"]) if isinstance(assistant["tool_calls"], str) else assistant["tool_calls"]
+    assert len(calls) == len(tool_rows) == 9
+    assert any(r["content"] == "hello-spike" for r in tool_rows)
+    assert [r for r in rows if r["role"] == "assistant"].count(assistant) == 1
+
+
+def test_agent_run_longer_than_the_api_timeout_ends_itself_before_hermes_cuts_it(tmp_path):
+    """Hermes' stale-call watchdog aborts a model call after the API timeout whatever the heartbeat says, and
+    a retried agent turn would repeat Bash and Edit. The provider ends its own run a little earlier, keeps
+    the rows of what ran and answers with a notice: one claude call, no retry."""
+    capture = Path(__file__).resolve().parents[3] / "plugins/model_providers/fixtures/claude_cli_agent_stream.jsonl"
+    fake = ClaudeFake(tmp_path, [{"stream": str(capture), "line_delay": 0.3}, {}])
+    nh = make_home(tmp_path, {"provider": "claude-cli", "default": PINNED},
+                   env_file={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)},
+                   extra_config={"claude_cli": {"base_url": "http://127.0.0.1:9", "execution": "claude",
+                                                "mcp_allowed_tools": "kanban_show"}})
+    result = run_chat(nh, "Run the checks.", env={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command),
+                                                  "HERMES_API_TIMEOUT": "6"}, args=("--toolsets", "terminal,file"))
+    assert result.returncode == 0, result.describe()
+    assert len(fake.calls()) == 1, result.describe()
+    assert "Claude Code stopped before it finished" in result.stdout, result.describe()
+    rows = messages(nh, latest_session(nh))
+    assert any(r["role"] == "tool" for r in rows), rows

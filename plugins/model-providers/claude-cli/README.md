@@ -48,6 +48,45 @@ checked counts as present. A halt raised during a call discards the reply, so no
 run. Nothing here creates or removes a marker. A halted call is not retried and does not move to a
 fallback provider.
 
+In agent mode (below) the contract is: after the marker appears, no new tool call starts; tools that
+already ran stay run. A PreToolUse hook (`claude_cli.halt_hook`, default
+`/opt/hermes-cc-runner/hooks/cc-halt-hook.sh`) blocks the next call, and the provider polls the
+markers every second and kills the process group.
+
+## Agent mode (`claude_cli.execution: claude`)
+
+Off by default (`hermes`): the argv above stays byte-identical. With `claude`, a turn of the main
+agent loop (tools offered, Hermes session bound) runs as one resumable `claude -p` session in which
+Claude Code runs the shell, file, web, git, docker and kubectl tools itself, under the same model pin.
+
+- `allowed_model`: `haiku` (default) or `sonnet`. `--model` and every model env var follow it, and
+  every `modelUsage` key of every result must match it.
+- Slots: runs take `exec-N.lock` (`exec_pool`, default 2), chat calls keep `slot-N.lock`. A full exec
+  pool runs that turn in chat mode, with a line telling the model to file a cc-exec card.
+- Sessions: `--session-id` / `--resume` on a uuid5 of the Hermes session id, resumed only after a clean
+  result and an unchanged history prefix. After a kill, timeout or compression a fresh session starts
+  under the same id, seeded with the text-only transcript.
+- Dirs: `<profile>/cc-home` (session store) and a fresh `<profile>/cc-work/<session>-<nonce>` per run
+  (earlier ones of the session are pruned). `settings.json`, `mcp.json` and the system-prompt addendum
+  are rewritten on every call; planted `CLAUDE.md` and `.claude/` are removed at any depth, and the
+  config dir keeps only `projects/*/<uuid>.jsonl` of the session being resumed (moved under the new
+  work dir's folder). Sessions run without `--bare`, because `--bare` skips the halt hook.
+- Env: the child gets a fixed base plus, per profile, only the credential-path variables granted by
+  the profile's built-in grant (`sre-ops`) or `claude_cli.env_allow` (`GH_CONFIG_DIR`, `AWS_*`,
+  `DOCKER_*`). `claude_cli.mcp_allowed_tools` is required in agent mode: without it nothing starts.
+- Liveness: `inactivity_seconds` (300) without a stream line kills the group unless a process started
+  since the stream began (a tool's, not a long-lived MCP server's) is still running or a tool call is
+  in flight; `hard_cap_seconds` (3600) kills regardless. Hermes aborts a model call after its API
+  timeout (`HERMES_API_TIMEOUT` or `providers.claude-cli.request_timeout_seconds`, default 1800 s)
+  whatever the heartbeat says, so the run ends itself at 90% of that timeout: raise it together with
+  `hard_cap_seconds` for runs longer than about 27 minutes.
+- A run that ends badly after tools ran (timeout, halt, crash, wrong model) is answered with a notice
+  and the rows of what ran, never raised: Hermes would retry on a fresh session that never saw them and
+  repeat Bash and Edit. The session stays unclean, so the next call starts a seeded fresh one.
+- Rows: what Claude Code ran reaches Hermes as history (`executed_by: claude-cli`, `agent/executed_rows.py`
+  and `persist_executed_rows`) and is never dispatched again. Hermes still runs `memory`, `clarify`,
+  `session_search` and `send_message`, through the tagged-text contract.
+
 ## Failures and evidence
 
 Fallback providers (`fallback_providers`, a task's `fallback_chain`) leave claude.

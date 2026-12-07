@@ -471,7 +471,8 @@ def make_tool_result_message(
 
 
 # Tools whose results carry attacker-controllable content; outputs under 32 chars skip wrapping.
-_UNTRUSTED_TOOL_NAMES = frozenset({"web_extract", "web_search"})
+# ``WebFetch`` and ``WebSearch`` are Claude Code's own web tools (claude-cli agent mode).
+_UNTRUSTED_TOOL_NAMES = frozenset({"web_extract", "web_search", "WebFetch", "WebSearch"})
 _UNTRUSTED_TOOL_PREFIXES = ("browser_", "mcp_")
 _UNTRUSTED_WRAP_MIN_CHARS = 32
 

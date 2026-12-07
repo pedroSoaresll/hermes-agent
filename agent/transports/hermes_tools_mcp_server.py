@@ -16,12 +16,14 @@ if __name__ == "__main__":
     except ModuleNotFoundError:
         pass  # a partial ``hermes update`` can leave the bootstrap unregistered
 
+import hashlib
 import inspect
 import json
 import logging
 import os
 import sys
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Callable, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,107 @@ EXPOSED_TOOLS: tuple[str, ...] = (
 )
 
 
+# Exported only when a profile's ``HERMES_MCP_ALLOWED_TOOLS`` names it: the codex transport starts this
+# server without that env and must keep today's set.
+OPTIONAL_TOOLS: tuple[str, ...] = ("cronjob_manage",)
+
+# Tools that end a kanban task. A fresh session after a kill repeats them: one completion per
+# (run id, tool, task), the run id coming from the env the provider wrote, never from an argument.
+_TERMINAL_TOOLS = frozenset({
+    "kanban_complete", "kanban_block", "kanban_schedule", "kanban_request_review", "kanban_request_changes",
+})
+
+
+def _allowlist(env: Mapping[str, str]) -> list[str]:
+    return [n.strip() for n in (env.get("HERMES_MCP_ALLOWED_TOOLS") or "").split(",") if n.strip()]
+
+
+def explicit_selection(env: Mapping[str, str]) -> bool:
+    """Whether the profile named its tools (``HERMES_MCP_ALLOWED_TOOLS``) rather than taking today's set."""
+    return bool(_allowlist(env))
+
+
+def require_allowlist_in_agent_mode(env: Mapping[str, str]) -> None:
+    """F4: the claude-cli provider always writes a run id; a bridge started with one is serving agent mode
+    and fails closed without a list rather than exporting today's full set. The codex transport sets no
+    run id and keeps its set."""
+    if (env.get("HERMES_MCP_RUN_ID") or "").strip() and not explicit_selection(env):
+        raise ValueError("HERMES_MCP_ALLOWED_TOOLS is required in agent mode (HERMES_MCP_RUN_ID is set): "
+                         "refusing to serve a tool set nobody named")
+
+
+def call_allowed(tool_name: str, env: Mapping[str, str]) -> bool:
+    """F4: with a list, only its tools run, checked again when the call arrives."""
+    return not explicit_selection(env) or tool_name in _allowlist(env)
+
+
+def selected_tools(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """The tools to export. ``HERMES_MCP_ALLOWED_TOOLS`` (comma list) narrows today's set, plus the
+    optional ones it names; unset or empty means exactly ``EXPOSED_TOOLS``. A name in neither set is an error."""
+    env = os.environ if env is None else env
+    names = _allowlist(env)
+    if not names:
+        return EXPOSED_TOOLS
+    known = (*EXPOSED_TOOLS, *OPTIONAL_TOOLS)
+    if unknown := sorted({n for n in names if n not in known}):
+        raise ValueError(f"HERMES_MCP_ALLOWED_TOOLS names tools this server does not export: {', '.join(unknown)}")
+    return tuple(n for n in known if n in names)
+
+
+def idempotent_dispatch(tool_name: str, args: dict[str, Any], dispatch: Callable[[str, dict[str, Any]], str],
+                        env: Mapping[str, str] | None = None) -> str:
+    """Run ``dispatch`` once per (run id, tool, task) for a task-ending kanban tool; a repeat returns the
+    recorded result. The claim is created ``O_EXCL`` before the call and filled after it, so a kill
+    in between leaves a claim without a result: that repeat is told to check the task instead of
+    running a second completion (at most once). A call that raises releases its claim."""
+    env = os.environ if env is None else env
+    run_id = (env.get("HERMES_MCP_RUN_ID") or "").strip()
+    if not run_id or tool_name not in _TERMINAL_TOOLS:
+        return dispatch(tool_name, args)
+    task_id = str(args.get("task_id") or env.get("HERMES_KANBAN_TASK") or "")
+    key = hashlib.sha256(f"{run_id}\0{tool_name}\0{task_id}".encode()).hexdigest()
+    if env.get("HERMES_HOME"):
+        home = Path(env["HERMES_HOME"])
+    else:
+        from hermes_constants import get_hermes_home
+        home = get_hermes_home()
+    directory = home / "mcp-idempotency"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{key}.json"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        try:
+            return str(json.loads(path.read_text(encoding="utf-8-sig"))["result"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return json.dumps({"error": (
+                f"an earlier {tool_name} for task {task_id or '(current)'} in this run started but never recorded "
+                "its outcome; check the task with kanban_show before doing anything else"), "tool": tool_name})
+    try:
+        result = dispatch(tool_name, args)
+    except BaseException:
+        os.close(fd)
+        path.unlink(missing_ok=True)
+        raise
+    if _is_error_payload(result):  # a refused or failed call is not a completion: a retry may try again
+        os.close(fd)
+        path.unlink(missing_ok=True)
+        return result
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"result": result}))
+        fh.flush()
+        os.fsync(fh.fileno())
+    return result
+
+
+def _is_error_payload(result: Any) -> bool:
+    try:
+        body = json.loads(result) if isinstance(result, str) else result
+    except ValueError:
+        return False
+    return isinstance(body, dict) and bool(body.get("error"))
+
+
 def _build_server() -> Any:
     """Create the MCP server with Hermes tools attached (lazy imports: importable without ``mcp``)."""
     try:
@@ -77,6 +180,7 @@ def _build_server() -> Any:
 
     from model_tools import get_tool_definitions, handle_function_call
 
+    require_allowlist_in_agent_mode(os.environ)
     mcp = MCPServer(
         HERMES_TOOLS_MCP_SERVER_NAME,
         instructions=(
@@ -88,21 +192,43 @@ def _build_server() -> Any:
         ),
     )
 
+    names = selected_tools()
+    explicit = explicit_selection(os.environ)
+    # Audit F1: kanban tools register only behind the ``kanban`` toolset, and ``cronjob_manage`` only in
+    # an interactive or gateway session. A profile that names them asked for them, and this process is
+    # that profile's bridge: it selects exactly the toolsets of the named tools (which is also how the
+    # kanban opt-in reaches the schema build) and declares the gateway session for itself.
+    toolsets = None
+    if explicit:
+        from tools.registry import invalidate_check_fn_cache, registry
+
+        if "cronjob_manage" in names:
+            os.environ.setdefault("HERMES_GATEWAY_SESSION", "1")
+        invalidate_check_fn_cache()  # an earlier verdict was taken before this env existed
+
+        toolsets = sorted({t for n in names if (t := registry.get_toolset_for_tool(n))})
     # Authoritative Hermes schemas so MCP clients see the same parameter docs the model does.
     all_defs = {
         td["function"]["name"]: td["function"]
-        for td in (get_tool_definitions(quiet_mode=True) or [])
+        for td in (get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True,
+                                        skip_tool_search_assembly=explicit) or [])
         if isinstance(td, dict) and td.get("type") == "function"
     }
+    if explicit and (missing := [n for n in names if n not in all_defs]):
+        raise ValueError(f"HERMES_MCP_ALLOWED_TOOLS names tools that are not registered in this process: {', '.join(missing)}")
 
     def _make_handler(tool_name: str, schema: dict | None, description: str):
         # The SDK derives the input schema from the callable's signature, so synthesize it from the JSON Schema.
         sig, annots = _signature_from_schema(schema)
 
         def _dispatch(**kwargs: Any) -> str:
+            if not call_allowed(tool_name, os.environ):
+                return json.dumps({"error": f"tool {tool_name} is not allowed by HERMES_MCP_ALLOWED_TOOLS",
+                                   "tool": tool_name})
             try:
                 # Drop None so unset optionals aren't forwarded to the handler.
-                return handle_function_call(tool_name, {k: v for k, v in kwargs.items() if v is not None})
+                return idempotent_dispatch(
+                    tool_name, {k: v for k, v in kwargs.items() if v is not None}, handle_function_call)
             except Exception as exc:
                 logger.exception("tool %s raised", tool_name)
                 return json.dumps({"error": str(exc), "tool": tool_name})
@@ -114,7 +240,7 @@ def _build_server() -> Any:
         return _dispatch
 
     exposed_count = 0
-    for name in EXPOSED_TOOLS:
+    for name in names:
         spec = all_defs.get(name)
         if spec is None:
             logger.debug("skipping %s — not registered in this Hermes process", name)
@@ -128,7 +254,7 @@ def _build_server() -> Any:
             mcp.tool(name=name, description=description)(_make_handler(name, params_schema, description))
         exposed_count += 1
 
-    logger.info("hermes-tools MCP server registered %d/%d tools", exposed_count, len(EXPOSED_TOOLS))
+    logger.info("hermes-tools MCP server registered %d/%d tools", exposed_count, len(names))
     return mcp
 
 
@@ -146,7 +272,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         server = _build_server()
-    except ImportError as exc:
+    except (ImportError, ValueError) as exc:
         sys.stderr.write(f"hermes-tools MCP server cannot start: {exc}\n")
         return 2
     try:
