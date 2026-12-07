@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 _STATE = "session-state.jsonl"
+STATE_DIRNAME = "cc-state"  # beside cc-home and cc-work, never inside the run's reach by design (G2, G3)
 
 
 def session_uuid(hermes_session_id: str) -> str:

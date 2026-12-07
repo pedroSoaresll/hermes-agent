@@ -221,23 +221,29 @@ class ClaudeCLIClient:
         with stack:
             profile_root = get_hermes_home()
             run_uuid = session_store.session_uuid(session_id)
-            home = profile_root / "cc-home"
-            record = session_store.last_record(home, run_uuid)
-            probe = build_agent_request(messages, None, resume=False)
-            # Compressed or edited history: what Claude holds no longer matches what Hermes sends.
-            compressed = not (record and len(probe.prefix) >= record.get("count", 0)
-                              and session_store.digest(probe.prefix[:record.get("count", 0)]) == record.get("digest"))
-            resume = session_store.should_resume(home, run_uuid, compressed) and \
-                session_store.session_exists(home, run_uuid)
-            request = build_agent_request(messages, offered, resume=resume)
-            if not resume:
-                session_store.discard(home, run_uuid)
-            agents = settings.slot_dir.parent / "agents" / f"{self._home}.json"
-            agents = agents if agents.is_file() else None
-            dirs = agent_mode.prepare_dirs(
-                profile_root, run_uuid, None, settings.mcp_servers or agent_mode.default_mcp_servers(), agents,
-                request.system, settings.halt_hook, hermes_session_id=session_id,
-                allowed_tools=settings.mcp_allowed_tools)
+            try:
+                stack.enter_context(agent_mode.run_lock(profile_root, run_uuid))
+            except ClaudeCLIBusyError as exc:
+                raise _ExecutionSlotsBusy(str(exc)) from exc
+            # G3: resume decision and wipe are one step against the other sessions of this profile.
+            with agent_mode.profile_guard(profile_root):
+                home = profile_root / "cc-home"
+                record = session_store.last_record(home, run_uuid)
+                probe = build_agent_request(messages, None, resume=False)
+                # Compressed or edited history: what Claude holds no longer matches what Hermes sends.
+                compressed = not (record and len(probe.prefix) >= record.get("count", 0)
+                                  and session_store.digest(probe.prefix[:record.get("count", 0)]) == record.get("digest"))
+                resume = session_store.should_resume(home, run_uuid, compressed) and \
+                    session_store.session_exists(home, run_uuid)
+                request = build_agent_request(messages, offered, resume=resume)
+                if not resume:
+                    session_store.discard(home, run_uuid)
+                agents = settings.slot_dir.parent / "agents" / f"{self._home}.json"
+                agents = agents if agents.is_file() else None
+                dirs = agent_mode.prepare_dirs(
+                    profile_root, run_uuid, None, settings.mcp_servers or agent_mode.default_mcp_servers(), agents,
+                    request.system, settings.halt_hook, hermes_session_id=session_id,
+                    allowed_tools=settings.mcp_allowed_tools)
             model = tier_model_id(settings)
             argv = agent_mode.build_agent_argv(self._command, model, dirs, run_uuid, resume, agents, bare=False)
             env = agent_mode.build_agent_env(settings, dirs, self._home)

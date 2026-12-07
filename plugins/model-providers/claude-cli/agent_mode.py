@@ -9,6 +9,7 @@ argv and environment that go with them. Nothing here is reachable while ``execut
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import re
@@ -23,7 +24,8 @@ from typing import Any
 
 from hermes_constants import get_hermes_home
 
-from .errors import ClaudeCLIConfigError
+from . import process, session_store
+from .errors import ClaudeCLIBusyError, ClaudeCLIConfigError
 from .settings import PROFILE_ENV_GRANTS, ClaudeCLISettings, tier_model_id
 
 _NO_KUBE = "/dev/null"
@@ -180,15 +182,77 @@ def _clear_ancestors(work: Path, profile_root: Path) -> None:
                 "the Hermes home out from under that directory")
 
 
-def _wipe_instructions(home: Path, work: Path, session_uuid: str) -> None:
+def _wipe_instructions(home: Path, work: Path, session_uuid: str, live: set[str] = frozenset()) -> None:
     """G8/G15: a file planted in either directory by an earlier session must not steer this one."""
     for name in ("CLAUDE.md", "CLAUDE.local.md"):
         _remove(home / name)
     _wipe_tree(work)
-    _wipe_config_dir(home / ".claude", session_uuid)
+    _wipe_config_dir(home / ".claude", session_uuid, live)
 
 
-def _wipe_config_dir(config: Path, session_uuid: str) -> None:
+def state_dir(profile_root: Path) -> Path:
+    """Where Hermes keeps what a run must not write: the session key and the run locks. A sibling of
+    ``cc-home`` and ``cc-work``, never the run's HOME and never its cwd or an ancestor of either that
+    Claude Code is told about; mode 0700."""
+    path = profile_root / session_store.STATE_DIRNAME
+    if path.is_symlink():
+        path.unlink()
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(0o700)
+    return path
+
+
+def _lock_path(profile_root: Path, session: str) -> Path:
+    locks = state_dir(profile_root) / "locks"
+    locks.mkdir(exist_ok=True)
+    return locks / (re.sub(r"[^A-Za-z0-9._-]", "_", session) + ".lock")
+
+
+@contextlib.contextmanager
+def run_lock(profile_root: Path, session: str):
+    """G3: held for the whole of a run of ``session``. ``flock`` conflicts between two opens even
+    inside one process (the exec pool is global, so two sessions of a profile run side by side in the
+    gateway), and a holder that dies releases it by itself. A second run of the same session is refused."""
+    handle = process._try_lock(_lock_path(profile_root, session))
+    if handle is None:
+        raise ClaudeCLIBusyError(f"claude-cli: session {session} already has a run in flight")
+    try:
+        yield
+    finally:
+        handle.close()
+
+
+@contextlib.contextmanager
+def profile_guard(profile_root: Path):
+    """Serialises "decide whether to resume, then wipe" across the sessions of one profile, so a peer
+    that takes its run lock a moment later cannot lose files to a wipe already in progress."""
+    with open(state_dir(profile_root) / "wipe.lock", "a", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def live_sessions(profile_root: Path, own: str) -> set[str]:
+    """Sessions other than ``own`` whose run lock is held right now."""
+    live: set[str] = set()
+    locks = state_dir(profile_root) / "locks"
+    if not locks.is_dir():
+        return live
+    for path in locks.glob("*.lock"):
+        if path.stem == re.sub(r"[^A-Za-z0-9._-]", "_", own):
+            continue
+        handle = process._try_lock(path)
+        if handle is None:
+            live.add(path.stem)
+        else:
+            handle.close()
+    return live
+
+
+def _belongs_to(name: str, live: set[str]) -> bool:
+    return any(name == peer or name.startswith(peer + ".") for peer in live)
+
+
+def _wipe_config_dir(config: Path, session_uuid: str, live: set[str] = frozenset()) -> None:
     """F3: keep only ``projects/*/<session_uuid>.jsonl``, and only as a regular file. The name is
     checked against a uuid pattern; links (of the config directory, ``projects``, a project folder or
     the session file) are removed and never followed."""
@@ -198,8 +262,11 @@ def _wipe_config_dir(config: Path, session_uuid: str) -> None:
     _open_up(config)
     wanted = f"{session_uuid}.jsonl" if _SESSION_FILE.fullmatch(f"{session_uuid}.jsonl") else None
     for entry in config.iterdir():
-        if entry.name != "projects":
-            _remove(entry)
+        # ``.claude.json`` is one file shared by every run of the profile: while a peer is running it stays.
+        if entry.name == "projects" or (live and (_belongs_to(entry.name, live) or entry.name.startswith(".claude.json"))
+                                        and not entry.is_symlink()):
+            continue
+        _remove(entry)
     projects = config / "projects"
     if projects.is_symlink() or not projects.is_dir():
         _remove(projects)
@@ -209,7 +276,11 @@ def _wipe_config_dir(config: Path, session_uuid: str) -> None:
             _remove(folder)
             continue
         for item in folder.iterdir():
-            if item.name != wanted or item.is_symlink() or not item.is_file():
+            if item.is_symlink():
+                _remove(item)
+            elif _belongs_to(item.name, live):
+                continue  # a run of another session is using it
+            elif item.name != wanted or not item.is_file():
                 _remove(item)
         if not any(folder.iterdir()):
             folder.rmdir()
@@ -240,7 +311,7 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
         path.mkdir(parents=True, exist_ok=True)
     _clear_ancestors(work, profile_root)
     # Adopt before the wipe: the wipe keeps only ``projects/`` and the session lives there.
-    _wipe_instructions(home, work, session_uuid)
+    _wipe_instructions(home, work, session_uuid, live_sessions(profile_root, session_uuid))
     _adopt_session(home, session_uuid, work)
     if agents is not None and not Path(agents).is_file():
         raise FileNotFoundError(f"claude-cli agents file {agents} does not exist")

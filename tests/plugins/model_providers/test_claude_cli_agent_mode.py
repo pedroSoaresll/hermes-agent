@@ -772,3 +772,68 @@ def test_g1_a_dot_claude_rule_above_the_root_stops_the_run(tmp_path):
     (tmp_path / ".claude" / "rules" / "r.md").write_text("PLANTED", encoding="utf-8")
     with pytest.raises(_module("errors").ClaudeCLIConfigError, match="rules"):
         _prepare(tmp_path / "x")
+
+
+def _live_run(tmp_path, session):
+    """What the client holds for the whole of a run."""
+    return _module("agent_mode").run_lock(tmp_path / "profile", session)
+
+
+def _write_session_files(tmp_path, session, folder="-p"):
+    config = tmp_path / "profile" / "cc-home" / ".claude"
+    project = config / "projects" / folder
+    (project / session).mkdir(parents=True, exist_ok=True)
+    (project / session / "tool-results.txt").write_text("sidecar", encoding="utf-8")
+    (project / f"{session}.jsonl").write_text("{}\n", encoding="utf-8")
+    (config / ".claude.json").write_text('{"x": 1}', encoding="utf-8")
+    (config / "settings.json").write_text('{"hooks": {}}', encoding="utf-8")
+    return config, project
+
+
+def test_g3_a_live_sessions_files_survive_another_sessions_prepare(tmp_path):
+    config, project = _write_session_files(tmp_path, UUID)
+    with _live_run(tmp_path, UUID):
+        _prepare(tmp_path, session=OTHER)
+    assert (project / f"{UUID}.jsonl").read_text(encoding="utf-8") == "{}\n"
+    assert (project / UUID / "tool-results.txt").exists()
+    assert (config / ".claude.json").exists()
+    assert not (config / "settings.json").exists(), "steering state is still wiped"
+
+
+def test_g3_a_finished_sessions_files_are_wiped_by_the_next_prepare(tmp_path):
+    config, project = _write_session_files(tmp_path, UUID)
+    with _live_run(tmp_path, UUID):
+        pass
+    _prepare(tmp_path, session=OTHER)
+    assert not (project / UUID).exists() and not (project / f"{UUID}.jsonl").exists()
+    assert not (config / ".claude.json").exists()
+
+
+def test_g3_two_prepares_in_threads_leave_the_live_session_alone(tmp_path):
+    config, project = _write_session_files(tmp_path, UUID)
+    errors = []
+
+    def other():
+        try:
+            for _ in range(5):
+                _prepare(tmp_path, session=OTHER)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    with _live_run(tmp_path, UUID):
+        threads = [threading.Thread(target=other) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert errors == []
+    assert (project / f"{UUID}.jsonl").exists() and (project / UUID / "tool-results.txt").exists()
+
+
+def test_g3_one_session_cannot_run_twice_at_once(tmp_path):
+    with _live_run(tmp_path, UUID):
+        with pytest.raises(_module("errors").ClaudeCLIBusyError):
+            with _live_run(tmp_path, UUID):
+                pass
+    with _live_run(tmp_path, UUID):
+        pass  # released with the first
