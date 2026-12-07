@@ -42,6 +42,7 @@ class RunDirs:
     mcp: Path
     append: Path
     tmp: Path
+    hook: Path | None = None
 
 
 def default_mcp_servers() -> dict[str, Any]:
@@ -408,6 +409,23 @@ def _write(path: Path, text: str) -> None:
     path.chmod(0o600)
 
 
+def _require_hook(hook: Path | str) -> Path:
+    """The PreToolUse hook is the only halt check inside a run, and Claude Code treats a hook it cannot
+    run as a non-blocking error: the tool runs. So agent mode starts only with an absolute path to an
+    executable regular file, never a link (a link is retargetable after the check)."""
+    path = Path(hook)
+    try:
+        mode = os.lstat(path).st_mode if path.is_absolute() else None
+    except OSError as exc:
+        raise ClaudeCLIConfigError(
+            f"claude-cli agent mode: halt hook {path} is missing ({exc.strerror}); refusing to run") from exc
+    if mode is None or stat.S_ISLNK(mode) or not stat.S_ISREG(mode) or not os.access(path, os.X_OK):
+        raise ClaudeCLIConfigError(
+            f"claude-cli agent mode: halt hook {path} is not an absolute path to an executable regular file; "
+            "refusing to run")
+    return path
+
+
 def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mcp_servers: Mapping[str, Any],
                  agents: Path | None, append_text: str, hook: Path | str, *, hermes_session_id: str = "",
                  hermes_home: Path | None = None, allowed_tools: Iterable[str] = ()) -> RunDirs:
@@ -421,6 +439,7 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
         raise ClaudeCLIConfigError(
             "claude_cli.mcp_allowed_tools must name the bridge tools this profile may use: agent mode "
             "refuses to start without it")
+    hook = _require_hook(hook)
     home = profile_root / "cc-home"
     _check_owned(profile_root, _owned_paths(profile_root, home, workdir or profile_root / "cc-work"))
     work = workdir if workdir is not None else _work_dir(profile_root, session_uuid)
@@ -451,7 +470,7 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
         entry["env"] = {**(spec.get("env") or {}), **identity}
         servers[name] = entry
     dirs = RunDirs(home=home, work=work, settings=run / "settings.json", mcp=run / "mcp.json",
-                   append=run / "append-system-prompt.txt", tmp=tmp)
+                   append=run / "append-system-prompt.txt", tmp=tmp, hook=hook)
     _write(dirs.settings, json.dumps(settings, indent=2))
     _write(dirs.mcp, json.dumps({"mcpServers": servers}, indent=2))
     _write(dirs.append, append_text)
@@ -469,6 +488,9 @@ def verify_before_exec(profile_root: Path, dirs: RunDirs) -> None:
             regular = False
         if not regular:
             raise ClaudeCLIConfigError(f"claude-cli agent mode: {path} is not a regular file; refusing to run")
+    if dirs.hook is None:
+        raise ClaudeCLIConfigError("claude-cli agent mode: no halt hook was prepared; refusing to run")
+    _require_hook(dirs.hook)
     _clear_ancestors(dirs.work, profile_root, remove=False)
 
 
