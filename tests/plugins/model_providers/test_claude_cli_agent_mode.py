@@ -810,7 +810,7 @@ def test_g3_a_finished_sessions_files_are_wiped_by_the_next_prepare(tmp_path):
 
 
 def test_g3_two_prepares_in_threads_leave_the_live_session_alone(tmp_path):
-    config, project = _write_session_files(tmp_path, UUID)
+    _config, project = _write_session_files(tmp_path, UUID)
     errors = []
 
     def other(session):
@@ -818,7 +818,7 @@ def test_g3_two_prepares_in_threads_leave_the_live_session_alone(tmp_path):
             for _ in range(5):  # what the client does: the guard serialises the wipes of one profile
                 with _module("agent_mode").profile_guard(tmp_path / "profile"):
                     _prepare(tmp_path, session=session)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             errors.append(exc)
 
     with _live_run(tmp_path, UUID):
