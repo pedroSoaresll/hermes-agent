@@ -66,10 +66,14 @@ Claude Code runs the shell, file, web, git, docker and kubectl tools itself, und
 - Sessions: `--session-id` / `--resume` on a uuid5 of the Hermes session id, resumed only after a clean
   result and an unchanged history prefix. After a kill, timeout or compression a fresh session starts
   under the same id, seeded with the text-only transcript.
-- Dirs: `<profile>/cc-home` (session store) and `<profile>/cc-work/<session>`. `settings.json`,
-  `mcp.json` and the system-prompt addendum are rewritten on every call; planted `CLAUDE.md` and
-  `.claude/` are removed (the session store is kept). Sessions run without `--bare`, because
-  `--bare` skips the halt hook.
+- Dirs: `<profile>/cc-home` (session store) and a fresh `<profile>/cc-work/<session>-<nonce>` per run
+  (earlier ones of the session are pruned). `settings.json`, `mcp.json` and the system-prompt addendum
+  are rewritten on every call; planted `CLAUDE.md` and `.claude/` are removed at any depth, and the
+  config dir keeps only `projects/*/<uuid>.jsonl` of the session being resumed (moved under the new
+  work dir's folder). Sessions run without `--bare`, because `--bare` skips the halt hook.
+- Env: the child gets a fixed base plus, per profile, only the credential-path variables granted by
+  the profile's built-in grant (`sre-ops`) or `claude_cli.env_allow` (`GH_CONFIG_DIR`, `AWS_*`,
+  `DOCKER_*`). `claude_cli.mcp_allowed_tools` is required in agent mode: without it nothing starts.
 - Liveness: `inactivity_seconds` (300) without a stream line kills the group unless a process started
   since the stream began (a tool's, not a long-lived MCP server's) is still running or a tool call is
   in flight; `hard_cap_seconds` (3600) kills regardless. Hermes aborts a model call after its API
