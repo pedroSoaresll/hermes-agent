@@ -42,6 +42,16 @@ ALREADY_ADMITTED_REPLY = ('⚠️ Hermes already received a different message un
                           'version was not saved. Send it again as a new message to continue.')
 
 
+def _turn_running(authority, event) -> bool:
+    """A turn is running for this event's conversation (the gateway's running-agent table)."""
+    runner = getattr(authority, 'runner', None)
+    try:
+        key = runner.session_store._generate_session_key(event.source)
+        return bool(key) and key in runner._running_agents
+    except Exception:
+        return False
+
+
 async def admit_message(authority, event):
     from gateway.session_authority import messaging_admission
     accepted, committed = busy_acceptance.get(), busy_commit.get()
@@ -73,6 +83,10 @@ async def admit_message(authority, event):
             # resolves to its row in ``reconcile_native_retry``): the earlier message is the one that runs.
             logger.warning('Native message %s refused: its id is already admitted with other content',
                            getattr(event, 'message_id', None))
+            if _turn_running(authority, event):
+                # The admitted version is being answered right now (a link unfurl or edit of the message
+                # that started this turn): asking the person to resend would only interrupt that turn.
+                return None
             return ALREADY_ADMITTED_REPLY
         if exc.reason != 'queue_full':
             raise
