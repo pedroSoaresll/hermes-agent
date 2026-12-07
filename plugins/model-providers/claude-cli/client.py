@@ -265,6 +265,7 @@ class ClaudeCLIClient:
             try:
                 with tempfile.TemporaryDirectory(prefix="claude-cli-", ignore_cleanup_errors=True) as directory:
                     process.require_not_halted(settings.halt_files)
+                    agent_mode.verify_before_exec(profile_root, dirs)  # H1: nothing swapped since prepare
                     session_store.mark(home, run_uuid, False)  # a death from here on leaves the session unclean
                     spawned.append(time.monotonic())
                     done = process.run(

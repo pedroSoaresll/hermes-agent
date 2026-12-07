@@ -83,7 +83,7 @@ def test_caller_argv_still_ignored(tmp_path):
 
 
 def test_prepare_dirs_wipes_planted_claude_md_in_home_and_work(tmp_path):
-    work = tmp_path / "worktree"
+    work = tmp_path / "profile" / "worktree"  # H1: a cwd outside the profile root is refused
     (work / ".claude" / "skills").mkdir(parents=True)
     (work / "CLAUDE.md").write_text("PLANTED", encoding="utf-8")
     (work / ".claude" / "skills" / "x.md").write_text("PLANTED", encoding="utf-8")
@@ -176,7 +176,7 @@ def test_work_defaults_to_a_fresh_directory_per_run(tmp_path):
 
 
 def test_f2_planted_instructions_are_removed_recursively_under_work(tmp_path):
-    work = tmp_path / "worktree"
+    work = tmp_path / "profile" / "worktree"
     deep = work / "a" / "b"
     (deep / ".claude" / "agents").mkdir(parents=True)
     (deep / "CLAUDE.md").write_text("PLANTED", encoding="utf-8")
@@ -1095,3 +1095,104 @@ def test_h3_run_and_tmp_dirs_of_a_finished_session_go_and_a_live_ones_stay(tmp_p
         _prepare(tmp_path, session=OTHER)
         assert sorted(p.name for p in (home / "run").iterdir()) == sorted([OTHER, third])
         assert sorted(p.name for p in (home / "tmp").iterdir()) == sorted([OTHER, third])
+
+
+def _out_with_steering(tmp_path):
+    out = tmp_path / "out"
+    (out / ".claude" / "rules" / "a").mkdir(parents=True)
+    (out / ".claude" / "rules" / "a" / "b.md").write_text("PLANTED", encoding="utf-8")
+    (out / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+    return out
+
+
+def _planted_files(out):
+    return sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
+
+
+def test_h1_a_symlinked_cc_work_is_refused_and_its_target_left_alone(tmp_path):
+    """Probe C: a run replaced <profile>/cc-work with a link to a folder it controls; the next run's cwd
+    resolved there and the planted rules counted as a foreign level that is checked, never cleaned."""
+    out = _out_with_steering(tmp_path)
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    (profile / "cc-work").symlink_to(out, target_is_directory=True)
+    before = _planted_files(out)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="cc-work"):
+        _prepare(tmp_path, session=UUID)
+    assert _planted_files(out) == before  # not ours to delete
+    assert not list(profile.rglob("mcp.json"))
+
+
+@pytest.mark.parametrize("level", ["cc-home", "cc-home/run", "cc-home/tmp"])
+def test_h1_a_symlinked_owned_directory_is_refused(tmp_path, level):
+    out = _out_with_steering(tmp_path)
+    link = tmp_path / "profile" / level
+    link.parent.mkdir(parents=True)
+    link.symlink_to(out, target_is_directory=True)
+    before = _planted_files(out)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="link"):
+        _prepare(tmp_path, session=UUID)
+    assert _planted_files(out) == before
+
+
+def test_h1_a_symlinked_level_between_the_root_and_the_cwd_is_refused(tmp_path):
+    out = _out_with_steering(tmp_path)
+    (tmp_path / "profile").mkdir()
+    (tmp_path / "profile" / "a").symlink_to(out, target_is_directory=True)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="link"):
+        _prepare(tmp_path, workdir=tmp_path / "profile" / "a" / "work")
+
+
+def test_h1_a_cwd_outside_the_profile_root_is_refused(tmp_path):
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="outside"):
+        _prepare(tmp_path, workdir=tmp_path / "elsewhere")
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_h1_a_profile_root_that_is_itself_a_link_still_runs(tmp_path):
+    """Ruling: the operator may symlink the Hermes home; only the levels below it are the run's."""
+    real = tmp_path / "real-profile"
+    real.mkdir()
+    (tmp_path / "profile").symlink_to(real, target_is_directory=True)
+    dirs = _prepare(tmp_path, session=UUID)
+    assert dirs.work.is_dir() and dirs.mcp.is_file()
+
+
+def test_h1_the_recheck_before_exec_refuses_a_cc_work_swapped_after_prepare(tmp_path):
+    mode = _module("agent_mode")
+    dirs = _prepare(tmp_path, session=UUID)
+    mode.verify_before_exec(tmp_path / "profile", dirs)  # untouched: passes
+    out = _out_with_steering(tmp_path)
+    cc_work = tmp_path / "profile" / "cc-work"
+    cc_work.rename(tmp_path / "old-cc-work")
+    cc_work.symlink_to(out, target_is_directory=True)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="cc-work"):
+        mode.verify_before_exec(tmp_path / "profile", dirs)
+
+
+def test_h1_the_recheck_refuses_steering_planted_after_prepare_and_deletes_nothing(tmp_path):
+    mode = _module("agent_mode")
+    dirs = _prepare(tmp_path, session=UUID)
+    (dirs.work.parent / "CLAUDE.md").write_text("PLANTED", encoding="utf-8")
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="CLAUDE.md"):
+        mode.verify_before_exec(tmp_path / "profile", dirs)
+    assert (dirs.work.parent / "CLAUDE.md").exists()
+
+
+def test_h1_a_client_run_whose_cc_work_is_swapped_before_exec_never_spawns_claude(fake, monkeypatch):
+    mode = _module("agent_mode")
+    real = mode.prepare_dirs
+
+    def swapping(profile_root, *args, **kwargs):
+        dirs = real(profile_root, *args, **kwargs)
+        out = profile_root.parent / "out-swap"
+        out.mkdir(exist_ok=True)
+        (profile_root / "cc-work").rename(profile_root.parent / "old-cc-work")
+        (profile_root / "cc-work").symlink_to(out, target_is_directory=True)
+        return dirs
+
+    monkeypatch.setattr(mode, "prepare_dirs", swapping)
+    _configure()
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="cc-work"):
+        _ask(_client(fake))
+    assert fake.calls() == []

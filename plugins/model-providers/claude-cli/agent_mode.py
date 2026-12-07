@@ -110,6 +110,44 @@ def _wipe_tree(root: Path) -> None:
                 dirnames.remove(name)
 
 
+def _check_owned(profile_root: Path, paths: Iterable[Path]) -> None:
+    """H1: every directory Hermes owns below the profile root (``cc-work``, the cwd and each level up
+    to the root, ``cc-home``, ``run``, ``tmp``) must be a real directory inside the root. A run can
+    swap any of them for a link to a folder it controls; ``mkdir(exist_ok=True)``, ``iterdir`` and
+    Claude's own ancestor walk would all follow it. Each component is ``lstat``-ed from the root down
+    (O_NOFOLLOW semantics); a link, a non-directory or a path outside the root refuses the run. The
+    root itself is resolved: the operator may link the Hermes home, a run cannot replace it."""
+    lexical, root = Path(os.path.abspath(profile_root)), profile_root.resolve()
+    for path in paths:
+        absolute = Path(os.path.abspath(path))
+        for base in (lexical, root):
+            if absolute == base or base in absolute.parents:
+                rel = absolute.relative_to(base)
+                break
+        else:
+            raise ClaudeCLIConfigError(
+                f"claude-cli agent mode: {path} lies outside the profile root {profile_root}; refusing to run there")
+        current = root
+        for part in rel.parts:
+            current = current / part
+            try:
+                mode = os.lstat(current).st_mode
+            except FileNotFoundError:
+                break  # created below, by us, with mkdir (which never follows a link it creates)
+            except OSError as exc:
+                raise ClaudeCLIConfigError(f"claude-cli agent mode: cannot inspect {current}: {exc.strerror}") from exc
+            if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+                kind = "a link" if stat.S_ISLNK(mode) else "not a directory"
+                raise ClaudeCLIConfigError(
+                    f"claude-cli agent mode: {current} is {kind}; a run may have replaced it, refusing to run")
+        if os.path.lexists(absolute) and root not in (resolved := absolute.resolve()).parents and resolved != root:
+            raise ClaudeCLIConfigError(f"claude-cli agent mode: {path} resolves outside the profile root; refusing")
+
+
+def _owned_paths(profile_root: Path, home: Path, work: Path) -> list[Path]:
+    return [profile_root / "cc-work", home, home / "run", home / "tmp", work]
+
+
 def _work_dir(profile_root: Path, session_uuid: str) -> Path:
     """F2: a fresh directory for this run, so nothing a previous run (or anyone) left in the working
     directory is there at launch. Earlier directories of the same session are pruned: Hermes has one
@@ -165,7 +203,7 @@ def _loaded_above(directory: Path) -> list[Path]:
     return found
 
 
-def _clear_ancestors(work: Path, profile_root: Path) -> None:
+def _clear_ancestors(work: Path, profile_root: Path, *, remove: bool = True) -> None:
     """G1: a run can write ``<profile>/cc-work/CLAUDE.md`` or ``<profile>/CLAUDE.md`` and steer every
     later run that starts below it. Remove the instruction names at each owned level (not
     recursively) and refuse to start when one sits above the profile root: that directory is the
@@ -175,6 +213,9 @@ def _clear_ancestors(work: Path, profile_root: Path) -> None:
         for name in _INSTRUCTION_NAMES:
             candidate = directory / name
             if os.path.lexists(candidate):
+                if not remove:
+                    raise ClaudeCLIConfigError(
+                        f"claude-cli agent mode: {candidate} appeared after the run was prepared; refusing to run")
                 _remove(candidate)
     for directory in foreign:
         if found := _loaded_above(directory):
@@ -347,10 +388,12 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
             "claude_cli.mcp_allowed_tools must name the bridge tools this profile may use: agent mode "
             "refuses to start without it")
     home = profile_root / "cc-home"
+    _check_owned(profile_root, _owned_paths(profile_root, home, workdir or profile_root / "cc-work"))
     work = workdir if workdir is not None else _work_dir(profile_root, session_uuid)
     own = _session_dir_name(session_uuid)
     for path in (home, work, home / "run", home / "tmp"):
         path.mkdir(parents=True, exist_ok=True)
+    _check_owned(profile_root, _owned_paths(profile_root, home, work))
     _clear_ancestors(work, profile_root)
     live = live_sessions(profile_root, session_uuid)
     # Adopt before the wipe: the wipe keeps only ``projects/`` and the session lives there.
@@ -379,6 +422,20 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
     _write(dirs.mcp, json.dumps({"mcpServers": servers}, indent=2))
     _write(dirs.append, append_text)
     return dirs
+
+
+def verify_before_exec(profile_root: Path, dirs: RunDirs) -> None:
+    """H1/H6: the last check before ``claude`` starts, with the same functions ``prepare_dirs`` used.
+    It only refuses, never deletes: whatever changed since the prepare is reported, not cleaned."""
+    _check_owned(profile_root, [*_owned_paths(profile_root, dirs.home, dirs.work), dirs.mcp.parent, dirs.tmp])
+    for path in (dirs.settings, dirs.mcp, dirs.append):
+        try:
+            regular = stat.S_ISREG(os.lstat(path).st_mode)
+        except OSError:
+            regular = False
+        if not regular:
+            raise ClaudeCLIConfigError(f"claude-cli agent mode: {path} is not a regular file; refusing to run")
+    _clear_ancestors(dirs.work, profile_root, remove=False)
 
 
 def build_agent_argv(command: str, model: str, dirs: RunDirs, session_uuid: str, resume: bool,
