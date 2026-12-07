@@ -58,16 +58,18 @@ def should_resume(home: Path, session: str, compressed: bool) -> bool:
     return bool(record and record.get("clean") is True and not compressed)
 
 
+def _stored(home: Path, session: str) -> list[Path]:
+    """The session's own transcript files (exact name, regular, not behind a link)."""
+    return [p for p in (home / ".claude" / "projects").glob(f"*/{session}.jsonl")
+            if p.is_file() and not p.is_symlink() and not p.parent.is_symlink()]
+
+
 def discard(home: Path, session: str) -> None:
     """Remove the stored session so ``--session-id`` can create it again."""
-    for path in (home / ".claude" / "projects").glob(f"*/{session}*"):
+    for path in _stored(home, session):
         with contextlib.suppress(OSError):
-            if path.is_dir():
-                import shutil
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                path.unlink()
+            path.unlink()
 
 
 def session_exists(home: Path, session: str) -> bool:
-    return any((home / ".claude" / "projects").glob(f"*/{session}*"))
+    return bool(_stored(home, session))

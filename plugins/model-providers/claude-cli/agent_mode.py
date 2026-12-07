@@ -24,8 +24,9 @@ from hermes_constants import get_hermes_home
 from .settings import PROFILE_ENV_GRANTS, ClaudeCLISettings, tier_model_id
 
 _NO_KUBE = "/dev/null"
-# Not instructions: ``--resume`` needs the session store, so it is the one thing a wipe keeps.
-_KEEP_IN_CONFIG_DIR = frozenset({"projects"})
+# ``--resume`` needs exactly one file: ``projects/<cwd>/<session>.jsonl`` of the session being resumed.
+# Everything else in the config directory (settings, agents, skills, other sessions, sidecars) goes.
+_SESSION_FILE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl")
 
 
 @dataclass(frozen=True)
@@ -92,18 +93,38 @@ def _adopt_session(home: Path, session_uuid: str, work: Path) -> None:
         shutil.move(str(stored), str(target / stored.name))
 
 
-def _wipe_instructions(home: Path, work: Path) -> None:
+def _wipe_instructions(home: Path, work: Path, session_uuid: str) -> None:
     """G8/G15: a file planted in either directory by an earlier session must not steer this one."""
     for name in ("CLAUDE.md", "CLAUDE.local.md"):
         _remove(home / name)
     _wipe_tree(work)
-    config = home / ".claude"
-    if config.is_dir() and not config.is_symlink():
-        for entry in config.iterdir():
-            if entry.name not in _KEEP_IN_CONFIG_DIR:
-                _remove(entry)
-    else:
+    _wipe_config_dir(home / ".claude", session_uuid)
+
+
+def _wipe_config_dir(config: Path, session_uuid: str) -> None:
+    """F3: keep only ``projects/*/<session_uuid>.jsonl``, and only as a regular file. The name is
+    checked against a uuid pattern; links (of the config directory, ``projects``, a project folder or
+    the session file) are removed and never followed."""
+    if config.is_symlink() or not config.is_dir():
         _remove(config)
+        return
+    wanted = f"{session_uuid}.jsonl" if _SESSION_FILE.fullmatch(f"{session_uuid}.jsonl") else None
+    for entry in config.iterdir():
+        if entry.name != "projects":
+            _remove(entry)
+    projects = config / "projects"
+    if projects.is_symlink() or not projects.is_dir():
+        _remove(projects)
+        return
+    for folder in projects.iterdir():
+        if folder.is_symlink() or not folder.is_dir():
+            _remove(folder)
+            continue
+        for item in folder.iterdir():
+            if item.name != wanted or item.is_symlink() or not item.is_file():
+                _remove(item)
+        if not any(folder.iterdir()):
+            folder.rmdir()
 
 
 def _write(path: Path, text: str) -> None:
@@ -123,7 +144,7 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
     for path in (home, work, run, home / "tmp"):
         path.mkdir(parents=True, exist_ok=True)
     # Adopt before the wipe: the wipe keeps only ``projects/`` and the session lives there.
-    _wipe_instructions(home, work)
+    _wipe_instructions(home, work, session_uuid)
     _adopt_session(home, session_uuid, work)
     if agents is not None and not Path(agents).is_file():
         raise FileNotFoundError(f"claude-cli agents file {agents} does not exist")

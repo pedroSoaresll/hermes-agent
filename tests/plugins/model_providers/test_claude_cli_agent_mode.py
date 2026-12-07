@@ -101,6 +101,53 @@ def test_prepare_dirs_wipes_planted_claude_md_in_home_and_work(tmp_path):
     assert (home / ".claude" / "projects" / _module("agent_mode")._project_dir_name(work) / f"{UUID}.jsonl").exists()
 
 
+def test_f3_only_the_resumed_sessions_jsonl_survives(tmp_path):
+    home = tmp_path / "profile" / "cc-home"
+    projects = home / ".claude" / "projects"
+    keep = projects / "-p"
+    keep.mkdir(parents=True)
+    (keep / f"{UUID}.jsonl").write_text("MINE", encoding="utf-8")
+    (keep / f"{OTHER}.jsonl").write_text("another session", encoding="utf-8")
+    (keep / "notes.jsonl").write_text("not a uuid", encoding="utf-8")
+    (keep / f"{UUID}.jsonl.bak").write_text("suffix", encoding="utf-8")
+    (keep / UUID).mkdir()
+    (keep / UUID / "tool-results.txt").write_text("sidecar", encoding="utf-8")
+    (keep / "CLAUDE.md").write_text("PLANTED", encoding="utf-8")
+    (projects / "settings.json").write_text("{}", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / f"{UUID}.jsonl").write_text("ATTACKER", encoding="utf-8")
+    (projects / "-linked").symlink_to(outside, target_is_directory=True)
+    dirs = _prepare(tmp_path, session=UUID)
+    survivors = sorted(str(p.relative_to(projects)) for p in projects.rglob("*") if p.is_file() or p.is_symlink())
+    assert survivors == [f"{_module('agent_mode')._project_dir_name(dirs.work)}/{UUID}.jsonl"]
+    assert (projects / _module("agent_mode")._project_dir_name(dirs.work) / f"{UUID}.jsonl").read_text(encoding="utf-8") == "MINE"
+    assert (outside / f"{UUID}.jsonl").read_text(encoding="utf-8") == "ATTACKER"  # never followed
+
+
+def test_f3_a_symlinked_session_file_is_dropped_not_resumed(tmp_path):
+    home = tmp_path / "profile" / "cc-home"
+    folder = home / ".claude" / "projects" / "-p"
+    folder.mkdir(parents=True)
+    secret = tmp_path / "secret.jsonl"
+    secret.write_text("OUTSIDE", encoding="utf-8")
+    (folder / f"{UUID}.jsonl").symlink_to(secret)
+    dirs = _prepare(tmp_path, session=UUID)
+    assert not list((home / ".claude" / "projects").rglob("*.jsonl"))
+    assert secret.read_text(encoding="utf-8") == "OUTSIDE"
+    assert not _module("session_store").session_exists(home, UUID)
+    assert dirs.home == home
+
+
+def test_f3_a_session_that_is_not_a_uuid_keeps_nothing(tmp_path):
+    folder = tmp_path / "profile" / "cc-home" / ".claude" / "projects" / "-p"
+    folder.mkdir(parents=True)
+    (folder / "../x.jsonl").write_text("x", encoding="utf-8")
+    (folder / "abc.jsonl").write_text("x", encoding="utf-8")
+    _prepare(tmp_path, session="abc")
+    assert not list((tmp_path / "profile" / "cc-home" / ".claude" / "projects").rglob("*.jsonl"))
+
+
 def test_work_defaults_to_a_fresh_directory_per_run(tmp_path):
     first = _prepare(tmp_path, session="abc")
     root = tmp_path / "profile" / "cc-work"
