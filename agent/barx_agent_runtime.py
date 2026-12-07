@@ -25,6 +25,12 @@ logger = logging.getLogger(__name__)
 RUNTIME = "barx_agent"
 DEFAULT_COMMAND = ["sudo", "-n", "-u", "barx-agent", "-i", "--", "barx-agent"]
 _FILE_PREFIX = "FILE:"
+_BLOCKED_PREFIX = "BLOCKED:"
+_CARD_NOTE = (
+    "\n\n[Board card {card}. You have no kanban tools: the board is updated from your final reply. "
+    "End with the handoff summary. If you cannot finish without a person's input, start the final reply "
+    "with \"BLOCKED: <what you need>\".]"
+)
 _OUTBOX = "/var/lib/barx-agent/outbox"
 
 
@@ -114,6 +120,22 @@ class _Projector:
             agent._touch_activity("barx-agent event")
 
 
+def close_card(card: str, final: str, error: str | None, interrupted: bool) -> str:
+    """Kanban worker protocol on Claude Code's behalf: done from the final reply, blocked on BLOCKED: or a
+    failed run. An interrupted run leaves the card to the dispatcher. Returns the tool's JSON for the log."""
+    if interrupted:
+        return "interrupted: card left to the dispatcher"
+    from tools.kanban_tools import _handle_block, _handle_complete
+    text = (final or "").strip()
+    if error or not text:
+        return _handle_block({"reason": f"Barx agent run failed: {error or 'empty reply'}"[:2000],
+                              "kind": "transient"})
+    if text.upper().startswith(_BLOCKED_PREFIX):
+        return _handle_block({"reason": text[len(_BLOCKED_PREFIX):].strip()[:2000] or "needs input",
+                              "kind": "needs_input"})
+    return _handle_complete({"summary": text[:4000]})
+
+
 def deliverable_files(text: str) -> tuple[str, list[str]]:
     """`FILE: <name>` lines become Hermes `MEDIA:` lines for files in the agent's outbox (copied to Hermes' cache)."""
     lines, files = [], []
@@ -145,6 +167,7 @@ def _media_lines(key: str, files: list[str]) -> list[str]:
 def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], new_session: bool = False) -> dict[str, Any]:
     """Run one turn through barx-agent; returns the chat_completions result shape."""
     key, priority = conversation_key(agent)
+    card = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     argv = [*_command(), "run", "--key", key, "--priority", priority, *(["--new"] if new_session else [])]
     projector = _Projector(agent)
     started = time.monotonic()
@@ -167,7 +190,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
 
         watcher = threading.Thread(target=watch_interrupt, daemon=True)
         watcher.start()
-        child.stdin.write(_text_of(user_message))
+        child.stdin.write(_text_of(user_message) + (_CARD_NOTE.format(card=card) if card else ""))
         child.stdin.close()
         for line in child.stdout:
             with suppress(ValueError):
@@ -193,6 +216,12 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
     if interrupted:
         with suppress(Exception):
             agent.clear_interrupt()
+    if card:
+        try:
+            outcome = close_card(card, text, error, interrupted)
+        except Exception as exc:  # never lose the reply over the board write
+            outcome = f"close failed: {exc}"
+        logger.info("barx-agent card %s: %s", card, str(outcome)[:300])
     usage = (projector.result or {}).get("usage") or {}
     logger.info("barx-agent turn key=%s priority=%s outcome=%s run_s=%.1f tools=%d input=%s output=%s",
                 key, priority, "interrupted" if interrupted else ("error" if error else "ok"),
