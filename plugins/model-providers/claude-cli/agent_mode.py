@@ -290,7 +290,7 @@ def run_lock(profile_root: Path, session: str):
     """G3: held for the whole of a run of ``session``. ``flock`` conflicts between two opens even
     inside one process (the exec pool is global, so two sessions of a profile run side by side in the
     gateway), and a holder that dies releases it by itself. A second run of the same session is refused."""
-    handle = process._try_lock(_lock_path(profile_root, session))
+    handle = process.try_lock_regular(_lock_path(profile_root, session))
     if handle is None:
         raise ClaudeCLIBusyError(f"claude-cli: session {session} already has a run in flight")
     try:
@@ -303,7 +303,7 @@ def run_lock(profile_root: Path, session: str):
 def profile_guard(profile_root: Path):
     """Serialises "decide whether to resume, then wipe" across the sessions of one profile, so a peer
     that takes its run lock a moment later cannot lose files to a wipe already in progress."""
-    with open(state_dir(profile_root) / "wipe.lock", "a", encoding="utf-8") as handle:
+    with process.open_lock_file(state_dir(profile_root) / "wipe.lock") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
 
@@ -327,7 +327,7 @@ def live_sessions(profile_root: Path, own: str) -> set[str]:
             continue
         if path.stem == own:
             continue
-        handle = process._try_lock(path)
+        handle = process.try_lock_regular(path)
         if handle is None:
             live.add(path.stem)
         else:

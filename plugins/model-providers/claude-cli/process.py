@@ -6,6 +6,7 @@ import contextlib
 import logging
 import os
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -17,7 +18,8 @@ from typing import IO
 from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
 
 from .errors import (
-    ClaudeCLIBusyError, ClaudeCLIError, ClaudeCLIHaltedError, ClaudeCLIInterruptedError, ClaudeCLITimeoutError)
+    ClaudeCLIBusyError, ClaudeCLIConfigError, ClaudeCLIError, ClaudeCLIHaltedError, ClaudeCLIInterruptedError,
+    ClaudeCLITimeoutError)
 
 logger = logging.getLogger("hermes.claude_cli")
 _POLL_SECONDS = 0.05
@@ -61,6 +63,39 @@ def _try_lock(path: Path) -> IO[str] | None:
     return handle
 
 
+def open_lock_file(path: Path) -> IO[str]:
+    """Open a lock file a same-uid run could have replaced, fail closed: never block (a FIFO would
+    hang the open forever), never follow a symlink, and accept only a regular file. Anything else
+    raises ``ClaudeCLIConfigError`` instead of wedging the profile or leaking a raw ``OSError``."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        raise ClaudeCLIConfigError(f"claude-cli: lock {path} cannot be opened safely ({exc.strerror})") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ClaudeCLIConfigError(f"claude-cli: lock {path} is not a regular file; refusing to use it")
+        return os.fdopen(fd, "a", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def try_lock_regular(path: Path) -> IO[str] | None:
+    """``_try_lock`` over :func:`open_lock_file`: ``None`` when another opener holds the lock."""
+    import fcntl
+
+    handle = open_lock_file(path)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    except BaseException:
+        handle.close()
+        raise
+    return handle
+
+
 @contextlib.contextmanager
 def slot(directory: Path, count: int, wait_seconds: float, interrupted: threading.Event, *,
          pool: str = "chat") -> Iterator[None]:
@@ -71,11 +106,12 @@ def slot(directory: Path, count: int, wait_seconds: float, interrupted: threadin
     if pool not in _POOL_PREFIX:
         raise ValueError(f"unknown slot pool {pool!r}")
     prefix = _POOL_PREFIX[pool]
+    take = try_lock_regular if pool == "exec" else _try_lock  # exec locks sit where agent runs may reach
     directory.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + wait_seconds
     while True:
         for index in range(count):
-            if handle := _try_lock(directory / f"{prefix}-{index}.lock"):
+            if handle := take(directory / f"{prefix}-{index}.lock"):
                 with handle:
                     yield
                 return

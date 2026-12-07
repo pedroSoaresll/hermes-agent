@@ -3,6 +3,7 @@ tools itself. Plan 2026-12-06 Tasks 16 and 18. The ``claude`` binary is always t
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import importlib
 import json
@@ -1303,3 +1304,76 @@ def test_h6_a_refusal_before_the_spawn_releases_the_profile_guard(fake, monkeypa
     with pytest.raises(_module("errors").ClaudeCLIConfigError, match="refused before exec"):
         _ask(_client(fake))
     assert fake.calls() == [] and _guard_free()
+
+
+# R4: a same-uid run must not wedge a profile by planting a non-regular file at a lock path.
+def _lock_target(tmp_path, kind, name):
+    mode = _module("agent_mode")
+    root = tmp_path / "profile"
+    state = mode.state_dir(root)
+    locks = state / "locks"
+    locks.mkdir(exist_ok=True)
+    path = (state if name == "wipe.lock" else locks) / name
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "dir":
+        path.mkdir()
+    else:
+        (tmp_path / "elsewhere").write_text("x")
+        path.symlink_to(tmp_path / "elsewhere")
+    return root, path
+
+
+def _within_2s(fn, path):
+    outcome: list = []
+
+    def target():
+        try:
+            fn()
+            outcome.append(None)
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(2)
+    hung = worker.is_alive()
+    if hung:  # release the blocked open so the thread ends
+        with contextlib.suppress(OSError):
+            os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+        worker.join(2)
+    assert not hung, "lock open hung on a non-regular file"
+    return outcome[0]
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "dir"])
+def test_r4_profile_guard_refuses_a_non_regular_wipe_lock(tmp_path, kind):
+    mode, errors = _module("agent_mode"), _module("errors")
+    root, path = _lock_target(tmp_path, kind, "wipe.lock")
+
+    def enter():
+        with mode.profile_guard(root):
+            pass
+
+    assert isinstance(_within_2s(enter, path), errors.ClaudeCLIConfigError)
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "dir"])
+def test_r4_run_lock_refuses_a_non_regular_session_lock(tmp_path, kind):
+    mode, errors = _module("agent_mode"), _module("errors")
+    root, path = _lock_target(tmp_path, kind, f"{UUID}.lock")
+
+    def enter():
+        with mode.run_lock(root, UUID):
+            pass
+
+    assert isinstance(_within_2s(enter, path), errors.ClaudeCLIConfigError)
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "dir"])
+def test_r4_live_sessions_refuses_a_non_regular_peer_lock(tmp_path, kind):
+    mode, errors = _module("agent_mode"), _module("errors")
+    root, path = _lock_target(tmp_path, kind, f"{OTHER}.lock")
+    result = _within_2s(lambda: mode.live_sessions(root, UUID), path)
+    # a symlink is removed by the existing H4 sweep and must not hang; fifo/dir fail closed
+    assert result is None if kind == "symlink" else isinstance(result, errors.ClaudeCLIConfigError)
