@@ -786,6 +786,10 @@ def _write_session_files(tmp_path, session, folder="-p"):
     (project / session / "tool-results.txt").write_text("sidecar", encoding="utf-8")
     (project / f"{session}.jsonl").write_text("{}\n", encoding="utf-8")
     (config / ".claude.json").write_text('{"x": 1}', encoding="utf-8")
+    (config / "sessions").mkdir(exist_ok=True)
+    (config / "sessions" / "123.json").write_text("{}", encoding="utf-8")
+    (config / "backups").mkdir(exist_ok=True)
+    (config / "backups" / ".claude.json.backup.1").write_text("{}", encoding="utf-8")
     (config / "settings.json").write_text('{"hooks": {}}', encoding="utf-8")
     return config, project
 
@@ -797,6 +801,8 @@ def test_g3_a_live_sessions_files_survive_another_sessions_prepare(tmp_path):
     assert (project / f"{UUID}.jsonl").read_text(encoding="utf-8") == "{}\n"
     assert (project / UUID / "tool-results.txt").exists()
     assert (config / ".claude.json").exists()
+    # What a real claude writes at the top of its config directory while it runs (probed, claude -p).
+    assert (config / "sessions" / "123.json").exists() and (config / "backups" / ".claude.json.backup.1").exists()
     assert not (config / "settings.json").exists(), "steering state is still wiped"
 
 
@@ -894,17 +900,57 @@ def test_g2_a_jsonl_swapped_in_for_a_signed_session_is_not_resumed(tmp_path):
     assert store.should_resume(_home(tmp_path), UUID, compressed=False) is False
 
 
-def test_g2_a_forged_line_for_a_session_poisons_it_a_dropped_line_cannot_replay(tmp_path):
+def test_g2_the_newest_line_decides_a_forged_line_does_not_disable_the_session_for_good(tmp_path):
     store = _module("session_store")
     _stored_jsonl(tmp_path, UUID, "ONE\n")
     store.mark(_home(tmp_path), UUID, True)
-    _forge(tmp_path, UUID)  # appended after a valid clean record
+    _forge(tmp_path, UUID)  # appended after a valid clean record: the newest line is the forgery
     assert store.last_record(_home(tmp_path), UUID) is None
-    # An old signed record replayed over a newer transcript no longer matches it.
-    state = _home(tmp_path) / "session-state.jsonl"
-    state.write_text(state.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")
-    _stored_jsonl(tmp_path, UUID, "TWO\n")
     assert store.should_resume(_home(tmp_path), UUID, compressed=False) is False
+    store.mark(_home(tmp_path), UUID, True)  # the next clean run signs a newer line
+    assert store.should_resume(_home(tmp_path), UUID, compressed=False) is True
+
+
+def test_g2_dropping_the_unclean_line_cannot_replay_an_older_clean_record(tmp_path):
+    store = _module("session_store")
+    path = _stored_jsonl(tmp_path, UUID, "ONE\n")
+    store.mark(_home(tmp_path), UUID, True)
+    store.mark(_home(tmp_path), UUID, False)  # the next run starts ...
+    path.write_text("ONE\nTWO (written by the run that died)\n", encoding="utf-8")
+    state = _home(tmp_path) / "session-state.jsonl"
+    state.write_text(state.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")  # ... and the line goes
+    assert store.should_resume(_home(tmp_path), UUID, compressed=False) is False
+
+
+def test_g2_a_forged_line_costs_one_fresh_run_then_the_session_resumes_again(fake):
+    _configure()
+    client = _client(fake)
+    _ask(client, _history())
+    with open(get_hermes_home() / "cc-home" / "session-state.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"uuid": _flag(fake.calls()[0], "--session-id"), "clean": True, "count": 0, "digest": "x"}) + "\n")
+    second_turn = [*_history(), *_answered(""), {"role": "user", "content": "second question"}]
+    _ask(client, second_turn)
+    third_turn = [*second_turn, {"role": "assistant", "content": "ANSWER-TWO"}, {"role": "user", "content": "third"}]
+    _ask(client, third_turn)
+    first, second, third = fake.calls()
+    assert "--resume" not in second["argv"] and "--resume" in third["argv"]
+    assert _flag(third, "--resume") == _flag(first, "--session-id")
+
+
+def test_g2_state_written_before_signing_existed_starts_fresh_once_then_resumes(fake):
+    _configure()
+    client = _client(fake)
+    _ask(client, _history())
+    state = get_hermes_home() / "cc-home" / "session-state.jsonl"
+    legacy = [{k: v for k, v in json.loads(line).items() if k not in ("mac", "jsonl")}
+              for line in state.read_text(encoding="utf-8").splitlines()]
+    state.write_text("".join(json.dumps(r) + "\n" for r in legacy), encoding="utf-8")
+    second_turn = [*_history(), *_answered(""), {"role": "user", "content": "second question"}]
+    _ask(client, second_turn)
+    third_turn = [*second_turn, {"role": "assistant", "content": "ANSWER-TWO"}, {"role": "user", "content": "third"}]
+    _ask(client, third_turn)
+    _first, second, third = fake.calls()
+    assert "--resume" not in second["argv"] and "--resume" in third["argv"]
 
 
 def test_g2_the_key_lives_outside_cc_home_and_cc_work_and_is_private(tmp_path):

@@ -221,12 +221,13 @@ class ClaudeCLIClient:
         with stack:
             profile_root = get_hermes_home()
             run_uuid = session_store.session_uuid(session_id)
-            try:
-                stack.enter_context(agent_mode.run_lock(profile_root, run_uuid))
-            except ClaudeCLIBusyError as exc:
-                raise _ExecutionSlotsBusy(str(exc)) from exc
-            # G3: resume decision and wipe are one step against the other sessions of this profile.
+            # G3: resume decision and wipe are one step against the other sessions of this profile. The run
+            # lock is taken inside the guard, where no peer probe is holding it, and outlives it.
             with agent_mode.profile_guard(profile_root):
+                try:
+                    stack.enter_context(agent_mode.run_lock(profile_root, run_uuid))
+                except ClaudeCLIBusyError as exc:
+                    raise _ExecutionSlotsBusy(str(exc)) from exc
                 home = profile_root / "cc-home"
                 record = session_store.last_record(home, run_uuid)
                 probe = build_agent_request(messages, None, resume=False)

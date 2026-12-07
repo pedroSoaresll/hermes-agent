@@ -248,6 +248,10 @@ def live_sessions(profile_root: Path, own: str) -> set[str]:
     return live
 
 
+# Written at the top of CLAUDE_CONFIG_DIR by a running ``claude -p`` (probed): not named by session.
+_RUNTIME = frozenset({"sessions", "backups", ".last-cleanup"})
+
+
 def _belongs_to(name: str, live: set[str]) -> bool:
     return any(name == peer or name.startswith(peer + ".") for peer in live)
 
@@ -262,9 +266,10 @@ def _wipe_config_dir(config: Path, session_uuid: str, live: set[str] = frozenset
     _open_up(config)
     wanted = f"{session_uuid}.jsonl" if _SESSION_FILE.fullmatch(f"{session_uuid}.jsonl") else None
     for entry in config.iterdir():
-        # ``.claude.json`` is one file shared by every run of the profile: while a peer is running it stays.
-        if entry.name == "projects" or (live and (_belongs_to(entry.name, live) or entry.name.startswith(".claude.json"))
-                                        and not entry.is_symlink()):
+        # While a peer runs its runtime state stays: ``.claude.json`` (shared by every run of the profile),
+        # the pid registry, its backups, and anything named by the peer's id. None of it steers.
+        if entry.name == "projects" or (live and not entry.is_symlink() and (
+                _belongs_to(entry.name, live) or entry.name.startswith(".claude.json") or entry.name in _RUNTIME)):
             continue
         _remove(entry)
     projects = config / "projects"

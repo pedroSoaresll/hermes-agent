@@ -121,15 +121,15 @@ _SIGNED = ("uuid", "clean", "count", "digest", "jsonl")
 
 
 def last_record(home: Path, session: str) -> dict[str, Any] | None:
-    """The newest record of ``session``, or None when there is none or the session is untrusted: a line
-    for it whose signature does not verify poisons the whole session rather than falling back to an
-    earlier valid line, so appending a forgery or dropping the trailing unclean line gains nothing."""
+    """The newest record of ``session``, or None when there is none or its signature does not verify:
+    the newest line decides, so a forgery appended last gains nothing, and an earlier forged or legacy
+    unsigned line costs nothing once a signed one follows. Dropping a trailing line to replay an older
+    clean record fails the transcript seal, which no longer matches what the died run left."""
     try:
         lines = (home / _STATE).read_text(encoding="utf-8-sig").splitlines()
     except OSError:
         return None
-    newest: dict[str, Any] | None = None
-    for line in lines:
+    for line in reversed(lines):
         try:
             record = json.loads(line)
         except ValueError:
@@ -140,8 +140,8 @@ def last_record(home: Path, session: str) -> dict[str, Any] | None:
         fields = {name: record.get(name) for name in _SIGNED}
         if not isinstance(mac, str) or not hmac.compare_digest(mac, _sign(home, fields)):
             return None
-        newest = record
-    return newest
+        return record
+    return None
 
 
 def should_resume(home: Path, session: str, compressed: bool) -> bool:
