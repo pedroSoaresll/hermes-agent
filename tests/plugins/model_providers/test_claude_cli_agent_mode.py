@@ -1218,9 +1218,10 @@ def test_h1_a_client_run_whose_cc_work_is_swapped_before_exec_never_spawns_claud
     "skills/s/SKILL.md",         # probe B2: skills, commands and agents load from every parent
     "commands/c.md",
     "agents/a.md",
-    "settings.json",
-    "settings.local.json",
-    "output-styles/o.md",
+    "CLAUDE.md",                 # probe 2026-12-07: .claude/CLAUDE.md loads from an ancestor
+    "rules/x.md",
+    "output-styles/o.md",        # not probed: stays refused
+    "hooks/h.json",
     "unknown-thing.txt",         # fail closed: not on the allowlist
 ])
 def test_h2_anything_steering_or_unknown_in_a_dot_claude_above_the_root_refuses(tmp_path, planted):
@@ -1231,6 +1232,72 @@ def test_h2_anything_steering_or_unknown_in_a_dot_claude_above_the_root_refuses(
         _prepare(tmp_path / "x")
     assert target.read_text(encoding="utf-8") == "PLANTED"  # the operator's, never deleted
     assert not list((tmp_path / "x").rglob("mcp.json"))
+
+
+@pytest.mark.parametrize("planted", [
+    "settings.json",             # probe 2026-12-07: hooks/env never fired from an ancestor (cwd control did)
+    "settings.local.json",       # never read from an ancestor, nor from the cwd under --setting-sources project
+    "plugins/installed_plugins.json",  # plugins load only from CLAUDE_CONFIG_DIR (control loaded; ancestor did not)
+])
+def test_h2_settings_and_plugins_above_the_root_are_inert_and_run(tmp_path, planted):
+    target = tmp_path / ".claude" / planted
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('{"hooks": {"SessionStart": []}, "enabledPlugins": {"x@y": true}}', encoding="utf-8")
+    dirs = _prepare(tmp_path / "x")
+    assert dirs.mcp.is_file()
+    assert target.exists()
+
+
+def _hermes_user_config_dir(config):
+    """The tree found at /var/lib/hermes/.claude on the Hermes host (2026-12-07): the hermes user's own
+    Claude config, with the openviking-memory plugin installed in it."""
+    (config / "settings.json").parent.mkdir(parents=True)
+    (config / "settings.json").write_text(json.dumps({
+        "extraKnownMarketplaces": {"openviking": {"source": {"source": "directory", "path": "/x/examples"}}},
+        "enabledPlugins": {"openviking-memory@openviking": True}}), encoding="utf-8")
+    (config / ".last-cleanup").write_text("1", encoding="utf-8")
+    for d in ("backups", "sessions", "telemetry", "session-env/5d0b8ac0", "projects/-var-lib-hermes"):
+        (config / d).mkdir(parents=True)
+    (config / "backups" / ".claude.json.backup.1796398675879").write_text("{}", encoding="utf-8")
+    (config / "telemetry" / "1p_failed_events.json").write_text("{}", encoding="utf-8")
+    plugins = config / "plugins"
+    ov = plugins / "cache" / "openviking" / "openviking-memory" / "0.7.28"
+    for name in ("installed_plugins.json", "known_marketplaces.json", "store/openviking-memory_openviking-1.json",
+                 "store/cc-plugin-agents-md_builtin-b.json", "data/openviking-memory-openviking/.keep",
+                 "marketplaces/.keep"):
+        (plugins / name).parent.mkdir(parents=True, exist_ok=True)
+        (plugins / name).write_text("{}", encoding="utf-8")
+    for name in ("commands/ov.md", "skills/openviking-memory/SKILL.md", "skills/ov-memory-doctor/SKILL.md",
+                 "hooks/hooks.json", ".mcp.json", ".claude-plugin/plugin.json", "scripts/session-start.mjs"):
+        (ov / name).parent.mkdir(parents=True, exist_ok=True)
+        (ov / name).write_text("PLUGIN", encoding="utf-8")
+
+
+def test_h2_the_hermes_user_config_dir_above_the_profile_root_runs(tmp_path):
+    """The layout that blocked the first canary: nothing in it is read by a run whose CLAUDE_CONFIG_DIR
+    is the profile's cc-home (probe 2026-12-07, claude 2.1.333), so it must not refuse the run."""
+    _hermes_user_config_dir(tmp_path / ".claude")
+    dirs = _prepare(tmp_path / "x")
+    assert dirs.mcp.is_file()
+    assert (tmp_path / ".claude" / "plugins" / "installed_plugins.json").exists()
+
+
+@pytest.mark.parametrize("planted", ["rules/x.md", "skills/s/SKILL.md", "commands/c.md", "agents/a.md", "CLAUDE.md"])
+def test_h2_the_hermes_user_config_dir_plus_a_loaded_artifact_still_refuses(tmp_path, planted):
+    _hermes_user_config_dir(tmp_path / ".claude")
+    target = tmp_path / ".claude" / planted
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("PLANTED", encoding="utf-8")
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="above the profile root"):
+        _prepare(tmp_path / "x")
+
+
+def test_h2_a_plugins_dir_above_the_root_that_is_a_link_refuses(tmp_path):
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "plugins").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="plugins"):
+        _prepare(tmp_path / "x")
 
 
 def test_h2_a_link_inside_rules_above_the_root_refuses_and_is_not_followed(tmp_path):
