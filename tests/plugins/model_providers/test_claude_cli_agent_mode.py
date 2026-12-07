@@ -1196,3 +1196,56 @@ def test_h1_a_client_run_whose_cc_work_is_swapped_before_exec_never_spawns_claud
     with pytest.raises(_module("errors").ClaudeCLIConfigError, match="cc-work"):
         _ask(_client(fake))
     assert fake.calls() == []
+
+
+@pytest.mark.parametrize("planted", [
+    "rules/sub/x.md",            # probe B: rules were matched non-recursively
+    "rules/a/b/c/deep.md",
+    "skills/s/SKILL.md",         # probe B2: skills, commands and agents load from every parent
+    "commands/c.md",
+    "agents/a.md",
+    "settings.json",
+    "settings.local.json",
+    "output-styles/o.md",
+    "unknown-thing.txt",         # fail closed: not on the allowlist
+])
+def test_h2_anything_steering_or_unknown_in_a_dot_claude_above_the_root_refuses(tmp_path, planted):
+    target = tmp_path / ".claude" / planted
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("PLANTED", encoding="utf-8")
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="above the profile root"):
+        _prepare(tmp_path / "x")
+    assert target.read_text(encoding="utf-8") == "PLANTED"  # the operator's, never deleted
+    assert not list((tmp_path / "x").rglob("mcp.json"))
+
+
+def test_h2_a_link_inside_rules_above_the_root_refuses_and_is_not_followed(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / ".claude" / "rules").mkdir(parents=True)
+    (tmp_path / ".claude" / "rules" / "linked").symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="linked"):
+        _prepare(tmp_path / "x")
+
+
+def test_h2_a_dot_claude_above_the_root_that_is_a_link_refuses(tmp_path):
+    real = tmp_path / "dotfiles"
+    real.mkdir()
+    (tmp_path / "y").mkdir()
+    (tmp_path / "y" / ".claude").symlink_to(real, target_is_directory=True)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="above the profile root"):
+        _prepare(tmp_path / "y" / "x")
+
+
+def test_h2_empty_dirs_and_runtime_state_above_the_root_still_run(tmp_path):
+    config = tmp_path / ".claude"
+    for empty in ("rules/sub", "skills", "commands", "agents", "something-empty/deeper"):
+        (config / empty).mkdir(parents=True)
+    (config / ".credentials.json").write_text("{}", encoding="utf-8")
+    (config / ".claude.json").write_text("{}", encoding="utf-8")
+    (config / "projects" / "-p").mkdir(parents=True)
+    (config / "projects" / "-p" / f"{UUID}.jsonl").write_text("{}\n", encoding="utf-8")
+    (config / "todos").mkdir()
+    (config / "todos" / "t.json").write_text("[]", encoding="utf-8")
+    dirs = _prepare(tmp_path / "x")
+    assert dirs.mcp.is_file()

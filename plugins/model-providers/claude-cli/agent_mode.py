@@ -190,16 +190,50 @@ def _ancestor_levels(work: Path, profile_root: Path) -> tuple[list[Path], list[P
     return list(dict.fromkeys(owned)), list(dict.fromkeys(foreign))
 
 
+# H2: what a ``.claude`` above the profile root may hold. Claude Code's runtime state of a user config
+# directory: credentials, the account file and its backups, transcripts, todos, caches, history. None
+# of it is read as instructions by a run whose CLAUDE_CONFIG_DIR is elsewhere. Anything not named here
+# refuses the run unless it is an empty directory tree; links refuse wherever they are.
+_ABOVE_ALLOWED = frozenset({
+    ".credentials.json", "credentials.json", "projects", "todos", "statsig", "shell-snapshots", "sessions",
+    "backups", ".last-cleanup", "history.jsonl", "ide", "session-env", "file-history", "debug", "telemetry",
+    "cache", "paste-cache", "plans"})
+
+
+def _files_in(tree: Path) -> list[Path]:
+    """Every file or link under ``tree`` (``tree`` itself when it is not a real directory), without
+    following a link: a link is a finding, never a way in."""
+    if os.path.islink(tree) or not os.path.isdir(tree):
+        return [tree]
+    found: list[Path] = []
+    for current, dirnames, filenames in os.walk(tree, topdown=True, followlinks=False, onerror=_raise):
+        for name in (*dirnames, *filenames):
+            path = Path(current) / name
+            if name in filenames or os.path.islink(path):
+                found.append(path)
+    return sorted(found)
+
+
 def _loaded_above(directory: Path) -> list[Path]:
-    """What Claude Code would read from a directory Hermes does not own: ``CLAUDE.md``,
-    ``CLAUDE.local.md``, the ``AGENTS.md`` fallback, ``.claude/CLAUDE.md`` and ``.claude/rules/*.md``.
-    Anything else in ``.claude`` (credentials, settings of the operator) is not instructions."""
+    """What could steer a run from a directory Hermes does not own: ``CLAUDE.md``, ``CLAUDE.local.md``,
+    the ``AGENTS.md`` fallback, and in ``.claude`` anything but the runtime state in ``_ABOVE_ALLOWED``
+    and empty directories (H2: ``rules/**``, ``skills``, ``commands``, ``agents``, settings files ...,
+    checked recursively and fail closed). A ``.claude`` that is itself a link is a finding."""
     found = [directory / n for n in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md") if os.path.lexists(directory / n)]
     config = directory / ".claude"
-    found += [config / n for n in ("CLAUDE.md", "AGENTS.md") if os.path.lexists(config / n)]
-    rules = config / "rules"
-    if rules.is_dir():
-        found += sorted(rules.glob("*.md"))
+    if os.path.islink(config):
+        return [*found, config]
+    if not os.path.isdir(config):
+        return found
+    try:
+        entries = sorted(os.listdir(config))
+    except OSError as exc:
+        _raise(exc)
+    for name in entries:
+        entry = config / name
+        if (name in _ABOVE_ALLOWED or name.startswith(".claude.json")) and not os.path.islink(entry):
+            continue
+        found += _files_in(entry)
     return found
 
 
