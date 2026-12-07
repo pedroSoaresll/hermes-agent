@@ -8,6 +8,7 @@ import fcntl
 import importlib
 import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -34,6 +35,18 @@ SERVER = {"hermes-tools": {"command": "python3", "args": ["-m", "agent.transport
 
 def _module(name: str):
     return importlib.import_module(f"{type(get_provider_profile('claude-cli')).__module__}.{name}")
+
+
+@pytest.fixture(autouse=True)
+def _halt_hook(tmp_path_factory, monkeypatch):
+    """Agent mode refuses to start without an executable halt hook, and the production path
+    (/opt/hermes-cc-runner/hooks/cc-halt-hook.sh) does not exist on a test host."""
+    hook = tmp_path_factory.mktemp("hook") / "cc-halt-hook.sh"
+    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+    monkeypatch.setattr(sys.modules[__name__], "HOOK", hook)
+    monkeypatch.setattr(_module("settings"), "DEFAULT_HALT_HOOK", str(hook))
+    return hook
 
 
 def _settings(**section):
@@ -1477,3 +1490,51 @@ def test_r4_chat_slot_still_reports_busy_when_held(tmp_path):
         with pytest.raises(errors.ClaudeCLIBusyError):
             with process.slot(tmp_path, 1, 0.1, threading.Event()):
                 pass
+
+
+# --- the halt hook must exist: a missing hook is a non-blocking error, so Claude Code would run every tool ---
+
+def _bad_hooks(tmp_path):
+    target = tmp_path / "real-hook.sh"
+    target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target.chmod(0o755)
+    link = tmp_path / "link-hook.sh"
+    link.symlink_to(target)
+    directory = tmp_path / "dir-hook.sh"
+    directory.mkdir()
+    plain = tmp_path / "plain-hook.sh"
+    plain.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    plain.chmod(0o644)
+    return {"missing": tmp_path / "missing-hook.sh", "symlink": link, "directory": directory,
+            "not executable": plain, "relative": Path("cc-halt-hook.sh")}
+
+
+@pytest.mark.parametrize("kind", ["missing", "symlink", "directory", "not executable", "relative"])
+def test_prepare_refuses_a_halt_hook_that_is_not_an_executable_regular_file(tmp_path, kind):
+    hook = _bad_hooks(tmp_path)[kind]
+    mode = _module("agent_mode")
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="halt hook"):
+        mode.prepare_dirs(tmp_path / "profile", UUID, None, SERVER, None, "APPEND", hook,
+                          allowed_tools=("kanban_show",))
+    assert not (tmp_path / "profile" / "cc-home").exists(), "refused before anything was written"
+
+
+@pytest.mark.parametrize("change", ["removed", "made a symlink", "not executable"])
+def test_h1_the_recheck_refuses_a_halt_hook_changed_after_prepare(tmp_path, change):
+    mode = _module("agent_mode")
+    hook = tmp_path / "hook.sh"
+    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+    dirs = mode.prepare_dirs(tmp_path / "profile", UUID, None, SERVER, None, "APPEND", hook,
+                             allowed_tools=("kanban_show",))
+    mode.verify_before_exec(tmp_path / "profile", dirs)  # untouched: passes
+    if change == "removed":
+        hook.unlink()
+    elif change == "made a symlink":
+        real = tmp_path / "elsewhere.sh"
+        hook.rename(real)
+        hook.symlink_to(real)
+    else:
+        hook.chmod(0o644)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="halt hook"):
+        mode.verify_before_exec(tmp_path / "profile", dirs)

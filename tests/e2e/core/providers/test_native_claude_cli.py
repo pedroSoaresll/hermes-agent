@@ -213,6 +213,14 @@ def test_a_kanban_card_runs_on_claude_in_its_profile_owner(tmp_path):
     assert board.runs(tid)[-1]["summary"] == "CARD-SUMMARY-claude-cli", board.diag(tid)
 
 
+def _halt_hook(root: Path) -> Path:
+    """Agent mode refuses to start without an executable halt hook; this one allows every tool."""
+    hook = root / "cc-halt-hook.sh"
+    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+    return hook
+
+
 def test_agent_mode_turn_records_what_claude_code_ran_and_hermes_runs_nothing_twice(tmp_path):
     """``execution: claude``: Claude Code ran Bash, Read, Edit and more inside the call (the golden capture).
     The session holds those rows once and the reply is Claude's own text; Hermes' ``terminal`` never ran."""
@@ -221,7 +229,8 @@ def test_agent_mode_turn_records_what_claude_code_ran_and_hermes_runs_nothing_tw
     nh = make_home(tmp_path, {"provider": "claude-cli", "default": PINNED},
                    env_file={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)},
                    extra_config={"claude_cli": {"base_url": "http://127.0.0.1:9", "execution": "claude",
-                                                "mcp_allowed_tools": "kanban_show"}})
+                                                "mcp_allowed_tools": "kanban_show",
+                                                "halt_hook": str(_halt_hook(tmp_path))}})
     result = run_chat(nh, "Run the checks.", env={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)},
                       args=("--toolsets", "terminal,file"))
     assert result.returncode == 0, result.describe()
@@ -249,7 +258,8 @@ def test_agent_run_longer_than_the_api_timeout_ends_itself_before_hermes_cuts_it
     nh = make_home(tmp_path, {"provider": "claude-cli", "default": PINNED},
                    env_file={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)},
                    extra_config={"claude_cli": {"base_url": "http://127.0.0.1:9", "execution": "claude",
-                                                "mcp_allowed_tools": "kanban_show"}})
+                                                "mcp_allowed_tools": "kanban_show",
+                                                "halt_hook": str(_halt_hook(tmp_path))}})
     result = run_chat(nh, "Run the checks.", env={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command),
                                                   "HERMES_API_TIMEOUT": "6"}, args=("--toolsets", "terminal,file"))
     assert result.returncode == 0, result.describe()
