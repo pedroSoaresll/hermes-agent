@@ -149,3 +149,40 @@ def test_loop_untouched_when_off(monkeypatch):
     monkeypatch.setattr(rt, "runtime_enabled", lambda: False)
     s = SimpleNamespace(user_message="u", messages=[])
     assert conversation_loop._turn_without_loop(SimpleNamespace(api_mode="chat_completions"), s, "") is None
+
+
+@pytest.fixture
+def board(monkeypatch):
+    import tools.kanban_tools as kt
+    calls = []
+    monkeypatch.setattr(kt, "_handle_complete", lambda args, **kw: calls.append(("complete", args)) or "{}")
+    monkeypatch.setattr(kt, "_handle_block", lambda args, **kw: calls.append(("block", args)) or "{}")
+    return calls
+
+
+def test_close_card_from_final_reply(board):
+    rt.close_card("t_1", "All done.", None, False)
+    rt.close_card("t_1", "BLOCKED: need the API key", None, False)
+    rt.close_card("t_1", "", "barx-agent exited 75: halted", False)
+    assert rt.close_card("t_1", "x", None, True).startswith("interrupted")
+    assert board[0] == ("complete", {"summary": "All done."})
+    assert board[1] == ("block", {"reason": "need the API key", "kind": "needs_input"})
+    assert board[2][0] == "block" and "halted" in board[2][1]["reason"] and board[2][1]["kind"] == "transient"
+    assert len(board) == 3
+
+
+def test_card_turn_tells_the_agent_and_closes_the_card(fake, monkeypatch, board):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_7e5c89e5")
+    result, _ = _run(fake, monkeypatch, FakeAgent())
+    call = json.loads(fake.log.read_text())
+    assert call["argv"][:5] == ["run", "--key", "card:t_7e5c89e5", "--priority", "batch"]
+    assert call["stdin"].startswith("do the thing") and "no kanban tools" in call["stdin"]
+    assert board == [("complete", {"summary": "Hello"})]
+    assert result["completed"]
+
+
+def test_card_closed_as_blocked_when_the_run_fails(fake, monkeypatch, board):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_9")
+    result, _ = _run(fake, monkeypatch, FakeAgent(), mode="fail")
+    assert board[0][0] == "block" and "exited 75" in board[0][1]["reason"]
+    assert not result["completed"]
