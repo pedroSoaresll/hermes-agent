@@ -249,6 +249,7 @@ def persist_executed_rows(agent: Any, *, messages: Any, conversation_history: An
     same canonical append and flush as a Hermes-run round, and they are never handed to the tool
     executor: running them again would repeat a deploy, a commit or a file edit. Returns how many rows were persisted (0 when none waited)."""
     from agent import executed_rows
+    from agent.message_metadata import stamp_executed_by
     from agent.tool_dispatch_helpers import make_tool_result_message
 
     rows = executed_rows.take(getattr(agent, "session_id", None))
@@ -257,8 +258,8 @@ def persist_executed_rows(agent: Any, *, messages: Any, conversation_history: An
     # F5: a result Claude Code produced is as untrusted as one Hermes ran. Each goes through the same
     # constructor (secret redaction, untrusted wrapping, risk scan); ``executed_by`` and any other
     # field of the row stay, and the assistant row is untouched.
-    rows = [{**row, **make_tool_result_message(row.get("name") or "tool", row.get("content"),
-                                               row.get("tool_call_id") or "")}
+    rows = [stamp_executed_by({**row, **make_tool_result_message(row.get("name") or "tool", row.get("content"),
+                                                                 row.get("tool_call_id") or "")}, row.get("executed_by"))
             if row.get("role") == "tool" else row for row in rows]
     calls = {c["id"]: c for r in rows for c in r.get("tool_calls") or []}
     for row in rows:

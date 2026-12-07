@@ -38,6 +38,20 @@ def lift_data_use(message: MutableMapping[str, Any]) -> None:
         message[DATA_USE] = list(metadata[DATA_USE])
 
 
+EXECUTED_BY = "executed_by"
+_EXECUTOR_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
+
+
+def lift_executed_by(message: MutableMapping[str, Any]) -> None:
+    """Restore a replayed ``tool`` row's ``executed_by`` key from its durable ``display_metadata`` copy.
+    Only tool rows carry it, and only a plain executor name is lifted: a user or assistant row, or a
+    malformed value, never gains the marker."""
+    metadata = message.get("display_metadata")
+    value = metadata.get(EXECUTED_BY) if isinstance(metadata, dict) else None
+    if message.get("role") == "tool" and isinstance(value, str) and _EXECUTOR_NAME.fullmatch(value):
+        message[EXECUTED_BY] = value
+
+
 def stamp_message_uid(msg: MutableMapping[str, Any]) -> str:
     """The dict's ``message_uid``, minting one (``mint_uid``) when it carries none.
 

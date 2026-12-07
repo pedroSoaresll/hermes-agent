@@ -33,7 +33,7 @@ from persistence.sqlite.conversation._store.messages_sql import (
 )
 from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
-    _sanitize_surrogates, coerce_epoch, lift_data_use, stamp_message_uid,
+    _sanitize_surrogates, coerce_epoch, lift_data_use, lift_executed_by, stamp_message_uid,
 )
 
 
@@ -1604,6 +1604,7 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
         if row["display_metadata"] and (decoded := _decode_display_metadata(row["display_metadata"])) is not None:
             msg["display_metadata"] = decoded
             lift_data_use(msg)
+            lift_executed_by(msg)
         if include_summary_markers and row["_compressed_summary"]:
             msg["_compressed_summary"] = True
         msg.update(
