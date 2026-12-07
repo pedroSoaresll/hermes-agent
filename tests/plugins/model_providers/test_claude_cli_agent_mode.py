@@ -627,3 +627,63 @@ def test_agent_reply_naming_a_tool_hermes_does_not_run_for_it_is_dropped(fake):
     fake.script([{"text": f"saving {tag_call}{memory_call}"}])
     message = _ask(_client(fake)).choices[0].message
     assert [c.function.name for c in message.tool_calls] == ["memory"]
+
+
+# ── Round 2 ─────────────────────────────────────────────────────────────────────
+
+def _plant_session(tmp_path, session=UUID, folder="-p"):
+    projects = tmp_path / "profile" / "cc-home" / ".claude" / "projects"
+    (projects / folder).mkdir(parents=True, exist_ok=True)
+    return projects / folder
+
+
+def _failing_rmtree(monkeypatch, *, times):
+    """The suite runs as root in a container, where chmod 0555 stops nothing: inject the refusal."""
+    import shutil
+
+    real, left = shutil.rmtree, [times]
+
+    def fake_rmtree(path, ignore_errors=False, onerror=None, **kwargs):
+        if left[0] > 0:
+            left[0] -= 1
+            if ignore_errors:
+                return  # what the old code asked for: the failure vanishes
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, ignore_errors=ignore_errors, onerror=onerror, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", fake_rmtree)
+
+
+def test_g4_a_wipe_that_is_refused_once_is_retried_after_chmod(tmp_path, monkeypatch):
+    folder = _plant_session(tmp_path)
+    (folder / OTHER).mkdir()
+    (folder / OTHER / "sidecar.txt").write_text("x", encoding="utf-8")
+    _failing_rmtree(monkeypatch, times=1)
+    _prepare(tmp_path, session=UUID)
+    assert not (folder / OTHER).exists()
+
+
+def test_g4_an_entry_that_cannot_be_removed_stops_the_run(tmp_path, monkeypatch):
+    folder = _plant_session(tmp_path)
+    (folder / OTHER).mkdir()
+    _failing_rmtree(monkeypatch, times=99)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="cannot remove"):
+        _prepare(tmp_path, session=UUID)
+    assert not (tmp_path / "profile" / "cc-home" / "run" / "mcp.json").exists()
+
+
+def test_g4_a_run_chmodded_sidecar_and_folder_are_still_wiped(tmp_path):
+    folder = _plant_session(tmp_path)
+    sidecar = folder / OTHER
+    (sidecar / "deep").mkdir(parents=True)
+    (sidecar / "deep" / "f").write_text("x", encoding="utf-8")
+    (sidecar / "deep").chmod(0o555)
+    sidecar.chmod(0o555)
+    folder.chmod(0o555)  # a non-writable project folder
+    try:
+        _prepare(tmp_path, session=UUID)
+    finally:
+        for p in (folder, sidecar, sidecar / "deep"):
+            if p.exists():
+                p.chmod(0o755)
+    assert not sidecar.exists()

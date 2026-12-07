@@ -8,11 +8,13 @@ argv and environment that go with them. Nothing here is reachable while ``execut
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import secrets
 import shutil
+import stat
 import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -44,20 +46,59 @@ def default_mcp_servers() -> dict[str, Any]:
     return {"hermes-tools": {"command": sys.executable, "args": ["-m", "agent.transports.hermes_tools_mcp_server"]}}
 
 
+def _open_up(path: Path) -> None:
+    """G4: give the owner access to every real directory under (and the parent of) ``path``. A run can
+    chmod what it made to 0555 or 000; links are never followed or chmodded."""
+    def real_dir(p: Path) -> bool:
+        try:
+            return stat.S_ISDIR(os.lstat(p).st_mode)
+        except OSError:
+            return False
+
+    if real_dir(path.parent):
+        with contextlib.suppress(OSError):
+            os.chmod(path.parent, os.lstat(path.parent).st_mode | 0o700)
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        if not real_dir(current):
+            continue
+        with contextlib.suppress(OSError):
+            os.chmod(current, os.lstat(current).st_mode | 0o700)
+        with contextlib.suppress(OSError):
+            stack.extend(current / name for name in os.listdir(current))
+
+
 def _remove(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path, ignore_errors=True)
-    else:
-        path.unlink(missing_ok=True)
+    """G4: remove ``path`` or fail closed. A refusal is retried once after chmod; an entry that is
+    still there afterwards raises, so a run never starts next to something it was meant to lose."""
+    for attempt in (0, 1):
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            if attempt == 0:
+                _open_up(path)
+                continue
+        break
+    if os.path.lexists(path):
+        raise ClaudeCLIConfigError(f"claude-cli agent mode: cannot remove {path}; refusing to run next to it")
 
 
 _INSTRUCTION_NAMES = frozenset({"CLAUDE.md", "CLAUDE.local.md", ".claude"})
 
 
+def _raise(error: OSError) -> None:
+    raise error
+
+
 def _wipe_tree(root: Path) -> None:
     """F2: remove every instruction file and ``.claude`` entry at any depth under ``root``. Links are
     removed, never followed, so a planted link cannot point the wipe (or Claude) elsewhere."""
-    for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    _open_up(root)
+    for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_raise):
         for name in [n for n in (*dirnames, *filenames) if n in _INSTRUCTION_NAMES]:
             _remove(Path(current) / name)
             if name in dirnames:
@@ -109,6 +150,7 @@ def _wipe_config_dir(config: Path, session_uuid: str) -> None:
     if config.is_symlink() or not config.is_dir():
         _remove(config)
         return
+    _open_up(config)
     wanted = f"{session_uuid}.jsonl" if _SESSION_FILE.fullmatch(f"{session_uuid}.jsonl") else None
     for entry in config.iterdir():
         if entry.name != "projects":
