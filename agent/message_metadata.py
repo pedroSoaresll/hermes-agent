@@ -50,7 +50,7 @@ PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset(
     # to sweep underscore keys, but turn_context.py pops this set from every outgoing copy and a strict
     # backend 400s on any key it does not know.
     {"timestamp", "display_kind", "display_metadata", "_row_id", "_submit_row_session_id",
-     MERGED_TURN_PREFIX, MESSAGE_UID, ABSORBED_MESSAGE_UIDS, TOOL_CALL_UIDS, TOOL_CALL_UID,
+     MERGED_TURN_PREFIX, MESSAGE_UID, ABSORBED_MESSAGE_UIDS, TOOL_CALL_UIDS, TOOL_CALL_UID, "executed_by",
      # The alternation repair's row counts: an in-place compaction reads them off the live dict.
      MERGED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS, RETIRED_DURABLE_ROWS}
 ) | REPAIR_BOOKKEEPING_FIELDS
@@ -78,6 +78,24 @@ def stamp_data_use(message: MutableMapping[str, Any], requires: list[str]) -> No
         return
     message[DATA_USE] = list(requires)
     _set_display_metadata_key(message, DATA_USE, list(requires))
+
+
+# Who ran a tool whose row Hermes only records: ``claude-cli`` in agent mode runs the shell, file and web tools itself,
+# so the audit trail must show Claude Code, not Hermes, executed the call. Like ``data_use`` the durable copy is
+# ``display_metadata`` (no column: an old store opens unchanged and a rollback ignores the key) and replay lifts it
+# back to the live key. Set only by the executed-row path from a registered provider; never from model output.
+EXECUTED_BY = "executed_by"
+KNOWN_EXECUTORS = frozenset({"claude-cli"})
+
+
+def stamp_executed_by(message: MutableMapping[str, Any], executor: Any) -> MutableMapping[str, Any]:
+    """Mark a ``tool`` message as run by *executor* (a registered provider); anything else ends up unmarked."""
+    if message.get("role") == "tool" and isinstance(executor, str) and executor in KNOWN_EXECUTORS:
+        message[EXECUTED_BY] = executor
+        _set_display_metadata_key(message, EXECUTED_BY, executor)
+    else:
+        message.pop(EXECUTED_BY, None)  # an unregistered claim is dropped, not carried in memory only
+    return message
 
 
 # What the user typed on a turn a ``pre_llm_call`` hook vetoed, kept inside ``display_metadata``. The row's
