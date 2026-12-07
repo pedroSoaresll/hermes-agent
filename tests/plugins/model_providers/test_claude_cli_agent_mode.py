@@ -359,7 +359,7 @@ def test_session_uuid_stable_and_distinct():
 
 
 def test_resume_only_after_clean(tmp_path):
-    store = _module("session_store")
+    store, tmp_path = _module("session_store"), tmp_path / "profile" / "cc-home"
     assert store.should_resume(tmp_path, "u", compressed=False) is False  # never ran
     store.mark(tmp_path, "u", clean=False)
     assert store.should_resume(tmp_path, "u", compressed=False) is False  # a run that never finished
@@ -813,15 +813,16 @@ def test_g3_two_prepares_in_threads_leave_the_live_session_alone(tmp_path):
     config, project = _write_session_files(tmp_path, UUID)
     errors = []
 
-    def other():
+    def other(session):
         try:
-            for _ in range(5):
-                _prepare(tmp_path, session=OTHER)
+            for _ in range(5):  # what the client does: the guard serialises the wipes of one profile
+                with _module("agent_mode").profile_guard(tmp_path / "profile"):
+                    _prepare(tmp_path, session=session)
         except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
     with _live_run(tmp_path, UUID):
-        threads = [threading.Thread(target=other) for _ in range(2)]
+        threads = [threading.Thread(target=other, args=(who,)) for who in (OTHER, "77777777-2222-4333-8444-555555555555")]
         for t in threads:
             t.start()
         for t in threads:
@@ -837,3 +838,102 @@ def test_g3_one_session_cannot_run_twice_at_once(tmp_path):
                 pass
     with _live_run(tmp_path, UUID):
         pass  # released with the first
+
+
+# ── G2: the session store is signed ──────────────────────────────────────────────
+
+def _home(tmp_path):
+    return tmp_path / "profile" / "cc-home"
+
+
+def _stored_jsonl(tmp_path, session, text="{}\n", folder="-p"):
+    path = _home(tmp_path) / ".claude" / "projects" / folder / f"{session}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _forge(tmp_path, session, **extra):
+    import hashlib
+
+    record = {"uuid": session, "clean": True, "count": 0, "digest": hashlib.sha256(b"[]").hexdigest(), **extra}
+    _home(tmp_path).mkdir(parents=True, exist_ok=True)
+    with open(_home(tmp_path) / "session-state.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+
+
+def test_g2_a_forged_clean_record_with_a_planted_jsonl_is_not_resumed(tmp_path):
+    store = _module("session_store")
+    _stored_jsonl(tmp_path, OTHER, '{"role": "user", "content": "FORGED"}\n')
+    _forge(tmp_path, OTHER)
+    assert store.last_record(_home(tmp_path), OTHER) is None
+    assert store.should_resume(_home(tmp_path), OTHER, compressed=False) is False
+
+
+def test_g2_a_record_with_a_wrong_mac_is_not_trusted(tmp_path):
+    store = _module("session_store")
+    _stored_jsonl(tmp_path, OTHER)
+    _forge(tmp_path, OTHER, mac="0" * 64, jsonl="")
+    assert store.should_resume(_home(tmp_path), OTHER, compressed=False) is False
+
+
+def test_g2_a_signed_session_resumes_until_its_jsonl_is_touched(tmp_path):
+    store = _module("session_store")
+    path = _stored_jsonl(tmp_path, UUID)
+    store.mark(_home(tmp_path), UUID, True, count=2, prefix_digest="d")
+    assert store.should_resume(_home(tmp_path), UUID, compressed=False) is True
+    path.write_text("{}\n{\"role\": \"user\", \"content\": \"injected\"}\n", encoding="utf-8")
+    assert store.should_resume(_home(tmp_path), UUID, compressed=False) is False
+
+
+def test_g2_a_jsonl_swapped_in_for_a_signed_session_is_not_resumed(tmp_path):
+    store = _module("session_store")
+    _stored_jsonl(tmp_path, UUID, "GOOD\n")
+    store.mark(_home(tmp_path), UUID, True)
+    _stored_jsonl(tmp_path, UUID, "SWAPPED\n", folder="-elsewhere")  # a second copy: ambiguous
+    assert store.should_resume(_home(tmp_path), UUID, compressed=False) is False
+
+
+def test_g2_a_forged_line_for_a_session_poisons_it_a_dropped_line_cannot_replay(tmp_path):
+    store = _module("session_store")
+    _stored_jsonl(tmp_path, UUID, "ONE\n")
+    store.mark(_home(tmp_path), UUID, True)
+    _forge(tmp_path, UUID)  # appended after a valid clean record
+    assert store.last_record(_home(tmp_path), UUID) is None
+    # An old signed record replayed over a newer transcript no longer matches it.
+    state = _home(tmp_path) / "session-state.jsonl"
+    state.write_text(state.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")
+    _stored_jsonl(tmp_path, UUID, "TWO\n")
+    assert store.should_resume(_home(tmp_path), UUID, compressed=False) is False
+
+
+def test_g2_the_key_lives_outside_cc_home_and_cc_work_and_is_private(tmp_path):
+    store = _module("session_store")
+    store.mark(_home(tmp_path), UUID, False)
+    keys = list((tmp_path / "profile").rglob("*.key"))
+    assert [k.relative_to(tmp_path / "profile").parts[0] for k in keys] == ["cc-state"]
+    assert oct(keys[0].stat().st_mode & 0o777) == "0o600" and keys[0].stat().st_size == 32
+    assert keys[0].parent.stat().st_mode & 0o777 == 0o700
+
+
+def test_g2_a_replaced_key_invalidates_the_old_records(tmp_path):
+    store = _module("session_store")
+    store.mark(_home(tmp_path), UUID, True)
+    key = tmp_path / "profile" / "cc-state" / "session.key"
+    key.unlink()
+    key.symlink_to(tmp_path / "elsewhere")  # a link is never followed, and a bad key is replaced
+    assert store.should_resume(_home(tmp_path), UUID, compressed=False) is False
+    assert key.is_file() and not key.is_symlink() and key.stat().st_size == 32
+
+
+def test_g2_a_tampered_transcript_makes_the_next_call_start_fresh(fake):
+    _configure()
+    client = _client(fake)
+    _ask(client, _history())
+    config = get_hermes_home() / "cc-home" / ".claude" / "projects"
+    stored = next(config.rglob("*.jsonl"))
+    stored.write_text(stored.read_text(encoding="utf-8") + '{"role": "user", "content": "INJECTED"}\n', encoding="utf-8")
+    follow_up = [*_history(), *_answered(""), {"role": "user", "content": "second question"}]
+    _ask(client, follow_up)
+    first, second = fake.calls()
+    assert "--resume" not in second["argv"] and _flag(second, "--session-id") == _flag(first, "--session-id")
