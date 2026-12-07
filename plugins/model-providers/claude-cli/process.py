@@ -51,18 +51,6 @@ def require_not_halted(markers: tuple[Path, ...]) -> None:
         raise ClaudeCLIHaltedError(f"claude-cli halt: marker {marker} is present")
 
 
-def _try_lock(path: Path) -> IO[str] | None:
-    import fcntl
-
-    handle = open(path, "a", encoding="utf-8")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        handle.close()
-        return None
-    return handle
-
-
 def open_lock_file(path: Path) -> IO[str]:
     """Open a lock file a same-uid run could have replaced, fail closed: never block (a FIFO would
     hang the open forever), never follow a symlink, and accept only a regular file. Anything else
@@ -81,7 +69,8 @@ def open_lock_file(path: Path) -> IO[str]:
 
 
 def try_lock_regular(path: Path) -> IO[str] | None:
-    """``_try_lock`` over :func:`open_lock_file`: ``None`` when another opener holds the lock."""
+    """Take a non-blocking exclusive lock over :func:`open_lock_file`: ``None`` when another opener
+    holds it."""
     import fcntl
 
     handle = open_lock_file(path)
@@ -96,6 +85,11 @@ def try_lock_regular(path: Path) -> IO[str] | None:
     return handle
 
 
+def _try_lock(path: Path) -> IO[str] | None:
+    """Slot lock for every pool: a planted FIFO, symlink or directory fails closed, never hangs."""
+    return try_lock_regular(path)
+
+
 @contextlib.contextmanager
 def slot(directory: Path, count: int, wait_seconds: float, interrupted: threading.Event, *,
          pool: str = "chat") -> Iterator[None]:
@@ -106,12 +100,11 @@ def slot(directory: Path, count: int, wait_seconds: float, interrupted: threadin
     if pool not in _POOL_PREFIX:
         raise ValueError(f"unknown slot pool {pool!r}")
     prefix = _POOL_PREFIX[pool]
-    take = try_lock_regular if pool == "exec" else _try_lock  # exec locks sit where agent runs may reach
     directory.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + wait_seconds
     while True:
         for index in range(count):
-            if handle := take(directory / f"{prefix}-{index}.lock"):
+            if handle := _try_lock(directory / f"{prefix}-{index}.lock"):
                 with handle:
                     yield
                 return
