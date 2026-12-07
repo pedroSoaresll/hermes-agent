@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import inspect
 
+import pytest
+
 from agent.transports.hermes_tools_mcp_server import (
     _signature_from_schema,
 )
@@ -284,3 +286,63 @@ class TestBuiltServer:
         defs = [{"type": "function", "function": {"name": "kanban_show", "description": "d", "parameters": {}}}]
         with pytest.raises(ValueError, match="web_search"):
             self._build(monkeypatch, tmp_path, "kanban_show,web_search", defs=defs)
+
+
+class TestAllowlistEnforcement:
+    """F4: the bridge itself enforces ``HERMES_MCP_ALLOWED_TOOLS``. Agent mode (a run id in the env) never
+    serves without one, and a call outside the list is refused when it arrives."""
+
+    @staticmethod
+    def _build(monkeypatch, tmp_path, allowed, run_id="run-1"):
+        import contextvars
+        import mcp.server
+        import agent.transports.hermes_tools_mcp_server as m
+
+        class Stub:
+            def __init__(self, *a, **k):
+                self.handlers = {}
+
+            def add_tool(self, fn, name=None, description=None):
+                self.handlers[name] = fn
+
+        monkeypatch.setattr(mcp.server, "MCPServer", Stub, raising=False)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setenv("HERMES_MCP_ALLOWED_TOOLS", allowed)
+        if run_id is None:
+            monkeypatch.delenv("HERMES_MCP_RUN_ID", raising=False)
+        else:
+            monkeypatch.setenv("HERMES_MCP_RUN_ID", run_id)
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        return contextvars.copy_context().run(m._build_server)
+
+    @pytest.mark.parametrize("allowed", ["", "  ", " , "])
+    def test_agent_mode_without_an_allowlist_refuses_to_start(self, monkeypatch, tmp_path, allowed):
+        with pytest.raises(ValueError, match="HERMES_MCP_ALLOWED_TOOLS"):
+            self._build(monkeypatch, tmp_path, allowed)
+
+    def test_main_exits_2_for_agent_mode_without_an_allowlist(self, monkeypatch, capsys):
+        import agent.transports.hermes_tools_mcp_server as m
+
+        monkeypatch.setenv("HERMES_MCP_RUN_ID", "run-1")
+        monkeypatch.setenv("HERMES_MCP_ALLOWED_TOOLS", "")
+        assert m.main([]) == 2
+        assert "HERMES_MCP_ALLOWED_TOOLS" in capsys.readouterr().err
+
+    def test_the_codex_transport_without_a_run_id_keeps_today_set(self, monkeypatch, tmp_path):
+        server = self._build(monkeypatch, tmp_path, "", run_id=None)
+        assert "web_search" in server.handlers and "web_extract" in server.handlers
+
+    def test_only_the_allowlist_is_served(self, monkeypatch, tmp_path):
+        server = self._build(monkeypatch, tmp_path, "kanban_show")
+        assert sorted(server.handlers) == ["kanban_show"]
+
+    def test_a_call_outside_the_allowlist_is_refused_when_it_arrives(self, monkeypatch, tmp_path):
+        import json
+        import model_tools
+
+        ran = []
+        monkeypatch.setattr(model_tools, "handle_function_call", lambda *a, **k: ran.append(a) or "{}")
+        server = self._build(monkeypatch, tmp_path, "kanban_show")
+        monkeypatch.setenv("HERMES_MCP_ALLOWED_TOOLS", "web_search")  # the profile's list is what counts, at call time
+        answer = json.loads(server.handlers["kanban_show"]())
+        assert "not allowed" in answer["error"] and answer["tool"] == "kanban_show" and ran == []

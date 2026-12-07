@@ -40,6 +40,7 @@ def _settings(**section):
 
 
 def _prepare(tmp_path, *, workdir=None, session="u-1", servers=None, agents=None, append="APPEND", **kwargs):
+    kwargs.setdefault("allowed_tools", ("kanban_show",))  # F4: agent mode never runs without a list
     return _module("agent_mode").prepare_dirs(
         tmp_path / "profile", session, workdir, SERVER if servers is None else servers, agents, append, HOOK, **kwargs)
 
@@ -146,6 +147,22 @@ def test_f3_a_session_that_is_not_a_uuid_keeps_nothing(tmp_path):
     (folder / "abc.jsonl").write_text("x", encoding="utf-8")
     _prepare(tmp_path, session="abc")
     assert not list((tmp_path / "profile" / "cc-home" / ".claude" / "projects").rglob("*.jsonl"))
+
+
+def test_f4_agent_mode_fails_closed_without_an_mcp_allowlist(tmp_path):
+    errors = _module("errors")
+    for empty in ((), [], ("", " ")):
+        with pytest.raises(errors.ClaudeCLIConfigError, match="mcp_allowed_tools"):
+            _prepare(tmp_path, allowed_tools=empty)
+    assert not (tmp_path / "profile" / "cc-home" / "run" / "mcp.json").exists()
+
+
+def test_f4_a_run_without_an_allowlist_never_spawns_claude(fake):
+    _configure(mcp_allowed_tools="")
+    client = _client(fake)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="mcp_allowed_tools"):
+        _ask(client)
+    assert fake.calls() == []
 
 
 def test_work_defaults_to_a_fresh_directory_per_run(tmp_path):
@@ -306,7 +323,8 @@ def fake(tmp_path, monkeypatch):
 
 def _configure(**claude_cli) -> None:
     config = {"model": {"provider": "claude-cli", "default": PINNED},
-              "claude_cli": {"base_url": BASE_URL, "execution": "claude", **claude_cli}}
+              "claude_cli": {"base_url": BASE_URL, "execution": "claude", "mcp_allowed_tools": "kanban_show",
+                            **claude_cli}}
     (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
 

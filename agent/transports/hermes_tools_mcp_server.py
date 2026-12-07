@@ -80,16 +80,34 @@ _TERMINAL_TOOLS = frozenset({
 })
 
 
+def _allowlist(env: Mapping[str, str]) -> list[str]:
+    return [n.strip() for n in (env.get("HERMES_MCP_ALLOWED_TOOLS") or "").split(",") if n.strip()]
+
+
 def explicit_selection(env: Mapping[str, str]) -> bool:
     """Whether the profile named its tools (``HERMES_MCP_ALLOWED_TOOLS``) rather than taking today's set."""
-    return bool((env.get("HERMES_MCP_ALLOWED_TOOLS") or "").strip())
+    return bool(_allowlist(env))
+
+
+def require_allowlist_in_agent_mode(env: Mapping[str, str]) -> None:
+    """F4: the claude-cli provider always writes a run id; a bridge started with one is serving agent mode
+    and fails closed without a list rather than exporting today's full set. The codex transport sets no
+    run id and keeps its set."""
+    if (env.get("HERMES_MCP_RUN_ID") or "").strip() and not explicit_selection(env):
+        raise ValueError("HERMES_MCP_ALLOWED_TOOLS is required in agent mode (HERMES_MCP_RUN_ID is set): "
+                         "refusing to serve a tool set nobody named")
+
+
+def call_allowed(tool_name: str, env: Mapping[str, str]) -> bool:
+    """F4: with a list, only its tools run, checked again when the call arrives."""
+    return not explicit_selection(env) or tool_name in _allowlist(env)
 
 
 def selected_tools(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
     """The tools to export. ``HERMES_MCP_ALLOWED_TOOLS`` (comma list) narrows today's set, plus the
     optional ones it names; unset or empty means exactly ``EXPOSED_TOOLS``. A name in neither set is an error."""
     env = os.environ if env is None else env
-    names = [n.strip() for n in (env.get("HERMES_MCP_ALLOWED_TOOLS") or "").split(",") if n.strip()]
+    names = _allowlist(env)
     if not names:
         return EXPOSED_TOOLS
     known = (*EXPOSED_TOOLS, *OPTIONAL_TOOLS)
@@ -162,6 +180,7 @@ def _build_server() -> Any:
 
     from model_tools import get_tool_definitions, handle_function_call
 
+    require_allowlist_in_agent_mode(os.environ)
     mcp = MCPServer(
         HERMES_TOOLS_MCP_SERVER_NAME,
         instructions=(
@@ -203,6 +222,9 @@ def _build_server() -> Any:
         sig, annots = _signature_from_schema(schema)
 
         def _dispatch(**kwargs: Any) -> str:
+            if not call_allowed(tool_name, os.environ):
+                return json.dumps({"error": f"tool {tool_name} is not allowed by HERMES_MCP_ALLOWED_TOOLS",
+                                   "tool": tool_name})
             try:
                 # Drop None so unset optionals aren't forwarded to the handler.
                 return idempotent_dispatch(

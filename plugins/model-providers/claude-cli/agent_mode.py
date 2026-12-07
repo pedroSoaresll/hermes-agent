@@ -21,6 +21,7 @@ from typing import Any
 
 from hermes_constants import get_hermes_home
 
+from .errors import ClaudeCLIConfigError
 from .settings import PROFILE_ENV_GRANTS, ClaudeCLISettings, tier_model_id
 
 _NO_KUBE = "/dev/null"
@@ -137,7 +138,14 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
                  hermes_home: Path | None = None, allowed_tools: Iterable[str] = ()) -> RunDirs:
     """Create and refresh the run directories. Safe to call on every spawn: the generated files are
     rewritten and every instruction file is removed, so a tampered copy never survives a call.
-    ``agents`` is only validated here; it is passed on the command line."""
+    ``agents`` is only validated here; it is passed on the command line.
+
+    F4: no ``allowed_tools`` means no run. The bridge would otherwise export every tool it has."""
+    tools = [t.strip() for t in allowed_tools if isinstance(t, str) and t.strip()]
+    if not tools:
+        raise ClaudeCLIConfigError(
+            "claude_cli.mcp_allowed_tools must name the bridge tools this profile may use: agent mode "
+            "refuses to start without it")
     home = profile_root / "cc-home"
     work = workdir if workdir is not None else _work_dir(profile_root, session_uuid)
     run = home / "run"
@@ -154,7 +162,7 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
         "HERMES_HOME": str(hermes_home if hermes_home is not None else get_hermes_home()),
         "HERMES_SESSION_ID": hermes_session_id,
         "HERMES_MCP_RUN_ID": session_uuid,  # stable across the fresh session that follows a SIGKILL
-        "HERMES_MCP_ALLOWED_TOOLS": ",".join(allowed_tools),
+        "HERMES_MCP_ALLOWED_TOOLS": ",".join(tools),
     }
     servers = {}
     for name, spec in mcp_servers.items():
