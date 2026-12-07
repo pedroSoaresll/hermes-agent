@@ -194,10 +194,16 @@ def _ancestor_levels(work: Path, profile_root: Path) -> tuple[list[Path], list[P
 # directory: credentials, the account file and its backups, transcripts, todos, caches, history. None
 # of it is read as instructions by a run whose CLAUDE_CONFIG_DIR is elsewhere. Anything not named here
 # refuses the run unless it is an empty directory tree; links refuse wherever they are.
+# Probed with the real binary (claude 2.1.333, agent-mode argv and env, 2026-12-07; no git, git at the
+# ancestor, git above it): from an ancestor ``.claude`` Claude Code loads ``CLAUDE.md``, ``rules/**``,
+# ``skills``, ``commands`` and ``agents`` (all still refused). It never read ``settings.json`` or
+# ``settings.local.json`` (their hooks and env fired from the cwd, never from an ancestor, with or without
+# ``--setting-sources project``) nor ``plugins`` (a plugin loads only from CLAUDE_CONFIG_DIR: the control
+# loaded there, the same tree in an ancestor did not), so those three are allowed.
 _ABOVE_ALLOWED = frozenset({
     ".credentials.json", "credentials.json", "projects", "todos", "statsig", "shell-snapshots", "sessions",
     "backups", ".last-cleanup", "history.jsonl", "ide", "session-env", "file-history", "debug", "telemetry",
-    "cache", "paste-cache", "plans"})
+    "cache", "paste-cache", "plans", "settings.json", "settings.local.json", "plugins"})
 
 
 def _files_in(tree: Path) -> list[Path]:
@@ -217,8 +223,8 @@ def _files_in(tree: Path) -> list[Path]:
 def _loaded_above(directory: Path) -> list[Path]:
     """What could steer a run from a directory Hermes does not own: ``CLAUDE.md``, ``CLAUDE.local.md``,
     the ``AGENTS.md`` fallback, and in ``.claude`` anything but the runtime state in ``_ABOVE_ALLOWED``
-    and empty directories (H2: ``rules/**``, ``skills``, ``commands``, ``agents``, settings files ...,
-    checked recursively and fail closed). A ``.claude`` that is itself a link is a finding."""
+    and empty directories (H2: ``CLAUDE.md``, ``rules/**``, ``skills``, ``commands``, ``agents`` and
+    anything unprobed, checked recursively and fail closed). A ``.claude`` that is itself a link is a finding."""
     found = [directory / n for n in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md") if os.path.lexists(directory / n)]
     config = directory / ".claude"
     if os.path.islink(config):
