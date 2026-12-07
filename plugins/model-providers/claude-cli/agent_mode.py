@@ -231,14 +231,24 @@ def profile_guard(profile_root: Path):
         yield
 
 
+_SESSION_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
 def live_sessions(profile_root: Path, own: str) -> set[str]:
-    """Sessions other than ``own`` whose run lock is held right now."""
+    """Sessions other than ``own`` whose run lock is held right now. H4: only a lock named by a full
+    session uuid is a session; a run can create and hold ``CLAUDE.lock`` to make a prepare keep
+    ``.claude/CLAUDE.md``, so any other name is deleted, held or not (a uuid lock never is: unlinking
+    a held one would give the next opener a new inode and break the mutual exclusion)."""
     live: set[str] = set()
     locks = state_dir(profile_root) / "locks"
     if not locks.is_dir():
         return live
-    for path in locks.glob("*.lock"):
-        if path.stem == re.sub(r"[^A-Za-z0-9._-]", "_", own):
+    for path in locks.iterdir():
+        if not (path.suffix == ".lock" and _SESSION_UUID.fullmatch(path.stem)) or path.is_symlink():
+            if path.stem != re.sub(r"[^A-Za-z0-9._-]", "_", own):
+                _remove(path)
+            continue
+        if path.stem == own:
             continue
         handle = process._try_lock(path)
         if handle is None:

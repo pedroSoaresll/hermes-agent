@@ -983,3 +983,42 @@ def test_g2_a_tampered_transcript_makes_the_next_call_start_fresh(fake):
     _ask(client, follow_up)
     first, second = fake.calls()
     assert "--resume" not in second["argv"] and _flag(second, "--session-id") == _flag(first, "--session-id")
+
+
+# ── Round 3 ─────────────────────────────────────────────────────────────────────
+
+def _hold(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a", encoding="utf-8")
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return handle
+
+
+def test_h4_a_held_lock_that_is_not_a_session_uuid_keeps_nothing_alive(tmp_path):
+    """Probe A: a run creates and holds cc-state/locks/CLAUDE.lock (and agents, rules) so a prepare
+    took them for live peers and kept .claude/CLAUDE.md, agents/ and rules/."""
+    mode = _module("agent_mode")
+    _prepare(tmp_path, session=UUID)
+    config = tmp_path / "profile" / "cc-home" / ".claude"
+    config.mkdir(exist_ok=True)
+    (config / "CLAUDE.md").write_text("PLANTED", encoding="utf-8")
+    for name in ("agents", "rules"):
+        (config / name).mkdir()
+        (config / name / "x.md").write_text("PLANTED", encoding="utf-8")
+    locks = mode.state_dir(tmp_path / "profile") / "locks"
+    held = [_hold(locks / f"{n}.lock") for n in ("CLAUDE", "agents", "rules", "CLAUDE.md")]
+    try:
+        assert mode.live_sessions(tmp_path / "profile", UUID) == set()
+        _prepare(tmp_path, session=UUID)
+    finally:
+        for handle in held:
+            handle.close()
+    assert sorted(p.name for p in config.iterdir()) in ([], ["projects"])
+    assert sorted(p.name for p in locks.iterdir()) == [], "non-uuid lock files are deleted"
+
+
+def test_h4_a_held_uuid_lock_still_counts_and_is_never_deleted(tmp_path):
+    mode = _module("agent_mode")
+    with _live_run(tmp_path, OTHER):
+        assert mode.live_sessions(tmp_path / "profile", UUID) == {OTHER}
+        assert (mode.state_dir(tmp_path / "profile") / "locks" / f"{OTHER}.lock").exists()
