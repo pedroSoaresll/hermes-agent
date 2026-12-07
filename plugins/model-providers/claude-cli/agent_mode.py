@@ -94,7 +94,8 @@ _INSTRUCTION_NAMES = frozenset({"CLAUDE.md", "CLAUDE.local.md", ".claude", "AGEN
 
 
 def _raise(error: OSError) -> None:
-    raise error
+    raise ClaudeCLIConfigError(
+        f"claude-cli agent mode: cannot read {error.filename}: {error.strerror}; refusing to run next to it") from error
 
 
 def _wipe_tree(root: Path) -> None:
@@ -298,7 +299,11 @@ def _wipe_config_dir(config: Path, session_uuid: str, live: set[str] = frozenset
             elif item.name != wanted or not item.is_file():
                 _remove(item)
         if not any(folder.iterdir()):
-            folder.rmdir()
+            try:
+                folder.rmdir()
+            except OSError as exc:
+                raise ClaudeCLIConfigError(
+                    f"claude-cli agent mode: cannot remove {folder}: {exc.strerror}; refusing to run next to it") from exc
 
 
 def _write(path: Path, text: str) -> None:

@@ -1022,3 +1022,35 @@ def test_h4_a_held_uuid_lock_still_counts_and_is_never_deleted(tmp_path):
     with _live_run(tmp_path, OTHER):
         assert mode.live_sessions(tmp_path / "profile", UUID) == {OTHER}
         assert (mode.state_dir(tmp_path / "profile") / "locks" / f"{OTHER}.lock").exists()
+
+
+def test_r3_an_unreadable_work_tree_fails_closed_as_a_config_error(tmp_path, monkeypatch):
+    """_wipe_tree used to let the raw OSError of os.walk escape; root ignores chmod, so inject it."""
+    work = tmp_path / "profile" / "cc-work" / "w"
+    (work / "sub").mkdir(parents=True)
+    real = os.scandir
+
+    def refusing(path="."):
+        if str(path).endswith("sub"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", refusing)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="sub"):
+        _prepare(tmp_path, workdir=work)
+    assert not list((tmp_path / "profile" / "cc-home").rglob("mcp.json"))
+
+
+def test_r3_a_project_folder_that_cannot_be_removed_fails_closed_as_a_config_error(tmp_path, monkeypatch):
+    _plant_session(tmp_path, folder="-empty")
+    real = Path.rmdir
+
+    def refusing(self):
+        if self.name == "-empty":
+            raise OSError(39, "Directory not empty", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, "rmdir", refusing)
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="-empty"):
+        _prepare(tmp_path, session=UUID)
+    assert not list((tmp_path / "profile" / "cc-home").rglob("mcp.json"))
