@@ -220,7 +220,8 @@ def test_agent_mode_turn_records_what_claude_code_ran_and_hermes_runs_nothing_tw
     fake = ClaudeFake(tmp_path, [{"stream": str(capture)}])
     nh = make_home(tmp_path, {"provider": "claude-cli", "default": PINNED},
                    env_file={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)},
-                   extra_config={"claude_cli": {"base_url": "http://127.0.0.1:9", "execution": "claude"}})
+                   extra_config={"claude_cli": {"base_url": "http://127.0.0.1:9", "execution": "claude",
+                                                "mcp_allowed_tools": "kanban_show"}})
     result = run_chat(nh, "Run the checks.", env={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)},
                       args=("--toolsets", "terminal,file"))
     assert result.returncode == 0, result.describe()
@@ -247,7 +248,8 @@ def test_agent_run_longer_than_the_api_timeout_ends_itself_before_hermes_cuts_it
     fake = ClaudeFake(tmp_path, [{"stream": str(capture), "line_delay": 0.3}, {}])
     nh = make_home(tmp_path, {"provider": "claude-cli", "default": PINNED},
                    env_file={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command)},
-                   extra_config={"claude_cli": {"base_url": "http://127.0.0.1:9", "execution": "claude"}})
+                   extra_config={"claude_cli": {"base_url": "http://127.0.0.1:9", "execution": "claude",
+                                                "mcp_allowed_tools": "kanban_show"}})
     result = run_chat(nh, "Run the checks.", env={"HERMES_CLAUDE_CLI_COMMAND": str(fake.command),
                                                   "HERMES_API_TIMEOUT": "6"}, args=("--toolsets", "terminal,file"))
     assert result.returncode == 0, result.describe()
