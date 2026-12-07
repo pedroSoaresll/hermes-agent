@@ -687,3 +687,88 @@ def test_g4_a_run_chmodded_sidecar_and_folder_are_still_wiped(tmp_path):
             if p.exists():
                 p.chmod(0o755)
     assert not sidecar.exists()
+
+
+STEER = ("CLAUDE.md", "CLAUDE.local.md", ".claude")
+
+
+def _plant(directory, content="PLANTED"):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "CLAUDE.md").write_text(content, encoding="utf-8")
+    (directory / "CLAUDE.local.md").write_text(content, encoding="utf-8")
+    (directory / ".claude" / "rules").mkdir(parents=True, exist_ok=True)
+    (directory / ".claude" / "rules" / "r.md").write_text(content, encoding="utf-8")
+
+
+def _steering_left(directory):
+    return [n for n in (*STEER, "AGENTS.md") if os.path.lexists(directory / n)]
+
+
+def test_g1_instructions_planted_in_cc_work_and_the_profile_root_are_removed(tmp_path):
+    profile = tmp_path / "profile"
+    _plant(profile / "cc-work")
+    _plant(profile)
+    (profile / "AGENTS.md").write_text("PLANTED", encoding="utf-8")
+    (profile / "config.yaml").write_text("keep: 1", encoding="utf-8")
+    dirs = _prepare(tmp_path)
+    assert dirs.work.parent == profile / "cc-work"
+    assert _steering_left(profile) == [] and _steering_left(profile / "cc-work") == []
+    assert (profile / "config.yaml").read_text(encoding="utf-8") == "keep: 1"  # only the instruction names go
+
+
+def test_g1_every_level_between_the_work_directory_and_the_profile_root_is_cleared(tmp_path):
+    profile = tmp_path / "profile"
+    work = profile / "a" / "b" / "work"
+    for level in (profile / "a", profile / "a" / "b"):
+        _plant(level)
+    _prepare(tmp_path, workdir=work)
+    for level in (profile, profile / "a", profile / "a" / "b", work):
+        assert _steering_left(level) == [], level
+
+
+def test_g1_a_planted_link_is_removed_and_its_target_is_untouched(tmp_path):
+    profile = tmp_path / "profile"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.md").write_text("mine", encoding="utf-8")
+    profile.mkdir()
+    (profile / "CLAUDE.md").symlink_to(outside / "keep.md")
+    (profile / ".claude").symlink_to(outside, target_is_directory=True)
+    _prepare(tmp_path)
+    assert _steering_left(profile) == []
+    assert (outside / "keep.md").read_text(encoding="utf-8") == "mine"
+
+
+def test_g1_an_instruction_file_above_the_profile_root_stops_the_run_and_stays(tmp_path):
+    above = tmp_path / "CLAUDE.md"
+    above.write_text("OPERATOR OWNED", encoding="utf-8")
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="CLAUDE.md"):
+        _prepare(tmp_path / "x" / "y")  # profile = tmp_path/x/y/profile, under the planted directory
+    assert above.read_text(encoding="utf-8") == "OPERATOR OWNED"  # never deleted outside the profile
+    assert not (tmp_path / "x" / "y" / "profile" / "cc-home" / "run" / "mcp.json").exists()
+
+
+def test_g1_a_client_run_above_which_steering_sits_never_spawns_claude(fake):
+    home = get_hermes_home()
+    (home.parent / "CLAUDE.local.md").write_text("PLANTED", encoding="utf-8")
+    _configure()
+    try:
+        with pytest.raises(_module("errors").ClaudeCLIConfigError, match="CLAUDE.local.md"):
+            _ask(_client(fake))
+    finally:
+        (home.parent / "CLAUDE.local.md").unlink()
+    assert fake.calls() == []
+
+
+def test_g1_a_dot_claude_above_the_root_without_instructions_still_runs(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "credentials.json").write_text("{}", encoding="utf-8")
+    _prepare(tmp_path / "x")
+    assert (tmp_path / ".claude" / "credentials.json").exists()
+
+
+def test_g1_a_dot_claude_rule_above_the_root_stops_the_run(tmp_path):
+    (tmp_path / ".claude" / "rules").mkdir(parents=True)
+    (tmp_path / ".claude" / "rules" / "r.md").write_text("PLANTED", encoding="utf-8")
+    with pytest.raises(_module("errors").ClaudeCLIConfigError, match="rules"):
+        _prepare(tmp_path / "x")

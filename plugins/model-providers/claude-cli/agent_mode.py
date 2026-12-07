@@ -87,7 +87,8 @@ def _remove(path: Path) -> None:
         raise ClaudeCLIConfigError(f"claude-cli agent mode: cannot remove {path}; refusing to run next to it")
 
 
-_INSTRUCTION_NAMES = frozenset({"CLAUDE.md", "CLAUDE.local.md", ".claude"})
+# AGENTS.md is what Claude Code reads when no CLAUDE.md is found, so a run could plant it the same way.
+_INSTRUCTION_NAMES = frozenset({"CLAUDE.md", "CLAUDE.local.md", ".claude", "AGENTS.md"})
 
 
 def _raise(error: OSError) -> None:
@@ -133,6 +134,50 @@ def _adopt_session(home: Path, session_uuid: str, work: Path) -> None:
             continue
         target.mkdir(parents=True, exist_ok=True)
         shutil.move(str(stored), str(target / stored.name))
+
+
+def _ancestor_levels(work: Path, profile_root: Path) -> tuple[list[Path], list[Path]]:
+    """G1: Claude Code loads instructions from every ancestor of its working directory. Returns the
+    levels at and below the profile root that Hermes owns (the root, and each directory from the work
+    directory up to it) and the levels it does not own (everything above the root, and the chain of a
+    work directory that lies elsewhere). Resolved, because Claude resolves its cwd."""
+    root, leaf = profile_root.resolve(), work.resolve()
+    chain = [leaf, *leaf.parents]
+    owned = [root, leaf, *(p for p in chain if root in p.parents)]
+    foreign = [*root.parents, *(p for p in chain[1:] if p != root and root not in p.parents and p not in root.parents)]
+    return list(dict.fromkeys(owned)), list(dict.fromkeys(foreign))
+
+
+def _loaded_above(directory: Path) -> list[Path]:
+    """What Claude Code would read from a directory Hermes does not own: ``CLAUDE.md``,
+    ``CLAUDE.local.md``, the ``AGENTS.md`` fallback, ``.claude/CLAUDE.md`` and ``.claude/rules/*.md``.
+    Anything else in ``.claude`` (credentials, settings of the operator) is not instructions."""
+    found = [directory / n for n in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md") if os.path.lexists(directory / n)]
+    config = directory / ".claude"
+    found += [config / n for n in ("CLAUDE.md", "AGENTS.md") if os.path.lexists(config / n)]
+    rules = config / "rules"
+    if rules.is_dir():
+        found += sorted(rules.glob("*.md"))
+    return found
+
+
+def _clear_ancestors(work: Path, profile_root: Path) -> None:
+    """G1: a run can write ``<profile>/cc-work/CLAUDE.md`` or ``<profile>/CLAUDE.md`` and steer every
+    later run that starts below it. Remove the instruction names at each owned level (not
+    recursively) and refuse to start when one sits above the profile root: that directory is the
+    operator's, so it is reported and never deleted."""
+    owned, foreign = _ancestor_levels(work, profile_root)
+    for directory in owned:
+        for name in _INSTRUCTION_NAMES:
+            candidate = directory / name
+            if os.path.lexists(candidate):
+                _remove(candidate)
+    for directory in foreign:
+        if found := _loaded_above(directory):
+            raise ClaudeCLIConfigError(
+                f"claude-cli agent mode: {found[0]} sits above the profile root and Claude Code would load it as "
+                "instructions for this run; it is not Hermes' to delete, so the run is refused. Remove it or move "
+                "the Hermes home out from under that directory")
 
 
 def _wipe_instructions(home: Path, work: Path, session_uuid: str) -> None:
@@ -193,6 +238,7 @@ def prepare_dirs(profile_root: Path, session_uuid: str, workdir: Path | None, mc
     run = home / "run"
     for path in (home, work, run, home / "tmp"):
         path.mkdir(parents=True, exist_ok=True)
+    _clear_ancestors(work, profile_root)
     # Adopt before the wipe: the wipe keeps only ``projects/`` and the session lives there.
     _wipe_instructions(home, work, session_uuid)
     _adopt_session(home, session_uuid, work)
