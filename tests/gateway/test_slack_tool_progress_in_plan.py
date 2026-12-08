@@ -113,6 +113,38 @@ def test_slack_failed_card_posts_no_editable_text_and_retries_on_next_update():
     assert adapter.card_calls == 2
 
 
+class _ScriptedCardAdapter(_FailingCardAdapter):
+    """Card sends follow a script of outcomes (True = success)."""
+
+    def __init__(self, outcomes):
+        super().__init__()
+        self._outcomes = list(outcomes)
+
+    async def send_native_task_card_progress(self, chat_id, tasks, **kwargs):
+        self.card_calls += 1
+        if self._outcomes.pop(0):
+            return SendResult(success=True, message_id=f"card-{self.card_calls}")
+        return SendResult(success=False, error="native stream unavailable", retryable=True)
+
+
+def test_slack_card_failure_count_resets_on_success_so_only_consecutive_failures_stop_it():
+    adapter = _ScriptedCardAdapter([False, False, True, False, False, False, False])
+    runner = _Runner(_Ctx(slack_cards=True))
+    st = _state(runner, adapter)
+    for i in range(5):
+        st.apply_event(_started(f"t{i}", "web_search", ARG))
+        asyncio.run(runner._task_card_publish(st))
+    # Fail, fail, succeed, fail, fail: two consecutive failures, so card progress still runs.
+    assert adapter.card_calls == 5
+    assert st.publication_suppressed is False
+
+    st.apply_event(_started("t5", "web_search", ARG))
+    asyncio.run(runner._task_card_publish(st))
+    # The third consecutive failure stops card progress for the turn.
+    assert adapter.card_calls == 6
+    assert st.publication_suppressed is True
+
+
 def test_slack_persistent_card_failure_stops_after_three_attempts_for_the_turn():
     adapter = _FailingCardAdapter()
     runner = _Runner(_Ctx(slack_cards=True))

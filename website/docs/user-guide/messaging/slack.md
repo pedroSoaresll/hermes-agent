@@ -596,8 +596,9 @@ platforms:
   disconnect or timeout cannot turn an unthreaded destination into text fallback.
 - On a supported threaded destination, if the native card fails for a
   recoverable reason (API error, rate limit), Hermes retries it on the next
-  tool event. After three failures in one turn, card progress stops for the rest
-  of that turn; it never switches to an editable chat message. A relay egress
+  tool event. After three consecutive failures, card progress stops for the rest
+  of that turn; it never switches to an editable chat message. A successful
+  publish resets the count. A relay egress
   refusal of the destination is not recoverable and suppresses progress for the
   turn.
 - If Slack closes a stream during a long turn, Hermes opens a fresh card in

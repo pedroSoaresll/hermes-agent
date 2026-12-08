@@ -629,9 +629,9 @@ class GatewayTurnProgressMixin:
         # cannot host a card (no thread anchor). Declared rather than set
         # dynamically so the state is visible where it lives.
         publication_suppressed: bool = False
-        # Slack plan-card failures this turn. After three, card progress stops for the turn
-        # (TERMINAL via publication_suppressed) so a persistent API error cannot flood the
-        # API or the logs on every tool event.
+        # Consecutive Slack plan-card failures. After three in a row, card progress stops for the
+        # turn (TERMINAL via publication_suppressed) so a persistent API error cannot flood the
+        # API or the logs on every tool event. A successful publish resets the count.
         in_plan_failures: int = 0
         # Snapshot of the last published state; None until the first publish (declared, not dynamic).
         published_snapshot: Optional[tuple] = None
@@ -877,6 +877,7 @@ class GatewayTurnProgressMixin:
             st.mark_published()
             result = await st.adapter.send_native_task_card_progress(**send_kwargs)
             if getattr(result, "success", False):
+                st.in_plan_failures = 0  # consecutive-failure count: a good publish resets it
                 return
             # P5(b): an AUTHORIZATION decline is not a broken card lane. The
             # fallback below sends the same task text to the same chat, which
