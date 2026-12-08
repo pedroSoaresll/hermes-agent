@@ -1,0 +1,213 @@
+"""Founder ruling 2026-12-08: on Slack, tool progress lives in the thread plan (native task card).
+
+It is never a separate editable progress chat message, titles are verb-only, and the Slack
+agent-session title event is recorded without any outbound write.
+
+Covered:
+  * a failed native card is retried, never replaced by the editable text fallback (Slack only);
+  * an un-cardable destination shows no tool progress for the turn (Slack only);
+  * non-Slack progress still uses the editable fallback (the lane is Slack-only, so the gate is
+    the Slack card flag);
+  * step titles carry no arguments, previews or paths;
+  * the live status line in ``full`` mode stays verb-only on the card lane;
+  * ``agent_session_title_changed`` records the title and writes nothing.
+"""
+
+import asyncio
+import queue
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from gateway.config import PlatformConfig
+from gateway.platforms.base import SendResult
+from gateway.run_turn_progress import GatewayTurnProgressMixin
+from tests.gateway.test_slack import SlackAdapter
+
+ARG = "/home/secret-user/project/private.txt"
+
+
+class _FailingCardAdapter:
+    """Native Slack lane whose card send fails with an ordinary (non-refusal) error."""
+
+    def __init__(self):
+        self._app = object()
+        self._running = True
+        self.card_calls = 0
+        self.edits = []
+        self.sent = []
+
+    @staticmethod
+    async def _start_native_task_card_stream(*args, **kwargs):
+        return None
+
+    async def send_native_task_card_progress(self, chat_id, tasks, **kwargs):
+        self.card_calls += 1
+        return SendResult(success=False, error="native stream unavailable", retryable=True)
+
+    async def stop_native_task_card_progress(self, chat_id, **kwargs):
+        return None
+
+    async def edit_message(self, **kwargs):
+        self.edits.append(kwargs)
+        return SendResult(success=True, message_id=kwargs.get("message_id"))
+
+    async def send(self, chat_id, content, **kwargs):
+        self.sent.append(content)
+        return SendResult(success=True, message_id="m1")
+
+
+class _Ctx:
+    def __init__(self, *, slack_cards: bool, events=()):
+        self.progress_queue = queue.Queue()
+        for event in events:
+            self.progress_queue.put(event)
+        self.source = type("S", (), {"chat_id": "C1"})()
+        self._progress_reply_to = None
+        self._progress_metadata = {"thread_id": "t"}
+        self.tool_progress_enabled = True
+        self._native_slack_task_cards = slack_cards
+        self.progress_mode = "all"
+        self._live_status_mode = "full"
+        self._live_status_adapter = None
+
+    def _run_still_current(self):
+        return True
+
+
+class _Runner(GatewayTurnProgressMixin):
+    def __init__(self, ctx):
+        self._ctx = ctx
+
+    def _agent_interrupted(self):
+        return False
+
+
+
+def _state(runner, adapter):
+    return runner._TaskCardState(adapter, todo_plan=False)
+
+
+def _started(call_id, tool_name, preview):
+    return {
+        "type": "tool.started",
+        "tool_call_id": call_id,
+        "tool_name": tool_name,
+        "preview": preview,
+    }
+
+
+def test_slack_failed_card_posts_no_editable_text_and_retries_on_next_update():
+    adapter = _FailingCardAdapter()
+    runner = _Runner(_Ctx(slack_cards=True))
+    st = _state(runner, adapter)
+    st.apply_event(_started("a", "web_search", ARG))
+
+    asyncio.run(runner._task_card_publish(st))
+    st.apply_event(_started("b", "read_file", ARG))
+    asyncio.run(runner._task_card_publish(st))
+
+    assert adapter.sent == []
+    assert adapter.edits == []
+    # A failed card does not switch the lane to text: the next state change retries the card.
+    assert adapter.card_calls == 2
+
+
+def test_slack_fallback_edit_is_not_sent_even_when_a_message_id_is_known():
+    adapter = _FailingCardAdapter()
+    runner = _Runner(_Ctx(slack_cards=True))
+    st = _state(runner, adapter)
+    st.apply_event(_started("a", "web_search", ARG))
+    st.fallback_msg_id = "progress-1"
+
+    asyncio.run(runner._task_card_send_or_edit_fallback(st))
+
+    assert adapter.edits == []
+    assert adapter.sent == []
+
+
+def test_slack_unsupported_destination_shows_no_tool_progress_even_with_tool_progress_all():
+    adapter = _FailingCardAdapter()
+    runner = _Runner(_Ctx(slack_cards=True))
+    st = _state(runner, adapter)
+    st.apply_event(_started("a", "web_search", ARG))
+
+    runner._task_card_uncardable_destination(st, "no thread anchor")
+
+    assert st.publication_suppressed is True
+    assert st.native_failed is False
+
+
+def test_non_slack_card_lane_keeps_the_editable_text_fallback():
+    """The gate is the Slack card flag: without it the existing text fallback is unchanged."""
+    adapter = _FailingCardAdapter()
+    runner = _Runner(_Ctx(slack_cards=False))
+    st = _state(runner, adapter)
+    st.apply_event(_started("a", "web_search", ARG))
+    st.fallback_msg_id = "progress-1"
+
+    asyncio.run(runner._task_card_send_or_edit_fallback(st))
+
+    assert len(adapter.edits) == 1
+    assert adapter.edits[0]["message_id"] == "progress-1"
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    ["web_search", "read_file", "terminal", "some_unknown_tool_with_a_long_name_" * 3],
+)
+def test_step_titles_never_carry_arguments_paths_or_previews(tool_name):
+    runner = _Runner(_Ctx(slack_cards=True))
+    st = runner._TaskCardState(_FailingCardAdapter())
+    st.apply_event(_started("a", tool_name, ARG))
+    title = st.tasks["a"]["title"]
+
+    assert ARG not in title
+    assert "/home" not in title
+    assert "secret-user" not in title
+    assert len(title) <= 60
+
+
+def test_live_status_in_full_mode_is_verb_only_on_the_card_lane():
+    seen = []
+    live = MagicMock()
+    live.set_status_text.side_effect = lambda chat_id, text: seen.append(text)
+    ctx = _Ctx(slack_cards=True)
+    ctx._live_status_adapter = live
+    _Runner(ctx)._progress_live_status("tool.started", "terminal", {"command": f"cat {ARG}"})
+
+    assert seen and all("secret-user" not in (text or "") for text in seen)
+    assert all("private.txt" not in (text or "") for text in seen)
+
+
+@pytest.mark.asyncio
+async def test_agent_session_title_is_recorded_without_outbound_writes():
+    adapter = SlackAdapter(PlatformConfig(enabled=True, token="***"))
+    adapter._app = MagicMock()
+    adapter._app.client = AsyncMock()
+    adapter._app.client.chat_postMessage = AsyncMock()
+
+    await adapter._handle_agent_session_title_changed(
+        {
+            "type": "agent_session_title_changed",
+            "channel": "C123",
+            "thread_ts": "1700000000.000100",
+            "title": "Deploy checklist",
+        },
+        body={"team_id": "T1"},
+    )
+
+    assert adapter._agent_session_titles[("C123", "1700000000.000100")] == "Deploy checklist"
+    adapter._app.client.chat_postMessage.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_agent_session_title_without_thread_or_title_is_ignored():
+    adapter = SlackAdapter(PlatformConfig(enabled=True, token="***"))
+    await adapter._handle_agent_session_title_changed(
+        {"channel": "C123", "title": "No thread"}
+    )
+    await adapter._handle_agent_session_title_changed(
+        {"channel": "C123", "thread_ts": "1.2", "title": "   "}
+    )
+    assert not getattr(adapter, "_agent_session_titles", {})

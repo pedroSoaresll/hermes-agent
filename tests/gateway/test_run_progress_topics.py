@@ -1185,9 +1185,11 @@ async def test_slack_native_progress_correlates_concurrent_duplicate_tools_by_id
 
 
 @pytest.mark.asyncio
-async def test_slack_native_failure_keeps_editing_one_live_text_fallback(
+async def test_slack_native_failure_posts_no_editable_text_fallback(
     monkeypatch, tmp_path
 ):
+    # Founder ruling 2026-12-08: tool progress lives in the thread plan. A failed card is retried
+    # on later updates; it is never replaced by an editable progress chat message.
     adapter, result = await _run_with_agent(
         monkeypatch,
         tmp_path,
@@ -1202,13 +1204,9 @@ async def test_slack_native_failure_keeps_editing_one_live_text_fallback(
     )
 
     assert result["final_response"] == "done"
-    assert len(adapter.native_updates) == 1
-    assert len(adapter.sent) == 1
-    assert adapter.sent[0]["content"].endswith("Searching the web - running")
-    assert len(adapter.edits) >= 2
-    assert {edit["message_id"] for edit in adapter.edits} == {"progress-1"}
-    assert adapter.edits[-1]["content"].endswith("Searching the web - error")
-    assert "Searching the web - complete" in adapter.edits[-1]["content"]
+    assert len(adapter.native_updates) >= 1
+    assert adapter.sent == []
+    assert adapter.edits == []
     assert adapter.native_stops == 1
 
 
@@ -1345,11 +1343,12 @@ async def test_slack_unsupported_card_destination_does_not_degrade_to_text_progr
 
 
 @pytest.mark.asyncio
-async def test_slack_explicit_all_in_unsupported_card_destination_falls_back_to_text(
+async def test_slack_explicit_all_in_unsupported_card_destination_posts_no_text(
     monkeypatch, tmp_path
 ):
-    # Same flat DM, but the operator WROTE ``tool_progress: all``: they asked for text progress,
-    # so an un-cardable chat carries it through the editable fallback instead of going silent.
+    # Same flat DM, with ``tool_progress: all`` written. Founder ruling 2026-12-08: Slack tool
+    # progress lives in the thread plan, so an un-cardable chat shows no tool progress at all
+    # (no editable text stand-in), whatever the operator's tool_progress mode.
     adapter, result = await _run_with_agent(
         monkeypatch,
         tmp_path,
@@ -1367,10 +1366,8 @@ async def test_slack_explicit_all_in_unsupported_card_destination_falls_back_to_
 
     assert result["final_response"] == "done"
     assert len(adapter.native_updates) == 1
-    assert len(adapter.sent) == 1
-    assert adapter.edits
-    assert "Searching the web" in adapter.edits[-1]["content"]
-    assert "alpha" not in adapter.edits[-1]["content"]  # the query argument stays out of shared text
+    assert adapter.sent == []
+    assert adapter.edits == []
 
 
 @pytest.mark.asyncio

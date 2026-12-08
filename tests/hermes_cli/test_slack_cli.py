@@ -153,4 +153,18 @@ class TestSlackFullManifest:
         for event in ("message.im", "message.channels", "message.groups", "app_mention"):
             assert event in bot_events
 
+    def test_agent_mode_subscribes_to_session_stop_and_title_events(self):
+        """The adapter handles agent_session_stopped and agent_session_title_changed; both must be
+        subscribed in agent mode or Slack never delivers them (stop button inert, title unseen)."""
+        manifest = _build_full_manifest(
+            "Hermes", "Your Hermes agent on Slack", messaging_experience="agent"
+        )
+
+        assert "agent_view" in manifest["features"]
+        bot_events = manifest["settings"]["event_subscriptions"]["bot_events"]
+        assert "agent_session_stopped" in bot_events
+        assert "agent_session_title_changed" in bot_events
+        assert "app_context_changed" in bot_events
+        assert "app_home_opened" in bot_events
+
 

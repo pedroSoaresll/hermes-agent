@@ -51,7 +51,11 @@ def _build_full_manifest(
         bot_scopes.append("assistant:write")
         # Slack includes current viewing context in Agent DM events only after this subscription
         # is enabled; the adapter uses it to preserve the referred channel across the agent turn.
-        bot_events.extend(["app_context_changed", "app_home_opened"])
+        # agent_session_stopped: the native stop button (adapter _handle_agent_session_stopped).
+        # agent_session_title_changed: the session title (adapter records it, no outbound writes).
+        bot_events.extend([
+            "agent_session_stopped", "agent_session_title_changed",
+            "app_context_changed", "app_home_opened"])
 
     bot_scopes.sort()
     bot_events.sort()
