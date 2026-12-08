@@ -1101,6 +1101,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Agent-view context per (team, user) — never global, so one person's split-view
         # context can't leak into another's prompt. Bridges lifecycle/message event ordering.
         self._agent_view_contexts: dict[tuple[str, str], dict[str, str]] = {}
+        # (channel, thread_ts) → agent session title (agent_session_title_changed). Recorded only.
+        self._agent_session_titles: dict[tuple[str, str], str] = {}
         # (channel, thread, status key) → last status bubble ts, so repeated
         # progress callbacks edit ONE message instead of spamming the thread.
         # Status-bubble dedup (issue #30045, extended to Slack): remember the message ts of the last status
@@ -1660,6 +1662,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             ("app_home_opened", self._handle_app_home_opened),
             ("app_context_changed", self._handle_app_context_changed),
             ("agent_session_stopped", self._handle_agent_session_stopped),
+            ("agent_session_title_changed", self._handle_agent_session_title_changed),
             ("file_shared", self._handle_slack_file_shared), ("file_created", _noop),
             ("file_change", _noop), ("reaction_added", _reaction(False)),
             ("reaction_removed", _reaction(True)),
@@ -4050,6 +4053,20 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             session_key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
             invalidation_reason="agent_session_stopped")
         return True
+
+    async def _handle_agent_session_title_changed(self, event: dict, body: Optional[dict] = None) -> None:
+        """Record the agent session title for its channel and thread. Bookkeeping only: no
+        message, no status write and no agent turn."""
+        channel_id = str((event or {}).get("channel") or "")
+        thread_ts = str((event or {}).get("thread_ts") or "")
+        title = str((event or {}).get("title") or "").strip()
+        if not channel_id or not thread_ts or not title:
+            logger.debug("[Slack] agent_session_title_changed without channel/thread/title; ignored")
+            return
+        titles = getattr(self, "_agent_session_titles", None)
+        if titles is None:
+            titles = self._agent_session_titles = {}
+        titles[(channel_id, thread_ts)] = title[:200]
 
     async def _handle_app_context_changed(self, event: dict, body: Optional[dict] = None) -> None:
         """Cache the current Agent-view context without entering the agent loop."""

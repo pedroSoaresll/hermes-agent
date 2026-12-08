@@ -427,7 +427,10 @@ class GatewayTurnProgressMixin:
                 adapter.set_status_text(
                     ctx.source.chat_id,
                     build_status_phrase(
-                        tool_name, args if ctx._live_status_mode == "full" else None
+                        tool_name,
+                        args
+                        if ctx._live_status_mode == "full" and not self._tool_progress_in_plan()
+                        else None,
                     ),
                 )
             elif event_type == "tool.completed":
@@ -626,6 +629,10 @@ class GatewayTurnProgressMixin:
         # cannot host a card (no thread anchor). Declared rather than set
         # dynamically so the state is visible where it lives.
         publication_suppressed: bool = False
+        # Consecutive Slack plan-card failures. After three in a row, card progress stops for the
+        # turn (TERMINAL via publication_suppressed) so a persistent API error cannot flood the
+        # API or the logs on every tool event. A successful publish resets the count.
+        in_plan_failures: int = 0
         # Snapshot of the last published state; None until the first publish (declared, not dynamic).
         published_snapshot: Optional[tuple] = None
         anonymous_seq: int = 0
@@ -771,8 +778,17 @@ class GatewayTurnProgressMixin:
             task["status"] = "error" if raw.get("is_error") else "complete"
             return True
 
+    def _tool_progress_in_plan(self) -> bool:
+        """Founder ruling 2026-12-08: on Slack, tool progress lives in the thread plan (the native
+        task card) and never in separate editable chat messages. True when the Slack native card
+        lane is active for this turn (the lane is only ever enabled for Slack)."""
+        return bool(getattr(self._ctx, "_native_slack_task_cards", False))
+
     async def _task_card_send_or_edit_fallback(self, st) -> None:
         ctx = self._ctx
+        if self._tool_progress_in_plan():
+            # The editable text fallback is an editable progress chat message: banned on Slack.
+            return
         text = st.fallback_text()
         from gateway.relay.egress import declined_send
 
@@ -861,6 +877,7 @@ class GatewayTurnProgressMixin:
             st.mark_published()
             result = await st.adapter.send_native_task_card_progress(**send_kwargs)
             if getattr(result, "success", False):
+                st.in_plan_failures = 0  # consecutive-failure count: a good publish resets it
                 return
             # P5(b): an AUTHORIZATION decline is not a broken card lane. The
             # fallback below sends the same task text to the same chat, which
@@ -882,7 +899,9 @@ class GatewayTurnProgressMixin:
                     "of this turn (the destination is not approved)"
                 )
                 return
-            st.native_failed = True
+            in_plan = self._tool_progress_in_plan()
+            if not in_plan:
+                st.native_failed = True
             from gateway.run_turn_runner import _CARD_DESTINATION_REFUSALS
 
             if getattr(result, "error", None) in _CARD_DESTINATION_REFUSALS:
@@ -891,6 +910,25 @@ class GatewayTurnProgressMixin:
                 )
                 if st.publication_suppressed:
                     return
+            elif in_plan:
+                # Slack: no editable text update in place of the card. Retry on the next
+                # state change, but at most three failures per turn, then stop card progress
+                # for the rest of the turn (TERMINAL).
+                st.in_plan_failures += 1
+                if st.in_plan_failures >= 3:
+                    st.publication_suppressed = True
+                    logger.warning(
+                        "Slack native task-card progress failed %d times this turn; "
+                        "card progress is off for the rest of the turn: %s",
+                        st.in_plan_failures,
+                        getattr(result, "error", "unknown error"),
+                    )
+                else:
+                    logger.warning(
+                        "Slack native task-card progress failed; retrying on the next update: %s",
+                        getattr(result, "error", "unknown error"),
+                    )
+                return
             else:
                 logger.warning(
                     "Slack native task-card progress failed; falling back "
@@ -908,7 +946,7 @@ class GatewayTurnProgressMixin:
         transient failure, not to invent text bubbles the operator never asked for: with Slack's tier
         default (``tool_progress: off``) the lane goes silent for the turn. An operator who WROTE
         ``new``/``all`` asked for text progress, so the editable fallback carries it instead."""
-        if self._ctx.tool_progress_enabled:
+        if self._ctx.tool_progress_enabled and not self._tool_progress_in_plan():
             st.native_failed = True
             logger.info(
                 "Slack native task cards are unsupported for this destination (%s); "

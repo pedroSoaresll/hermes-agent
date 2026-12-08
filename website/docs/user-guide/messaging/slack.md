@@ -435,9 +435,9 @@ platforms:
       # Render live tool calls as Slack-native plan/task cards. Works with
       # Slack's built-in tool_progress: off default; a tool_progress: off you
       # write yourself disables cards too. Cards need a thread: an un-threaded
-      # chat shows no tool progress (text progress if you wrote new/all).
-      # Recoverable native API failures keep one
-      # editable text fallback current for the rest of the turn.
+      # chat shows no tool progress. Tool progress on Slack never becomes
+      # editable chat text; a failed card is retried on the next update, and three
+      # consecutive failures stop card progress for the rest of the turn.
       native_task_cards: false
 
       # Suggested prompts pinned at the top of Agent view's Messages tab.
@@ -473,7 +473,7 @@ platforms:
 | `platforms.slack.extra.unfurl_media` | Slack default | Set to `false` to suppress automatic media previews while preserving clickable links. Same caption-ordering and streaming notes as `unfurl_links`. |
 | `platforms.slack.extra.rich_blocks` | `false` | When `true`, agent messages are rendered as [Block Kit](https://docs.slack.dev/block-kit/) blocks (headers, dividers, true nested lists, and native tables). Markdown `[label](url)` links and Slack `<url\|label>` autolinks both become clickable links inside lists, quotes and table cells; mentions (`<@U…>`, `<#C…>`, `<!here>`) are left as-is. A plain-text fallback is always sent. Tables over Slack's limits fall back to aligned monospace. No app reinstall required — it's a send-side change only. |
 | `platforms.slack.extra.feedback_buttons` | `false` | When `true` with `rich_blocks`, appends Slack-native feedback controls to final replies. |
-| `platforms.slack.extra.native_task_cards` | `false` | When `true`, renders live tool calls as Slack-native plan/task cards. Cards work with Slack's built-in default `tool_progress: off`; an explicitly configured `display.tool_progress: off` (global or `display.platforms.slack`; `/verbose` writes the same key) disables cards too. Cards need a thread: when the card lane is active and the chat has no thread to anchor on (a top-level DM with `reply_in_thread: false`), Hermes shows no tool progress instead of text bubbles, unless you explicitly set `tool_progress: new`/`all`, which falls back to editable text progress there. Recoverable native API failures fall back to one continuously edited text update. |
+| `platforms.slack.extra.native_task_cards` | `false` | When `true`, renders live tool calls as Slack-native plan/task cards. Cards work with Slack's built-in default `tool_progress: off`; an explicitly configured `display.tool_progress: off` (global or `display.platforms.slack`; `/verbose` writes the same key) disables cards too. Cards need a thread: when the card lane is active and the chat has no thread to anchor on (a top-level DM with `reply_in_thread: false`), Hermes shows no tool progress. Tool progress on Slack lives in the thread plan and is never a separate editable chat message, whatever `tool_progress` is set to. A failed card send is retried on the next progress update. |
 | `platforms.slack.extra.native_task_cards_todo_plan` | `false` | With `native_task_cards`, the card shows the agent's `todo_list` plan (title = current item, rows = top-level items, 60 chars, paths and secrets redacted) instead of tool rows. Turns without a plan keep tool rows. |
 | `platforms.slack.extra.suggested_prompts` | `[]` | Up to four `{title, message}` prompts for Agent/Assistant DM entry points; accepts either a list or `{title, prompts}`. |
 | `platforms.slack.extra.assistant_thread_titles` | `true` | When `true`, names Agent/Assistant DM threads from the first user message. |
@@ -589,17 +589,19 @@ platforms:
   when the next turn resolves its display settings.
 - Cards need a thread. With the card lane active, a chat that has no thread to
   anchor on (a top-level DM under `reply_in_thread: false`) shows no tool
-  progress rather than text bubbles under Slack's default `tool_progress: off`;
-  if you wrote `new` or `all`, that chat gets the editable text progress you
-  asked for. Replies inside an existing thread still get cards.
+  progress rather than text bubbles, even if you wrote `tool_progress: new` or
+  `all`. Replies inside an existing thread still get cards.
 - Concurrent calls to the same tool are correlated by real tool-call ID, so
   parallel `web_search` calls each get their own row with the right status.
 - Hermes checks thread eligibility before attempting publication, so a
   disconnect or timeout cannot turn an unthreaded destination into text fallback.
-- On a supported threaded destination, if the native stream fails for a
-  recoverable reason (API error, rate limit), Hermes falls back to a single continuously edited text message so
-  progress stays live for the turn. A relay egress refusal of the destination
-  is not recoverable and suppresses progress for the turn.
+- On a supported threaded destination, if the native card fails for a
+  recoverable reason (API error, rate limit), Hermes retries it on the next
+  tool event. After three consecutive failures, card progress stops for the rest
+  of that turn; it never switches to an editable chat message. A successful
+  publish resets the count. A relay egress
+  refusal of the destination is not recoverable and suppresses progress for the
+  turn.
 - If Slack closes a stream during a long turn, Hermes opens a fresh card in
   the same thread with the current task list and keeps updating there. The
   previous card remains visible.
