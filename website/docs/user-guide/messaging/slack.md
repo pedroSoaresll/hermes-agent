@@ -436,7 +436,8 @@ platforms:
       # Slack's built-in tool_progress: off default; a tool_progress: off you
       # write yourself disables cards too. Cards need a thread: an un-threaded
       # chat shows no tool progress. Tool progress on Slack never becomes
-      # editable chat text; a failed card is retried up to three times per turn.
+      # editable chat text; a failed card is retried on the next update, and three
+      # consecutive failures stop card progress for the rest of the turn.
       native_task_cards: false
 
       # Suggested prompts pinned at the top of Agent view's Messages tab.
