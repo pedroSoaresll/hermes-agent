@@ -473,6 +473,9 @@ def is_gateway_known_command(name: str | None) -> bool:
     up lazily); decides whether the gateway emits ``command:<name>`` hooks."""
     if not name:
         return False
+    from agent import barx_agent_runtime
+    if barx_agent_runtime.relay_only() and name.replace("_", "-") not in barx_agent_runtime.RELAY_CONTROL_COMMANDS:
+        return False  # pure relay: only the control commands are Hermes'; the rest is text for Claude Code
     return name in GATEWAY_KNOWN_COMMANDS or any(
         plugin_name == name for plugin_name, _d, _h in _iter_plugin_command_entries())
 

@@ -1593,13 +1593,14 @@ def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optiona
     the opt-in codex app-server runtime runs the whole turn in its subprocess
     (agent/transports/codex_app_server_session.py); ``agent.runtime: barx_agent`` hands it to the Barx
     agent home (agent/barx_agent_runtime.py)."""
+    from agent import barx_agent_runtime
+    if barx_agent_runtime.relay_only():
+        # Hermes is only the interface: the Barx agent home (headless Claude Code) runs the whole turn. This comes
+        # before any veto, so nothing Hermes-side can answer or drop the message.
+        return barx_agent_runtime.run_turn(agent, user_message=s.user_message, messages=s.messages)
     if block_message:
         s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
         return _finalize_from_state(agent, s)
-    from agent import barx_agent_runtime
-    if barx_agent_runtime.runtime_enabled():
-        # Hermes is only the interface: the Barx agent home (headless Claude Code) runs the whole turn.
-        return barx_agent_runtime.run_turn(agent, user_message=s.user_message, messages=s.messages)
     return _codex_app_server_turn(agent, s) if agent.api_mode == "codex_app_server" else None
 
 

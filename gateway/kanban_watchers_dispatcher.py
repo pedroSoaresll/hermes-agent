@@ -274,6 +274,9 @@ class _KanbanDispatcher:
         Runs before dispatch fans out; the per-tick cap keeps a bulk triage
         load from burst-spending the aux LLM. Returns the number decomposed.
         """
+        from agent import barx_agent_runtime
+        if barx_agent_runtime.relay_only():
+            return 0  # no Hermes-model triage: cards go to Claude Code as written
         try:
             from hermes_cli import kanban_decompose as _decomp
             from hermes_cli.kanban_db import scoped_current_board

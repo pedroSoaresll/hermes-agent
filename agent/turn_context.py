@@ -1359,7 +1359,11 @@ def build_turn_context(
     # Before turn-start compaction: its summary request quotes recent user turns, this one included,
     # so a vetoed prompt skips it (the turn makes no model call at all).
     _blocks: list[str] = []
-    plugin_user_context = _collect_pre_llm_call_context(
+    # Pure relay (agent.runtime: barx_agent): Hermes makes no model call and no plugin veto for the turn, so no
+    # pre_llm_call hooks, no compaction summary, no memory prefetch and no titling run; the message goes to Claude Code.
+    from agent import barx_agent_runtime
+    relay = barx_agent_runtime.relay_only()
+    plugin_user_context = "" if relay else _collect_pre_llm_call_context(
         agent, effective_task_id=effective_task_id, turn_id=turn_id,
         original_user_message=original_user_message, messages=messages,
         conversation_history=conversation_history, blocks=_blocks,
@@ -1368,7 +1372,7 @@ def build_turn_context(
     compaction = CompactionOutcome(
         messages=messages, active_system_prompt=active_system_prompt,
         conversation_history=conversation_history, current_turn_user_idx=current_turn_user_idx,
-    ) if plugin_block_message else run_turn_start_compaction(
+    ) if (plugin_block_message or relay) else run_turn_start_compaction(
         agent, messages=messages, system_message=system_message,
         active_system_prompt=active_system_prompt, conversation_history=conversation_history,
         current_turn_user_idx=current_turn_user_idx, user_message=user_message,
@@ -1387,13 +1391,13 @@ def build_turn_context(
 
     _bind_interrupt_scope(agent, ra)
     # A vetoed prompt never leaves the host: no external-memory prefetch, no titling call.
-    ext_prefetch_cache = "" if plugin_block_message else _memory_turn_start_and_prefetch(
+    ext_prefetch_cache = "" if (plugin_block_message or relay) else _memory_turn_start_and_prefetch(
         agent, original_user_message, turn_author, previous_user_message)
 
     # Title the session now: titling depends only on the user's ask (before any injected
     # context lands on list content), so it runs concurrently with the turn. Daemon thread,
     # no-op once titled; it ensures the session row itself.
-    if not plugin_block_message:
+    if not plugin_block_message and not relay:
         _maybe_title_session_at_turn_start(agent, messages, title_user_message)
 
     # Sidecar skipped for codex_app_server/MoA; list content carries its context as a part in every mode.

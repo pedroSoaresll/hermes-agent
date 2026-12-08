@@ -341,6 +341,9 @@ class GatewayGoalsMixin:
             max_turns = self._goal_max_turns_from_config()
             return lambda sid: GoalManager(session_id=sid, default_max_turns=max_turns)
 
+        from agent import barx_agent_runtime
+        if barx_agent_runtime.relay_only():
+            return  # Claude Code owns its own goal/loop; Hermes' judge never decides on its behalf
         mgr = await self._post_turn_manager(session_entry, "goal continuation", "goals", _load)
         if mgr is None or not mgr.is_active():
             return
