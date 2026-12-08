@@ -1160,7 +1160,12 @@ class GatewayInboundMixin(
         """Rewrite ``/<bundle>`` / ``/<skill>`` invocations into the skill prompt on ``event.text``;
         returns a reply string when the command is disabled/unknown/failed, else None.
         resolve_skill_command_key() handles the Telegram underscore/hyphen round-trip (/claude_code)."""
-        if not command or self._hm_bundle_slash_rewrite(event, source, _quick_key, command):
+        if not command:
+            return None
+        from agent import barx_agent_runtime
+        if barx_agent_runtime.relay_only():
+            return None  # pure relay: /anything is text for Claude Code, never a Hermes skill, bundle or "unknown command" reply
+        if self._hm_bundle_slash_rewrite(event, source, _quick_key, command):
             return None
         try:
             from agent.skill_commands import (

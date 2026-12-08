@@ -47,6 +47,17 @@ def runtime_enabled() -> bool:
     return _agent_cfg().get("runtime") == RUNTIME
 
 
+def relay_only() -> bool:
+    """True when Hermes is a pure relay: every user message goes to Claude Code and Hermes' own model, goal judge,
+    kanban decomposer, slash-command layer and plugin vetoes stay out of the way. Same switch as the runtime."""
+    return runtime_enabled()
+
+
+# Gateway commands that stay Hermes' own because they steer the relay itself (stop the running turn, start a fresh
+# Hermes session). Every other slash text goes to Claude Code like any message.
+RELAY_CONTROL_COMMANDS = frozenset({"stop", "new", "reset"})
+
+
 def _command() -> list[str]:
     cmd = (_agent_cfg().get("barx_agent") or {}).get("command")
     return [str(c) for c in cmd] if isinstance(cmd, list) and cmd else list(DEFAULT_COMMAND)
