@@ -629,6 +629,10 @@ class GatewayTurnProgressMixin:
         # cannot host a card (no thread anchor). Declared rather than set
         # dynamically so the state is visible where it lives.
         publication_suppressed: bool = False
+        # Slack plan-card failures this turn. After three, card progress stops for the turn
+        # (TERMINAL via publication_suppressed) so a persistent API error cannot flood the
+        # API or the logs on every tool event.
+        in_plan_failures: int = 0
         # Snapshot of the last published state; None until the first publish (declared, not dynamic).
         published_snapshot: Optional[tuple] = None
         anonymous_seq: int = 0
@@ -906,12 +910,23 @@ class GatewayTurnProgressMixin:
                 if st.publication_suppressed:
                     return
             elif in_plan:
-                # Slack: no editable text update in place of the card. The snapshot is already
-                # recorded as attempted, so the next state change retries the card.
-                logger.warning(
-                    "Slack native task-card progress failed; retrying on the next update: %s",
-                    getattr(result, "error", "unknown error"),
-                )
+                # Slack: no editable text update in place of the card. Retry on the next
+                # state change, but at most three failures per turn, then stop card progress
+                # for the rest of the turn (TERMINAL).
+                st.in_plan_failures += 1
+                if st.in_plan_failures >= 3:
+                    st.publication_suppressed = True
+                    logger.warning(
+                        "Slack native task-card progress failed %d times this turn; "
+                        "card progress is off for the rest of the turn: %s",
+                        st.in_plan_failures,
+                        getattr(result, "error", "unknown error"),
+                    )
+                else:
+                    logger.warning(
+                        "Slack native task-card progress failed; retrying on the next update: %s",
+                        getattr(result, "error", "unknown error"),
+                    )
                 return
             else:
                 logger.warning(

@@ -113,6 +113,20 @@ def test_slack_failed_card_posts_no_editable_text_and_retries_on_next_update():
     assert adapter.card_calls == 2
 
 
+def test_slack_persistent_card_failure_stops_after_three_attempts_for_the_turn():
+    adapter = _FailingCardAdapter()
+    runner = _Runner(_Ctx(slack_cards=True))
+    st = _state(runner, adapter)
+    for i in range(6):
+        st.apply_event(_started(f"t{i}", "web_search", ARG))
+        asyncio.run(runner._task_card_publish(st))
+
+    assert adapter.card_calls == 3
+    assert adapter.sent == []
+    assert adapter.edits == []
+    assert st.publication_suppressed is True
+
+
 def test_slack_fallback_edit_is_not_sent_even_when_a_message_id_is_known():
     adapter = _FailingCardAdapter()
     runner = _Runner(_Ctx(slack_cards=True))

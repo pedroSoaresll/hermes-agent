@@ -435,9 +435,8 @@ platforms:
       # Render live tool calls as Slack-native plan/task cards. Works with
       # Slack's built-in tool_progress: off default; a tool_progress: off you
       # write yourself disables cards too. Cards need a thread: an un-threaded
-      # chat shows no tool progress (text progress if you wrote new/all).
-      # Recoverable native API failures keep one
-      # editable text fallback current for the rest of the turn.
+      # chat shows no tool progress. Tool progress on Slack never becomes
+      # editable chat text; a failed card is retried up to three times per turn.
       native_task_cards: false
 
       # Suggested prompts pinned at the top of Agent view's Messages tab.
@@ -589,17 +588,18 @@ platforms:
   when the next turn resolves its display settings.
 - Cards need a thread. With the card lane active, a chat that has no thread to
   anchor on (a top-level DM under `reply_in_thread: false`) shows no tool
-  progress rather than text bubbles under Slack's default `tool_progress: off`;
-  if you wrote `new` or `all`, that chat gets the editable text progress you
-  asked for. Replies inside an existing thread still get cards.
+  progress rather than text bubbles, even if you wrote `tool_progress: new` or
+  `all`. Replies inside an existing thread still get cards.
 - Concurrent calls to the same tool are correlated by real tool-call ID, so
   parallel `web_search` calls each get their own row with the right status.
 - Hermes checks thread eligibility before attempting publication, so a
   disconnect or timeout cannot turn an unthreaded destination into text fallback.
-- On a supported threaded destination, if the native stream fails for a
-  recoverable reason (API error, rate limit), Hermes falls back to a single continuously edited text message so
-  progress stays live for the turn. A relay egress refusal of the destination
-  is not recoverable and suppresses progress for the turn.
+- On a supported threaded destination, if the native card fails for a
+  recoverable reason (API error, rate limit), Hermes retries it on the next
+  tool event. After three failures in one turn, card progress stops for the rest
+  of that turn; it never switches to an editable chat message. A relay egress
+  refusal of the destination is not recoverable and suppresses progress for the
+  turn.
 - If Slack closes a stream during a long turn, Hermes opens a fresh card in
   the same thread with the current task list and keeps updating there. The
   previous card remains visible.
