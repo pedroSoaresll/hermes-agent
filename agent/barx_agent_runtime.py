@@ -271,16 +271,18 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
         # The callbacks read the turn's context (session, profile scope), which a new thread does not inherit.
         watcher = threading.Thread(target=contextvars.copy_context().run, args=(watch_run,), daemon=True)
         watcher.start()
-        child.stdin.write(_text_of(user_message) + (_CARD_NOTE.format(card=card) if card else ""))
-        child.stdin.close()
-        for line in child.stdout:
-            with suppress(ValueError):
-                event = json.loads(line)
-                if isinstance(event, dict):
-                    projector.feed(event)
-        code = child.wait()
-        stop.set()
-        projector.close()
+        try:
+            child.stdin.write(_text_of(user_message) + (_CARD_NOTE.format(card=card) if card else ""))
+            child.stdin.close()
+            for line in child.stdout:
+                with suppress(ValueError):
+                    event = json.loads(line)
+                    if isinstance(event, dict):
+                        projector.feed(event)
+            code = child.wait()
+        finally:
+            stop.set()
+            projector.close()
         stderr = child.stderr.read()[-2000:]
         interrupted = bool(getattr(agent, "_interrupt_requested", False))
         if projector.result is None or projector.result.get("is_error"):

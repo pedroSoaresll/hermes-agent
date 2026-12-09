@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import textwrap
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +42,8 @@ FAKE = textwrap.dedent('''
         finish(); sys.exit(0)
     if mode == "crash":
         use("c1", "Bash", {"command": "make"}); sys.stderr.write("killed\\n"); sys.exit(137)
+    if mode == "garbled":
+        use("g1", "Bash", {"command": "make"}); time.sleep(0.5); sys.stdout.buffer.write(b"\\xff\\n"); sys.stdout.flush(); sys.exit(0)
     if mode == "slow":
         # silent until the test releases it, like a run waiting for a slot
         deadline = time.monotonic() + 20
@@ -202,6 +205,21 @@ def test_a_run_that_dies_mid_tool_leaves_no_step_running(fake, monkeypatch):
     assert result["error"]
     assert [(c, n) for c, n, _, _ in _completed(agent)] == [("c1", "Bash")]
     assert _detect_tool_failure("Bash", _completed(agent)[0][3])[0] is True
+
+
+def test_a_reader_that_raises_still_closes_steps_and_stops_the_watcher(fake, monkeypatch):
+    from agent.display import _detect_tool_failure
+
+    agent = FakeAgent()
+    before = set(threading.enumerate())
+    with pytest.raises(UnicodeDecodeError):
+        _run(fake, monkeypatch, agent, mode="garbled")
+    assert [(c, n) for c, n, _, _ in _completed(agent)] == [("g1", "Bash")]
+    assert _detect_tool_failure("Bash", _completed(agent)[0][3])[0] is True
+    watchers = set(threading.enumerate()) - before
+    for thread in watchers:
+        thread.join(3)
+    assert not any(thread.is_alive() for thread in watchers), "the watcher thread was not stopped"
 
 
 def test_a_silent_run_shows_a_working_step_until_it_moves(fake, monkeypatch):
