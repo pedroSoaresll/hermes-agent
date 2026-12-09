@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import textwrap
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +22,35 @@ FAKE = textwrap.dedent('''
     def out(e): print(json.dumps(e), flush=True)
     if mode == "fail":
         sys.stderr.write("halted: /var/lib/barx-agent/halt exists\\n"); sys.exit(75)
+    def use(i, name, args, **extra):
+        out({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": i, "name": name, "input": args}]}, **extra})
+    def done(i, content, **block):
+        extra = {k: block.pop(k) for k in ("parent_tool_use_id",) if k in block}
+        out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": content, **block}]}, **extra})
+    def finish():
+        out({"type": "result", "subtype": "success", "is_error": False, "result": "ok"})
+    if mode == "cards":
+        use("b1", "Bash", {"command": "false"}); done("b1", "boom", is_error=True)
+        use("r1", "Read", {"file_path": "/x"}); done("r1", "Error codes are listed below")
+        use("a1", "Agent", {"prompt": "look"})
+        use("sub1", "Grep", {"pattern": "p"}, parent_tool_use_id="a1")
+        done("sub1", "hit", parent_tool_use_id="a1")
+        done("a1", "found")
+        use("p1", "TodoWrite", {"todos": [{"content": "Read the alert", "status": "completed", "activeForm": "Reading"},
+                                          {"content": "Check pod logs", "status": "in_progress", "activeForm": "Checking"}]})
+        done("p1", "Todos have been modified successfully.")
+        finish(); sys.exit(0)
+    if mode == "crash":
+        use("c1", "Bash", {"command": "make"}); sys.stderr.write("killed\\n"); sys.exit(137)
+    if mode == "garbled":
+        use("g1", "Bash", {"command": "make"}); time.sleep(0.5); sys.stdout.buffer.write(b"\\xff\\n"); sys.stdout.flush(); sys.exit(0)
+    if mode == "slow":
+        # silent until the test releases it, like a run waiting for a slot
+        deadline = time.monotonic() + 20
+        while not os.path.exists(log + ".go") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        open(log + ".seen", "w").write(str(os.path.exists(log + ".go")))
+        finish(); sys.exit(0)
     if mode == "hang":
         out({"type": "system", "subtype": "init"}); time.sleep(60); sys.exit(0)
     out({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "Hel"}}})
@@ -111,6 +141,104 @@ def test_turn_runs_in_barx_agent_and_projects_events(fake, monkeypatch):
     assert agent.cards[1][4] == "a.txt"
 
 
+def _started(agent):
+    return [c[1:] for c in agent.cards if c[0] == "start"]
+
+
+def _completed(agent):
+    return [c[1:] for c in agent.cards if c[0] == "complete"]
+
+
+def test_tool_calls_reach_the_card_callbacks_with_raw_names(fake, monkeypatch):
+    from agent.display import _detect_tool_failure
+    from gateway import local_viewer_events
+
+    agent = FakeAgent()
+    _run(fake, monkeypatch, agent, mode="cards")
+    # Claude Code's own names and call ids; only TodoWrite is renamed, and a subagent's inner calls stay out.
+    assert [(c, n) for c, n, _ in _started(agent)] == [("b1", "Bash"), ("r1", "Read"), ("a1", "Agent")]
+    assert [p[0][1] for p in agent.progress if p[0][0] == "tool.started"] == ["Bash", "Read", "Agent", "todo_list"]
+    done = {c: (n, a, r) for c, n, a, r in _completed(agent)}
+    assert sorted(done) == ["a1", "b1", "p1", "r1"]
+    assert done["b1"][1] == {"command": "false"}
+    assert _detect_tool_failure(done["b1"][0], done["b1"][2])[0] is True
+    assert _detect_tool_failure(done["r1"][0], done["r1"][2])[0] is False
+    todo = local_viewer_events.todo_state(done["p1"][0], done["p1"][2])
+    assert [(t["content"], t["status"]) for t in todo["todos"]] == [
+        ("Read the alert", "completed"), ("Check pod logs", "in_progress")]
+
+
+@pytest.mark.parametrize("name", ["Bash", "Read", "Write", "Edit", "Grep", "WebFetch", "Agent", "mcp__x__y"])
+@pytest.mark.parametrize("content", ["nope", ""])
+def test_a_failed_tool_is_marked_failed_whatever_its_name(name, content):
+    from agent.display import _detect_tool_failure
+
+    agent = FakeAgent()
+    projector = rt._Projector(agent)
+    projector.feed({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t", "name": name}]}})
+    projector.feed({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "t", "content": content, "is_error": True}]}})
+    _, reported, _, result = _completed(agent)[0]
+    assert reported == name
+    assert _detect_tool_failure(reported, result)[0] is True
+
+
+@pytest.mark.parametrize("name", ["Bash", "Read", "mcp__x__y"])
+@pytest.mark.parametrize("content", ["Error codes are listed below", '{"error": "none seen"}', '{"success": false}',
+                                     'log line {"error": "boom"}'])
+def test_successful_output_that_mentions_an_error_is_not_a_failed_step(name, content):
+    from agent.display import _detect_tool_failure
+
+    agent = FakeAgent()
+    projector = rt._Projector(agent)
+    projector.feed({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t", "name": name}]}})
+    projector.feed({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t",
+                                                            "content": content}]}})
+    assert _detect_tool_failure(name, _completed(agent)[0][3])[0] is False
+
+
+def test_a_run_that_dies_mid_tool_leaves_no_step_running(fake, monkeypatch):
+    from agent.display import _detect_tool_failure
+
+    agent = FakeAgent()
+    result, _ = _run(fake, monkeypatch, agent, mode="crash")
+    assert result["error"]
+    assert [(c, n) for c, n, _, _ in _completed(agent)] == [("c1", "Bash")]
+    assert _detect_tool_failure("Bash", _completed(agent)[0][3])[0] is True
+
+
+def test_a_reader_that_raises_still_closes_steps_and_stops_the_watcher(fake, monkeypatch):
+    from agent.display import _detect_tool_failure
+
+    agent = FakeAgent()
+    before = set(threading.enumerate())
+    with pytest.raises(UnicodeDecodeError):
+        _run(fake, monkeypatch, agent, mode="garbled")
+    assert [(c, n) for c, n, _, _ in _completed(agent)] == [("g1", "Bash")]
+    assert _detect_tool_failure("Bash", _completed(agent)[0][3])[0] is True
+    watchers = set(threading.enumerate()) - before
+    for thread in watchers:
+        thread.join(3)
+    assert not any(thread.is_alive() for thread in watchers), "the watcher thread was not stopped"
+
+
+def test_a_silent_run_shows_a_working_step_until_it_moves(fake, monkeypatch):
+    monkeypatch.setattr(rt, "_ACK_AFTER_S", 0.2, raising=False)
+    agent = FakeAgent()
+    release = fake.log.with_name(fake.log.name + ".go")
+    agent.tool_start_callback = lambda *a: (agent.cards.append(("start", *a)), release.touch())
+    _run(fake, monkeypatch, agent, mode="slow")
+    assert fake.log.with_name(fake.log.name + ".seen").read_text() == "True", "no step while the run was silent"
+    assert [a[1] for a in _started(agent)] == ["Working on your request"]
+    assert [c[0] for c in _completed(agent)] == [_started(agent)[0][0]]
+
+
+def test_a_quick_run_shows_no_working_step(fake, monkeypatch):
+    agent = FakeAgent()
+    _run(fake, monkeypatch, agent)
+    assert [a[1] for a in _started(agent)] == ["Bash"]
+
+
 def test_failed_run_is_reported_not_retried(fake, monkeypatch):
     agent = FakeAgent()
     result, messages = _run(fake, monkeypatch, agent, mode="fail")
@@ -197,3 +325,40 @@ def test_card_closed_as_blocked_when_the_run_fails(fake, monkeypatch, board):
     result, _ = _run(fake, monkeypatch, FakeAgent(), mode="fail")
     assert board[0][0] == "block" and "exited 75" in board[0][1]["reason"]
     assert not result["completed"]
+
+
+def _ack_projector():
+    agent = FakeAgent()
+    done = []
+    agent.tool_start_callback = lambda *a: None
+    agent.tool_complete_callback = lambda *a: done.append(a)
+    return rt._Projector(agent), done
+
+
+def test_a_failed_result_marks_the_working_step_as_failed():
+    from agent.display import _detect_tool_failure
+    proj, done = _ack_projector()
+    proj.acknowledge()
+    proj.feed({"type": "result", "is_error": True})
+    proj.close()
+    assert len(done) == 1
+    assert _detect_tool_failure("barx:working", done[0][-1])[0] is True
+
+
+def test_a_crashed_run_marks_the_working_step_as_failed():
+    from agent.display import _detect_tool_failure
+    proj, done = _ack_projector()
+    proj.acknowledge()
+    proj.close()
+    assert len(done) == 1
+    assert _detect_tool_failure("barx:working", done[0][-1])[0] is True
+
+
+def test_a_successful_run_leaves_the_working_step_succeeded():
+    from agent.display import _detect_tool_failure
+    proj, done = _ack_projector()
+    proj.acknowledge()
+    proj.feed({"type": "result", "is_error": False, "result": "ok"})
+    proj.close()
+    assert len(done) == 1
+    assert _detect_tool_failure("barx:working", done[0][-1])[0] is False
