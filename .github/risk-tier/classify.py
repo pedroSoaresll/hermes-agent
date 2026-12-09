@@ -43,10 +43,15 @@ matches ``allow_paths`` and none matches ``allow_except``, and no other hold app
 path is listed in ``reasons`` as ``default-deny: PATH`` and in the ``off_allowlist`` key. A config
 with no ``allow_paths`` holds every PR.
 
-Content rules read the joined added text of each file (and the joined removed text) with whitespace
-removed, and match PEM headers in any case. A token or header split across lines, padded with
-spaces, or in lower case still matches. Limit: a deliberately obfuscated secret (encoded, or split by
-other characters) can still evade a pattern scan. The default-deny allowlist is the real control.
+Content rules read the joined added text of each file, the joined removed text, and the head blob of each
+changed regular file (``git cat-file``), so a token completed by a later change still holds. PEM headers
+and the token shapes that carry no boundary match with whitespace removed, and PEM headers in any case. A
+token or header split across lines or padded with spaces still matches. GitHub and Slack tokens keep the
+word boundary a ``\b`` gives (``Bearer ghp_...`` matches; ``1ghp_...`` does not). Limit: a
+deliberately obfuscated secret (encoded, or split by other characters) can still evade a pattern scan. The
+default-deny allowlist is the real control.
+
+Round 4: a path with a ``.`` or ``..`` component, or a leading ``/``, holds the merge as an unsafe path.
 
 ``merge_permitted`` says whether the tier lets an agent merge. T1: only when the allowlist passes and
 nothing holds. T2: only when size_exempt, the allowlist passes and nothing holds. L4: only when every
@@ -67,7 +72,7 @@ import pathlib
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import NamedTuple
 
 DEFAULT_BUDGET = 800
@@ -79,6 +84,7 @@ TIER_LABELS = {"T1": "risk:T1", "T2": "risk:T2", "L4": "risk:L4"}
 GIT_TIMEOUT_SECONDS = 120
 SYMLINK_MODE = b"120000"
 SUBMODULE_MODE = b"160000"
+REGULAR_FILE_MODES = (b"100644", b"100755")
 # Same flags on every git diff so that the numstat, raw and patch views agree on what changed.
 DIFF_FLAGS = ("--text", "--no-textconv", "--no-ext-diff", "--no-renames")
 CONFIG_KEYS = frozenset(
@@ -100,14 +106,34 @@ _KEY_LINE = re.compile(r"([A-Za-z_][\w-]*):(?:\s+(.*))?")
 # Matched on squashed text (whitespace removed, see _squash), so a header split across lines or padded
 # with spaces still matches. The header is matched in any case.
 _PEM_HEADER = re.compile(r"-----BEGIN[A-Z0-9]*PRIVATEKEY(?:BLOCK)?-----", re.IGNORECASE)
-# Also matched on squashed text. AWS key ids carry no word-boundary test: a key glued to other text is
-# still a key. The GitHub fine-grained (github_pat_) and Anthropic (sk-ant-) shapes carry none either.
-_TOKEN_SHAPE = re.compile(
+# Token shapes with no word-boundary test: a key glued to other text is still a key. Matched on squashed
+# text, so a token split across lines or padded with spaces still matches.
+_SQUASHED_SHAPE = re.compile(
     r"(?:AKIA|ASIA)[0-9A-Z]{16}"
-    r"|\bgh[pousr]_[A-Za-z0-9]{36,}"
-    r"|\bxox[abposr]-[A-Za-z0-9-]{10,}"
     r"|github_pat_[A-Za-z0-9_]{22,}"
     r"|sk-ant-[A-Za-z0-9_-]{20,}"
+    r"|sk-proj-[A-Za-z0-9_-]{20,}"
+    r"|AIza[0-9A-Za-z_-]{35,}"
+)
+
+
+def _spaced(literal: str) -> str:
+    """A regex for ``literal`` that also accepts whitespace between any two of its characters."""
+    return r"\s*".join(re.escape(char) for char in literal)
+
+
+# GitHub (gh*_) and Slack (xox*-) tokens keep the word boundary a \b gives: the token must not follow a word
+# character. The boundary is tested on the raw text, where a space, a quote or a line start is a boundary, so
+# "Bearer ghp_..." matches and "1ghp_..." does not. Whitespace may sit between any two characters of the
+# token, so a token split across lines still matches.
+_BOUNDED_SHAPE = re.compile(
+    r"(?<!\w)(?:"
+    + _spaced("gh")
+    + r"\s*[pousr]\s*_(?:\s*[A-Za-z0-9]){36,}"
+    + "|"
+    + _spaced("xox")
+    + r"\s*[abposr]\s*-(?:\s*[A-Za-z0-9-]){10,}"
+    + ")"
 )
 # The escapes git uses when it C-quotes a path in a patch header.
 _C_ESCAPES = {
@@ -132,20 +158,29 @@ def _squash(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
-def _text_has_private_key(squashed: str) -> bool:
-    """True when a PEM private-key header appears in the squashed added text (key material, not prose)."""
-    return _PEM_HEADER.search(squashed) is not None
+def _text_has_private_key(text: str) -> bool:
+    """True when a PEM private-key header appears in the joined text (key material, not prose)."""
+    return _PEM_HEADER.search(_squash(text)) is not None
 
 
-def _text_has_token_shape(squashed: str) -> bool:
-    """True when the squashed text holds a token-shaped string: AWS, GitHub, Slack, GitHub PAT or Anthropic."""
-    return _TOKEN_SHAPE.search(squashed) is not None
+def _text_has_token_shape(text: str) -> bool:
+    """True when the joined text holds a token-shaped string (AWS, GitHub, Slack, GitHub PAT, Anthropic, OpenAI, Google)."""
+    return (
+        _SQUASHED_SHAPE.search(_squash(text)) is not None
+        or _BOUNDED_SHAPE.search(text) is not None
+    )
 
 
+# Each rule takes the joined text of one file: its added lines, its removed lines, or its head blob.
 CONTENT_RULES: dict[str, Callable[[str], bool]] = {
     "private-key": _text_has_private_key,
     "token-shape": _text_has_token_shape,
 }
+
+
+def _rules_hit(text: str) -> list[str]:
+    """The content rules that fire on ``text``, in CONTENT_RULES order."""
+    return [rule for rule, check in CONTENT_RULES.items() if check(text)]
 
 
 def glob_regex(glob: str, *, ignore_case: bool = False) -> re.Pattern[str]:
@@ -571,7 +606,7 @@ def scan_patch(text: str) -> PatchScan:
     line that reads ``+++ b/x`` cannot change the path.
 
     Content rules run once per file and side, on the added (and on the removed) lines joined in order
-    with whitespace removed. A token or header split across two lines therefore still matches.
+    with a newline between them. A token or header split across two lines therefore still matches.
     """
     hits: dict[str, set[str]] = {}
     counts: dict[str, list[int]] = {}
@@ -607,10 +642,8 @@ def scan_patch(text: str) -> PatchScan:
         texts.setdefault(path, ([], []))[side].append(body)
     for changed, sides in texts.items():
         for side_bodies in sides:
-            squashed = _squash("".join(side_bodies))
-            for rule, check in CONTENT_RULES.items():
-                if check(squashed):
-                    hits.setdefault(rule, set()).add(changed)
+            for rule in _rules_hit("\n".join(side_bodies)):
+                hits.setdefault(rule, set()).add(changed)
     return PatchScan(
         hits=hits,
         counts={path_: (a, d) for path_, (a, d) in counts.items()},
@@ -619,15 +652,43 @@ def scan_patch(text: str) -> PatchScan:
     )
 
 
-def _link_paths(repo: pathlib.Path, ref: str) -> frozenset[str]:
-    """The symlink and submodule paths of ``ref``'s tree, lower-cased so the parent test ignores case."""
-    links: set[str] = set()
+def _head_modes(repo: pathlib.Path, ref: str) -> dict[str, bytes]:
+    """Map each path of ``ref``'s tree to its mode, for example b"100644" or b"120000"."""
+    modes: dict[str, bytes] = {}
     for record in _git(repo, "ls-tree", "-r", "-z", "--full-tree", ref).split(b"\0"):
         meta, _, path = record.partition(b"\t")
-        mode = meta.split(b" ", 1)[0]
-        if path and mode in (SYMLINK_MODE, SUBMODULE_MODE):
-            links.add(path.decode("utf-8", "surrogateescape").lower())
-    return frozenset(links)
+        if path:
+            modes[path.decode("utf-8", "surrogateescape")] = meta.split(b" ", 1)[0]
+    return modes
+
+
+def _link_paths(modes: Mapping[str, bytes]) -> frozenset[str]:
+    """The symlink and submodule paths of the head tree, lower-cased so the parent test ignores case."""
+    return frozenset(
+        path.lower()
+        for path, mode in modes.items()
+        if mode in (SYMLINK_MODE, SUBMODULE_MODE)
+    )
+
+
+def _head_hits(
+    repo: pathlib.Path, head: str, paths: Iterable[str], modes: Mapping[str, bytes]
+) -> dict[str, set[str]]:
+    """Content-rule hits on the head blob of each changed regular file.
+
+    A token or header completed by a later change is in the head blob but not in the added lines, so the
+    blob is scanned too. It is read with ``git cat-file blob`` (no textconv, no filters). A path that is
+    not a regular file in the head tree (deleted, a symlink, a submodule, or under a symlinked directory)
+    has no blob to read; its added lines are scanned already.
+    """
+    hits: dict[str, set[str]] = {}
+    for path in paths:
+        if modes.get(path) not in REGULAR_FILE_MODES:
+            continue
+        blob = _git(repo, "cat-file", "blob", f"{head}:{path}")
+        for rule in _rules_hit(blob.decode("utf-8", "surrogateescape")):
+            hits.setdefault(rule, set()).add(path)
+    return hits
 
 
 def _under_link(path: str, links: frozenset[str]) -> bool:
@@ -668,7 +729,11 @@ def read_changes(
     )
     scan = scan_patch(patch.decode("utf-8", "surrogateescape"))
     settled = reconcile_counts(rows, scan.counts)
-    links = _link_paths(repo, head)
+    modes = _head_modes(repo, head)
+    links = _link_paths(modes)
+    hits = {rule: set(paths) for rule, paths in scan.hits.items()}
+    for rule, paths in _head_hits(repo, head, settled, modes).items():
+        hits.setdefault(rule, set()).update(paths)
     files: list[FileChange] = []
     for path, (added, deleted) in sorted(settled.items()):
         symlink, submodule = flags[path]
@@ -686,7 +751,7 @@ def read_changes(
                 parent_symlink=_under_link(path, links),
             )
         )
-    return files, scan.hits
+    return files, hits
 
 
 def _class_hits(
@@ -702,6 +767,11 @@ def _class_hits(
             f"{spec.name}: {rule} in {path}" for path in sorted(content.get(rule, ()))
         ]
     return list(dict.fromkeys(hits))
+
+
+def _unsafe_path(path: str) -> bool:
+    """True for a path the repository cannot hold as written: absolute, or with a . or .. component."""
+    return path.startswith("/") or any(part in (".", "..") for part in path.split("/"))
 
 
 def _allowlisted(config: Config, path: str) -> bool:
@@ -755,6 +825,8 @@ def classify(
         if change.parent_symlink:
             review.append(f"symlink parent: path {change.path}")
             held.append(f"symlink parent: path {change.path}")
+        if _unsafe_path(change.path):
+            held.append(f"unsafe path: {change.path}")
     # Default-deny: every changed path must be on the allowlist, or the PR is held at any tier.
     off_allowlist = [
         change.path for change in files if not _allowlisted(config, change.path)

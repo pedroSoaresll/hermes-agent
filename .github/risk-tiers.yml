@@ -24,18 +24,30 @@ size_budget: 800
 size_budget_bytes: 131072
 
 # Allowlist. Keep it short: a path merges without a person only if it matches allow_paths and no
-# allow_except glob. An empty or missing allow_paths holds every PR. Exclusions: .github/ (workflows
-# and actions run in CI), skills/ (loaded as agent instructions), and any name with credential or
-# secret in it (a credential-code hit must not ride the allowlist). Matching is case-insensitive.
+# allow_except glob. An empty or missing allow_paths holds every PR. Round 4 (owner ruling 2026-12-09):
+# Markdown under docs/, README files at any depth, and test modules. Nothing else: docs/ admits
+# Markdown only, not scripts or images. Exclusions: .github/ (workflows and actions run in CI),
+# skills/ and optional-skills/ (loaded as agent instructions), the agent-instruction files AGENTS.md,
+# SOUL.md, CLAUDE.md, .hermes.md and .cursorrules at any depth, and any credential or secret name,
+# whether it is a file or a directory on the path (a credential-code hit must not ride the allowlist).
+# Matching is case-insensitive.
 allow_paths:
-  - "docs/**"
-  - "**/*.md"
+  - "docs/**/*.md"
+  - "**/README*.md"
   - "tests/**/test_*.py"
 allow_except:
   - "**/.github/**"
   - "**/skills/**"
+  - "**/optional-skills/**"
+  - "**/AGENTS.md"
+  - "**/SOUL.md"
+  - "**/CLAUDE.md"
+  - "**/.hermes.md"
+  - "**/.cursorrules"
   - "**/*credential*"
   - "**/*secret*"
+  - "**/*credential*/**"
+  - "**/*secret*/**"
 
 # L4 classes. None sets merge_permitted, so an agent never merges a PR that touches one.
 #
