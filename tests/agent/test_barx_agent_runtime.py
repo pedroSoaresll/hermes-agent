@@ -272,6 +272,11 @@ def test_conversation_key(monkeypatch):
     ("PAY-9 only", "OPS,IAM", None),
     ("ops-52 in lower case", "OPS", None),
     ("OPS-52", "", None),
+    ("OPS-1.2.3 is a version", "OPS", None),
+    ("see OPS-52 and IAM-2", "OPS,IAM", None),
+    ("mcp login slack, for OPS-52", "OPS", None),
+    ("https://barx.atlassian.net/browse/IAM-2?focusedCommentId=1", "IAM", "IAM-2"),
+    ("OPS-52 and IAM-2 on one card", "OPS IAM", None),
 ])
 def test_jira_card_key_routes_only_watched_projects(text, watched, expected):
     assert rt.jira_card_key(text, watched) == expected

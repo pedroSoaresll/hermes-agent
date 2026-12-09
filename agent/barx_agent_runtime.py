@@ -8,6 +8,9 @@ The agent home owns tools, permissions, model (Haiku on GenPlat), halt and concu
 resumed on every later message; a Slack message naming a watched Jira card (``JIRA_ROUTE_PROJECTS``) uses that card's
 key, ``jira:<KEY>``, so it continues the card's session. No fallback: a failed run is reported, never retried on
 another model.
+Routing is off unless JIRA_ROUTE_PROJECTS is set. Do not enable it before two blockers are fixed: the Jira
+Stop hook forces a card comment and a REVIEW/DONE/BLOCKED prefix on a routed turn, and a second turn on the same
+card waits on the per-key lock without a timeout.
 """
 
 from __future__ import annotations
@@ -71,16 +74,23 @@ def _command() -> list[str]:
     return [str(c) for c in cmd] if isinstance(cmd, list) and cmd else list(DEFAULT_COMMAND)
 
 
-_JIRA_CARD_KEY = re.compile(r"\b([A-Z][A-Z0-9_]{1,15})-([0-9]{1,9})\b")
+# A card key: not part of a longer word, a version (OPS-1.2.3) or a number (OPS-52x); a browse URL still counts.
+_JIRA_CARD_KEY = re.compile(r"(?<![A-Za-z0-9_.:-])([A-Z][A-Z0-9_]{1,15})-([0-9]{1,9})(?![A-Za-z0-9_]|[.-]\d)")
+# An MCP sign-in command or callback must reach barx-agent's intercept, which only runs for non-Jira keys.
+_MCP_TEXT = re.compile(r"(?i)\bmcp\b|localhost:\d+/callback")
 
 
 def jira_card_key(text: str, watched: str) -> str | None:
-    """The first card key in *text* (``OPS-52``) whose project is in *watched*, the comma-separated
-    ``JIRA_ROUTE_PROJECTS`` value. An empty *watched* turns the routing off."""
-    projects = {p.strip().upper() for p in watched.split(",") if p.strip()}
-    if not projects:
+    """The card key in *text* (``OPS-52``) when exactly one distinct key of a watched project appears, else None.
+
+    *watched* is ``JIRA_ROUTE_PROJECTS`` (comma or space separated). Empty turns routing off. Two different watched
+    keys in one message are not routed (the owner must say which card), and an MCP sign-in text is never routed.
+    """
+    projects = {p for p in re.split(r"[,\s]+", watched.upper()) if p}
+    if not projects or _MCP_TEXT.search(text or ""):
         return None
-    return next((m.group(0) for m in _JIRA_CARD_KEY.finditer(text) if m.group(1) in projects), None)
+    keys = {m.group(0) for m in _JIRA_CARD_KEY.finditer(text or "") if m.group(1) in projects}
+    return keys.pop() if len(keys) == 1 else None
 
 
 def conversation_key(agent: Any, user_message: Any = None) -> tuple[str, str]:
