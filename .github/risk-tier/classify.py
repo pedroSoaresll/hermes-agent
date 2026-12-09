@@ -45,13 +45,16 @@ with no ``allow_paths`` holds every PR.
 
 Content rules read the joined added text of each file, the joined removed text, and the head blob of each
 changed regular file (``git cat-file``), so a token completed by a later change still holds. PEM headers
-and the token shapes that carry no boundary match with whitespace removed, and PEM headers in any case. A
-token or header split across lines or padded with spaces still matches. GitHub and Slack tokens keep the
-word boundary a ``\b`` gives (``Bearer ghp_...`` matches; ``1ghp_...`` does not). Limit: a
-deliberately obfuscated secret (encoded, or split by other characters) can still evade a pattern scan. The
-default-deny allowlist is the real control.
+and the token shapes match with whitespace removed, and PEM headers in any case. A token or header split
+across lines or padded with spaces still matches. No token shape has a word boundary: a token glued to a
+letter, digit or underscore (``MY_ghp_...``, ``1ghp_...``) still matches. The cost is a rare false hold on
+prose that holds such a shape glued to a word. Limit: a deliberately obfuscated secret (encoded, or split by
+other characters) can still evade a pattern scan. The default-deny allowlist is the real control.
 
 Round 4: a path with a ``.`` or ``..`` component, or a leading ``/``, holds the merge as an unsafe path.
+Round 5: so does a path with a backslash (a Windows separator). A path with a dot-named component (a file or
+a directory whose name begins with ``.``) is never on the allowlist; see the ``allow_except`` comments in
+risk-tiers.yml.
 
 ``merge_permitted`` says whether the tier lets an agent merge. T1: only when the allowlist passes and
 nothing holds. T2: only when size_exempt, the allowlist passes and nothing holds. L4: only when every
@@ -106,34 +109,20 @@ _KEY_LINE = re.compile(r"([A-Za-z_][\w-]*):(?:\s+(.*))?")
 # Matched on squashed text (whitespace removed, see _squash), so a header split across lines or padded
 # with spaces still matches. The header is matched in any case.
 _PEM_HEADER = re.compile(r"-----BEGIN[A-Z0-9]*PRIVATEKEY(?:BLOCK)?-----", re.IGNORECASE)
-# Token shapes with no word-boundary test: a key glued to other text is still a key. Matched on squashed
-# text, so a token split across lines or padded with spaces still matches.
+# Token shapes with no word-boundary test: a key glued to other text is still a key ("MY_ghp_...", "1ghp_...",
+# "token=sk-..." all match). Matched on squashed text, so a token split across lines or padded with spaces still
+# matches. Round 5 removed the boundary from the GitHub (gh*_) and Slack (xox*-) shapes, which had one before.
+# The cost is a rare false hold: prose with one of these shapes glued to a word is held for a person to read.
 _SQUASHED_SHAPE = re.compile(
     r"(?:AKIA|ASIA)[0-9A-Z]{16}"
     r"|github_pat_[A-Za-z0-9_]{22,}"
+    r"|gh[pousr]_[A-Za-z0-9]{36,}"
+    r"|xox[abposr]-[A-Za-z0-9-]{10,}"
     r"|sk-ant-[A-Za-z0-9_-]{20,}"
     r"|sk-proj-[A-Za-z0-9_-]{20,}"
+    r"|sk-[A-Za-z0-9]{48,}"
+    r"|sk_live_[A-Za-z0-9]{24,}"
     r"|AIza[0-9A-Za-z_-]{35,}"
-)
-
-
-def _spaced(literal: str) -> str:
-    """A regex for ``literal`` that also accepts whitespace between any two of its characters."""
-    return r"\s*".join(re.escape(char) for char in literal)
-
-
-# GitHub (gh*_) and Slack (xox*-) tokens keep the word boundary a \b gives: the token must not follow a word
-# character. The boundary is tested on the raw text, where a space, a quote or a line start is a boundary, so
-# "Bearer ghp_..." matches and "1ghp_..." does not. Whitespace may sit between any two characters of the
-# token, so a token split across lines still matches.
-_BOUNDED_SHAPE = re.compile(
-    r"(?<!\w)(?:"
-    + _spaced("gh")
-    + r"\s*[pousr]\s*_(?:\s*[A-Za-z0-9]){36,}"
-    + "|"
-    + _spaced("xox")
-    + r"\s*[abposr]\s*-(?:\s*[A-Za-z0-9-]){10,}"
-    + ")"
 )
 # The escapes git uses when it C-quotes a path in a patch header.
 _C_ESCAPES = {
@@ -164,11 +153,8 @@ def _text_has_private_key(text: str) -> bool:
 
 
 def _text_has_token_shape(text: str) -> bool:
-    """True when the joined text holds a token-shaped string (AWS, GitHub, Slack, GitHub PAT, Anthropic, OpenAI, Google)."""
-    return (
-        _SQUASHED_SHAPE.search(_squash(text)) is not None
-        or _BOUNDED_SHAPE.search(text) is not None
-    )
+    """True when the joined text holds a token-shaped string (AWS, GitHub, GitHub PAT, Slack, Anthropic, OpenAI, Stripe live, Google)."""
+    return _SQUASHED_SHAPE.search(_squash(text)) is not None
 
 
 # Each rule takes the joined text of one file: its added lines, its removed lines, or its head blob.
@@ -770,8 +756,16 @@ def _class_hits(
 
 
 def _unsafe_path(path: str) -> bool:
-    """True for a path the repository cannot hold as written: absolute, or with a . or .. component."""
-    return path.startswith("/") or any(part in (".", "..") for part in path.split("/"))
+    """True for a path the repository cannot hold as written: absolute, a . or .. component, or a backslash.
+
+    A backslash is a path separator on Windows, so a name that holds one can traverse on a Windows checkout
+    even though it is a single name on Linux. Round 5 holds every such name, whatever the allowlist says.
+    """
+    return (
+        path.startswith("/")
+        or "\\" in path
+        or any(part in (".", "..") for part in path.split("/"))
+    )
 
 
 def _allowlisted(config: Config, path: str) -> bool:

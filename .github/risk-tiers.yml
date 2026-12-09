@@ -28,9 +28,16 @@ size_budget_bytes: 131072
 # Markdown under docs/, README files at any depth, and test modules. Nothing else: docs/ admits
 # Markdown only, not scripts or images. Exclusions: .github/ (workflows and actions run in CI),
 # skills/ and optional-skills/ (loaded as agent instructions), the agent-instruction files AGENTS.md,
-# SOUL.md, CLAUDE.md, .hermes.md and .cursorrules at any depth, and any credential or secret name,
-# whether it is a file or a directory on the path (a credential-code hit must not ride the allowlist).
-# Matching is case-insensitive.
+# SOUL.md, CLAUDE.md, .hermes.md, .cursorrules, HERMES.md, AGENTS.override.md and *.override.md at any
+# depth, and any credential or secret name, whether it is a file or a directory on the path (a
+# credential-code hit must not ride the allowlist). Matching is case-insensitive.
+# Round 5 (review of 9f22243): any path with a component that begins with a dot is held, as a file or a
+# directory at any depth, for every allow_paths entry. .claude/ and .hermes/ hold agent commands and agents
+# that the agent tooling loads, so a README there is not documentation. The rule is global because
+# allow_except applies to every allow_paths entry; a README-only exclusion cannot be written in this config.
+# Round 5 ruling (recorded in the PR body): tests/e2e/** and any live directory under tests/ are held,
+# because an e2e test runs with live provider keys on v* tags. Unit-test modules elsewhere under tests/
+# stay admitted.
 allow_paths:
   - "docs/**/*.md"
   - "**/README*.md"
@@ -44,6 +51,13 @@ allow_except:
   - "**/CLAUDE.md"
   - "**/.hermes.md"
   - "**/.cursorrules"
+  - "**/HERMES.md"
+  - "**/AGENTS.override.md"
+  - "**/*.override.md"
+  - "**/.*"
+  - "**/.*/**"
+  - "tests/e2e/**"
+  - "tests/**/live/**"
   - "**/*credential*"
   - "**/*secret*"
   - "**/*credential*/**"
