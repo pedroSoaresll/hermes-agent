@@ -76,6 +76,8 @@ def _in_flood_window(st) -> bool:
 # Attempts a carried remainder (lines a content reset rolled out of a flood-held bubble, never
 # shown) gets against non-flood send failures before the roll gives the group up.
 _OWED_SEND_ATTEMPTS = 5
+# How long a Slack card with a single step waits for a second one before it is posted anyway.
+_SINGLE_STEP_HOLD_S = 4.0
 
 
 def _owed_send_failed(st) -> bool:
@@ -636,6 +638,8 @@ class GatewayTurnProgressMixin:
         # Snapshot of the last published state; None until the first publish (declared, not dynamic).
         published_snapshot: Optional[tuple] = None
         anonymous_seq: int = 0
+        # Set when a lone step is published mid-turn: more steps are expected, so open the card as a plan.
+        expect_more: bool = False
         # Todo-plan mode (``native_task_cards_todo_plan``): the gate is fixed when the state is built.
         todo_plan: bool = False
         plan_mode: bool = False
@@ -765,6 +769,9 @@ class GatewayTurnProgressMixin:
             if self.plan_mode:
                 return False
             call_id = str(raw.get("tool_call_id") or "")
+            # A todo write reported only on completion is the plan's source, not a step of its own.
+            if self.todo_plan and raw.get("tool_name") == "todo_list" and call_id not in self.tasks:
+                return False
             if not call_id:
                 self.anonymous_seq += 1
                 call_id = f"anonymous_{self.anonymous_seq}"
@@ -774,7 +781,7 @@ class GatewayTurnProgressMixin:
                 return True
             # Completion-only events are rare but valid on some runtimes; keep their real ID instead
             # of guessing a same-name pending call.
-            task = self.tasks.get(call_id) or self._upsert(call_id, tool_name)
+            task = self.tasks.get(call_id) or self._upsert(call_id, self._step_title(tool_name))
             task["status"] = "error" if raw.get("is_error") else "complete"
             return True
 
@@ -868,7 +875,8 @@ class GatewayTurnProgressMixin:
             ):
                 send_kwargs["task_display_mode"] = (
                     "plan"
-                    if len(getattr(st, "task_order", []) or []) >= 2
+                    if getattr(st, "expect_more", False)
+                    or len(getattr(st, "task_order", []) or []) >= 2
                     else "timeline"
                 )
             # Record the state as attempted BEFORE the await. A cancel that lands while the send is
@@ -1028,11 +1036,20 @@ class GatewayTurnProgressMixin:
         st = self._TaskCardState(
             adapter, todo_plan=bool(callable(todo_plan_gate) and todo_plan_gate())
         )
+        held_since: float | None = None
         try:
             while ctx._run_still_current():
                 try:
                     raw = ctx.progress_queue.get_nowait()
                 except queue.Empty:
+                    # A lone step that is still the only one after a while is long-running: show it now.
+                    if (
+                        held_since is not None
+                        and time.monotonic() - held_since >= _SINGLE_STEP_HOLD_S
+                        and not self._agent_interrupted()
+                    ):
+                        held_since, st.expect_more = None, True
+                        await self._publish_pending(st)
                     await asyncio.sleep(0.1)
                     continue
                 if not self._agent_interrupted() and st.apply_event(raw):
@@ -1040,10 +1057,13 @@ class GatewayTurnProgressMixin:
                     # then posts once as a timeline card (doc 45 §16.3). Every other case publishes
                     # immediately, so a disconnected or relay destination keeps its fallback timing.
                     if (
-                        self._hold_single_step_card(st, adapter)
+                        st.published_snapshot is None
+                        and self._hold_single_step_card(st, adapter)
                         and len(st.task_order) < 2
                     ):
+                        held_since = held_since or time.monotonic()
                         continue
+                    held_since = None
                     await self._task_card_publish(st)
                     st.mark_published()
             # The loop exits only when the run is no longer current (a stop, a supersede, or a

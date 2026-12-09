@@ -10,6 +10,7 @@ resumed on every later message. No fallback: a failed run is reported, never ret
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -32,6 +33,10 @@ _CARD_NOTE = (
     "with \"BLOCKED: <what you need>\".]"
 )
 _OUTBOX = "/var/lib/barx-agent/outbox"
+# A run that has produced no step this long (waiting for a slot, or only thinking) gets one anyway.
+_ACK_AFTER_S = 3.0
+_ACK_ID = "barx:working"
+_ACK_TITLE = "Working on your request"
 
 
 def _agent_cfg() -> dict[str, Any]:
@@ -101,40 +106,96 @@ class _Projector:
         self.final_text = ""
         self.result: dict[str, Any] | None = None
         self.tools = 0
-        self._open: dict[str, tuple[str, float, dict[str, Any]]] = {}
+        self._open: dict[str, tuple[str, dict, float]] = {}
+        self._plan_revision = 0
+        # The "working" step is opened by the watcher thread and closed by the reader: one lock, once each.
+        self._ack_lock = threading.Lock()
+        self._ack_open = False
+        self._moved = False
+
+    def acknowledge(self) -> None:
+        with self._ack_lock:
+            if not (self._moved or self._ack_open):
+                self._ack_open = True
+                _call_guarded(getattr(self.agent, "tool_start_callback", None), _ACK_ID, _ACK_TITLE, {})
+
+    def settle(self, *, failed: bool = False) -> None:
+        with self._ack_lock:
+            self._moved = True
+            if self._ack_open:
+                self._ack_open = False
+                _call_guarded(getattr(self.agent, "tool_complete_callback", None), _ACK_ID, _ACK_TITLE, {},
+                              json.dumps({"success": not failed}))
+
+    def close(self) -> None:
+        """The run is over: no step stays running. A tool call that never got its result has failed."""
+        self.settle(failed=self.result is None)
+        for call_id in list(self._open):
+            self._tool_finished({"tool_use_id": call_id, "is_error": True})
 
     def feed(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
-        agent = self.agent
-        if kind == "stream_event":
-            delta = (event.get("event") or {}).get("delta") or {}
-            if delta.get("type") == "text_delta" and delta.get("text"):
-                _call_guarded(getattr(agent, "_fire_stream_delta", None), delta["text"])
-        elif kind == "assistant":
-            for block in (event.get("message") or {}).get("content") or []:
-                if block.get("type") == "tool_use":
-                    name, args = str(block.get("name") or "tool"), block.get("input") or {}
-                    call_id = str(block.get("id") or "")
-                    self._open[call_id] = (name, time.monotonic(), args)
-                    self.tools += 1
-                    _call_guarded(getattr(agent, "tool_progress_callback", None), "tool.started", name, None, args)
-                    # Stable-ID card hook: native Slack task cards ignore the name-correlated events above.
-                    _call_guarded(getattr(agent, "tool_start_callback", None), call_id, name, args)
-        elif kind == "user":
-            for block in (event.get("message") or {}).get("content") or []:
-                if isinstance(block, dict) and block.get("type") == "tool_result":
-                    call_id = str(block.get("tool_use_id") or "")
-                    name, started, args = self._open.pop(call_id, ("tool", time.monotonic(), {}))
-                    result = _text_of(block.get("content"))[:2000]
-                    _call_guarded(getattr(agent, "tool_progress_callback", None), "tool.completed", name, None, None,
-                                  duration=time.monotonic() - started, is_error=bool(block.get("is_error")),
-                                  result=result)
-                    _call_guarded(getattr(agent, "tool_complete_callback", None), call_id, name, args, result)
-        elif kind == "result":
-            self.result = event
-            self.final_text = str(event.get("result") or "")
+        # A subagent's own events carry its parent's id; its single Agent step stands for all of them.
+        if not event.get("parent_tool_use_id"):
+            if kind == "stream_event":
+                delta = (event.get("event") or {}).get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    _call_guarded(getattr(self.agent, "_fire_stream_delta", None), delta["text"])
+            elif kind in ("assistant", "user"):
+                for block in (event.get("message") or {}).get("content") or []:
+                    if not isinstance(block, dict):
+                        continue
+                    if kind == "assistant" and block.get("type") == "tool_use":
+                        self._tool_started(block)
+                    elif kind == "user" and block.get("type") == "tool_result":
+                        self._tool_finished(block)
+            elif kind == "result":
+                self.result = event
+                self.final_text = str(event.get("result") or "")
+                self.settle(failed=bool(event.get("is_error")))
         with suppress(Exception):
-            agent._touch_activity("barx-agent event")
+            self.agent._touch_activity("barx-agent event")
+
+    def _tool_started(self, block: dict[str, Any]) -> None:
+        raw = str(block.get("name") or "tool")
+        # Claude Code's own names reach every callback (card titles key on them); TodoWrite alone becomes the
+        # Hermes todo tool, so that it feeds the plan.
+        name, args = "todo_list" if raw == "TodoWrite" else raw, block.get("input") or {}
+        call_id = str(block.get("id") or "")
+        self.settle()
+        self._open[call_id] = (name, args, time.monotonic())
+        self.tools += 1
+        _call_guarded(getattr(self.agent, "tool_progress_callback", None), "tool.started", name, None, args)
+        # A todo write is the plan itself, not a step: it reaches the card once, as a snapshot, on completion.
+        if name != "todo_list":
+            _call_guarded(getattr(self.agent, "tool_start_callback", None), call_id, name, args)
+
+    def _tool_finished(self, block: dict[str, Any]) -> None:
+        from agent.display import _detect_tool_failure
+
+        call_id = str(block.get("tool_use_id") or "")
+        name, args, started = self._open.pop(call_id, ("tool", {}, time.monotonic()))
+        is_error = bool(block.get("is_error"))
+        text = _text_of(block.get("content"))[:2000]
+        _call_guarded(getattr(self.agent, "tool_progress_callback", None), "tool.completed", name, None, None,
+                      duration=time.monotonic() - started, is_error=is_error, result=text)
+        if name == "todo_list" and not is_error:
+            result = self._plan_snapshot(args)
+        elif is_error:
+            result = json.dumps({"success": False, "error": text or "failed"})
+        elif _detect_tool_failure(name, text)[0]:
+            # Wrapped so output that merely mentions an error is not read as a failed step.
+            result = json.dumps({"success": True, "output": text})
+        else:
+            result = text
+        _call_guarded(getattr(self.agent, "tool_complete_callback", None), call_id, name, args, result)
+
+    def _plan_snapshot(self, args: dict[str, Any]) -> str:
+        """TodoWrite input in the shape Hermes' todo tool returns, which feeds the card's plan."""
+        self._plan_revision += 1
+        todos = [{"id": str(i), "content": str(t.get("content") or ""), "status": str(t.get("status") or "pending")}
+                 for i, t in enumerate(args.get("todos") or []) if isinstance(t, dict)]
+        return json.dumps({"todos": todos, "revision": self._plan_revision})
 
 
 def close_card(card: str, final: str, error: str | None, interrupted: bool) -> str:
@@ -198,14 +259,17 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
     if child is not None:
         stop = threading.Event()
 
-        def watch_interrupt() -> None:
+        def watch_run() -> None:
             while not stop.wait(0.5):
                 if getattr(agent, "_interrupt_requested", False):
                     with suppress(ProcessLookupError):
                         os.killpg(child.pid, signal.SIGTERM)
                     return
+                if time.monotonic() - started >= _ACK_AFTER_S:
+                    projector.acknowledge()
 
-        watcher = threading.Thread(target=watch_interrupt, daemon=True)
+        # The callbacks read the turn's context (session, profile scope), which a new thread does not inherit.
+        watcher = threading.Thread(target=contextvars.copy_context().run, args=(watch_run,), daemon=True)
         watcher.start()
         child.stdin.write(_text_of(user_message) + (_CARD_NOTE.format(card=card) if card else ""))
         child.stdin.close()
@@ -216,6 +280,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
                     projector.feed(event)
         code = child.wait()
         stop.set()
+        projector.close()
         stderr = child.stderr.read()[-2000:]
         interrupted = bool(getattr(agent, "_interrupt_requested", False))
         if projector.result is None or projector.result.get("is_error"):
