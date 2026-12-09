@@ -1378,6 +1378,7 @@ platform:
       good_a11y: "Enviar feedback positivo sobre esta resposta"
       bad: "Resposta ruim"
       bad_a11y: "Enviar feedback negativo sobre esta resposta"
+    ai_disclaimer: "Gerado por IA, sem revisão. Confira antes de usar."
     status:
       thinking: "está pensando..."
       still_working: "ainda trabalhando… ({elapsed})"

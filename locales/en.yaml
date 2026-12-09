@@ -1436,6 +1436,7 @@ platform:
       good_a11y: "Submit positive feedback on this response"
       bad: "Bad Response"
       bad_a11y: "Submit negative feedback on this response"
+    ai_disclaimer: "AI-generated, not reviewed. Check before relying on it."
     status:
       thinking: "is thinking..."
       still_working: "still working… ({elapsed})"
