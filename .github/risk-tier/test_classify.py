@@ -1133,12 +1133,6 @@ class Round4TokenShapeTests(unittest.TestCase):
         patch = _added_patch("cfg.py", "Bearer " + XOX_TOKEN)
         self.assertEqual(_hits(patch), {"token-shape": {"cfg.py"}})
 
-    def test_gh_prefix_glued_to_a_digit_or_underscore_still_misses(self) -> None:
-        # Documents the current behaviour, kept on purpose: a gh token glued to a word character is not matched.
-        for glued in ("1" + GH_TOKEN, "_" + GH_TOKEN):
-            with self.subTest(glued=glued[:6]):
-                self.assertEqual(_hits(_added_patch("cfg.py", glued)), {})
-
     def test_shapes_without_a_boundary_still_match_after_a_space(self) -> None:
         # Guard: the squash touched gh and xox only; these shapes never carried a boundary test.
         lines = (
@@ -1194,6 +1188,161 @@ class Round4HeadBlobTests(RepoCaseMixin, unittest.TestCase):
         verdict = json.loads(proc.stdout)
         self.assertEqual(verdict["tier"], "L4")
         self.assertIn("secrets: private-key in notes.txt", verdict["reasons"])
+
+
+# ---- Round 5 (review of 9f22243). Each finding has a red test, which failed on 9f22243, and a green one.
+
+
+def _identifier(path: str) -> str:
+    """A test-method suffix for ``path``: every character that is not a letter or digit becomes an underscore."""
+    return "".join(char if char.isalnum() else "_" for char in path)
+
+
+# Round-5 findings 1, 2 and 4: paths that merge only with a person. The cases in the first group are held by
+# allow_except (or by default-deny today); the red ones were admitted on 9f22243.
+R5_HELD_PATHS = (
+    # Finding 1: agent instruction files are held at any depth, in any case, dotted or not.
+    "HERMES.md",
+    "hermes.md",
+    ".HERMES.md",
+    "docs/HERMES.md",
+    "docs/hermes.md",
+    "docs/sub/HERMES.md",
+    "docs/AGENTS.override.md",
+    "docs/Agents.Override.MD",
+    "docs/sub/agents.override.md",
+    "docs/notes.override.md",
+    "docs/.HERMES.md",
+    # Finding 2: a component that begins with a dot holds a README, or any Markdown, from the allowance.
+    ".claude/agents/README.md",
+    ".claude/commands/README.md",
+    ".hermes/README.md",
+    "docs/.notes/guide.md",
+    # Finding 4 (owner ruling): tests/e2e and any live directory under tests/ are held, in any case.
+    "tests/e2e/core/live/test_x.py",
+    "tests/e2e/test_y.py",
+    "tests/live/test_w.py",
+    "tests/Live/test_v.py",
+)
+# Round-5 finding 6: a backslash in a path holds the merge as an unsafe path. docs\..\AGENTS.md is already held
+# by default-deny, so the unsafe-path reason is what is asserted.
+R5_BACKSLASH_PATHS = (
+    "docs/..\\AGENTS.md",
+    "docs\\..\\AGENTS.md",
+    "docs\\guide.md",
+    "docs/sub\\guide.md",
+)
+# Round-5 findings 2 and 4: what must still merge without a person. The top-level README, a README in an
+# ordinary directory, and unit-test modules under tests/ other than e2e and live.
+R5_ADMITTED_PATHS = (
+    "README.md",
+    "docs/guide/README.md",
+    "tests/gateway/test_z.py",
+    "tests/unit/test_router.py",
+)
+
+
+def _held_check(path: str):
+    def check(self: unittest.TestCase) -> None:
+        verdict = _verdict([_fc(path, 2, 1)])
+        self.assertIs(verdict["merge_permitted"], False, path)
+        self.assertIn(path, verdict["off_allowlist"], path)
+
+    return check
+
+
+def _unsafe_check(path: str):
+    def check(self: unittest.TestCase) -> None:
+        verdict = _verdict([_fc(path, 2, 1)])
+        self.assertIs(verdict["merge_permitted"], False, path)
+        self.assertIn(f"merge held: unsafe path: {path}", verdict["reasons"], path)
+
+    return check
+
+
+def _admitted_check(path: str):
+    def check(self: unittest.TestCase) -> None:
+        verdict = _verdict([_fc(path, 2, 1)])
+        self.assertIs(verdict["merge_permitted"], True, path)
+        self.assertEqual(verdict["off_allowlist"], [], path)
+
+    return check
+
+
+class Round5HoldTests(unittest.TestCase):
+    """Round-5 findings 1, 2 and 4: instruction files, dot-named paths and e2e or live tests are held."""
+
+
+class Round5UnsafePathTests(unittest.TestCase):
+    """Round-5 finding 6: a backslash in a path holds the merge as an unsafe path."""
+
+
+class Round5AdmitTests(unittest.TestCase):
+    """Round-5 findings 2 and 4: the README at the top, and unit-test modules, still merge."""
+
+
+for _index, _path in enumerate(R5_HELD_PATHS):
+    setattr(
+        Round5HoldTests,
+        f"test_held_{_index:02d}_{_identifier(_path)}",
+        _held_check(_path),
+    )
+for _index, _path in enumerate(R5_BACKSLASH_PATHS):
+    setattr(
+        Round5UnsafePathTests,
+        f"test_unsafe_{_index:02d}_{_identifier(_path)}",
+        _unsafe_check(_path),
+    )
+for _index, _path in enumerate(R5_ADMITTED_PATHS):
+    setattr(
+        Round5AdmitTests,
+        f"test_admitted_{_index:02d}_{_identifier(_path)}",
+        _admitted_check(_path),
+    )
+
+
+class Round5TokenShapeTests(unittest.TestCase):
+    """Round-5 findings 3 and 5: a gh or xox token glued to a letter, digit or underscore still matches; two new shapes."""
+
+    @staticmethod
+    def _markdown_verdict(line: str) -> dict:
+        patch = _added_patch("docs/notes.md", line)
+        return _verdict([_fc("docs/notes.md", 1, 0)], content=_hits(patch))
+
+    def _assert_held_in_markdown(self, line: str) -> None:
+        verdict = self._markdown_verdict(line)
+        self.assertIs(verdict["merge_permitted"], False, line[:24])
+        self.assertIn("token-strings: token-shape in docs/notes.md", verdict["review"])
+
+    def test_github_token_glued_to_a_digit_is_held_in_markdown(self) -> None:
+        self._assert_held_in_markdown("token=1" + GH_TOKEN)
+
+    def test_github_token_glued_to_an_underscore_is_held_in_markdown(self) -> None:
+        self._assert_held_in_markdown("MY_" + GH_TOKEN)
+
+    def test_plain_github_token_is_held_in_markdown(self) -> None:
+        self._assert_held_in_markdown("token " + GH_TOKEN)
+
+    def test_sk_live_key_of_24_alphanumerics_is_held_in_markdown(self) -> None:
+        self._assert_held_in_markdown("key=sk_live_" + "G" * 24)
+
+    def test_legacy_sk_key_of_48_alphanumerics_is_held_in_markdown(self) -> None:
+        self._assert_held_in_markdown("key=sk-" + "F" * 48)
+
+    def test_openai_project_key_is_still_held_in_markdown(self) -> None:
+        self._assert_held_in_markdown("key=sk-proj-" + "D" * 40)
+
+    def test_legacy_sk_shape_needs_48_alphanumerics(self) -> None:
+        self.assertEqual(_hits(_added_patch("docs/notes.md", "key=sk-" + "F" * 47)), {})
+
+
+class Round5CaseTests(unittest.TestCase):
+    """Round-5 finding 1: the instruction-file rules match in any case, so a case variant under docs/ is held."""
+
+    def test_uppercase_agents_override_under_docs_is_held(self) -> None:
+        verdict = _verdict([_fc("docs/AGENTS.OVERRIDE.MD", 2, 1)])
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertIn("docs/AGENTS.OVERRIDE.MD", verdict["off_allowlist"])
 
 
 if __name__ == "__main__":
