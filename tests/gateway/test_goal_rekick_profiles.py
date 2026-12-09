@@ -196,6 +196,37 @@ async def test_a_profile_pause_stops_only_that_profiles_goals(two_profiles, poll
 
 
 @pytest.mark.asyncio
+async def test_a_session_on_a_retired_profile_warns_once_and_never_blocks_the_scan(two_profiles, caplog):
+    """A session bound to a profile this gateway no longer serves raises ProfileRouteRejected on every scan. The scan
+    skips it with one warning per boot and no traceback, its goal is neither kicked nor paused, and the served goals
+    are still kicked on every scan."""
+    from gateway.run_goal_rekick import rekick_stalled_goals
+
+    t = two_profiles
+    retired = SessionSource(platform=Platform.TELEGRAM, chat_id='chat', thread_id='retired', profile='retired',
+                            scope_id='workspace')
+    entry = t.runner.session_store.get_or_create_session(retired)
+    with _profile_runtime_scope(t.home):
+        GoalManager(entry.session_id).set('ship retired')
+    caplog.set_level('WARNING', logger='gateway.run')
+    for i in range(3):
+        with _profile_runtime_scope(t.home):
+            assert await rekick_stalled_goals(t.runner, now=t.now + i * 700) == 2
+    assert sorted(t.admitted) == sorted([('default', t.home), ('work', t.named)] * 3)
+    messages = [r.getMessage() for r in caplog.records if 'not served by this gateway' in r.getMessage()]
+    # One line from the resolver and one from the scan, for the whole boot: no repeat per tick.
+    assert len(messages) == 2, messages
+    assert ['goal re-kick: skipping session %s: profile retired is not served by this gateway' % entry.session_id] == [
+        m for m in messages if m.startswith('goal re-kick')]
+    refusals = [r for r in caplog.records if 'not served' in r.getMessage()]
+    assert refusals and all(r.exc_info is None for r in refusals)
+    with _profile_runtime_scope(t.home):
+        assert GoalManager(entry.session_id).state.status == 'active'
+    for key in ('_goal_rekick_futile', '_goal_rekick_refused', '_goal_rekicked'):
+        assert entry.session_id not in t.runner.__dict__.get(key, {})
+
+
+@pytest.mark.asyncio
 async def test_the_global_stop_holds_every_profile(two_profiles):
     from gateway.run_goal_rekick import rekick_stalled_goals
 
