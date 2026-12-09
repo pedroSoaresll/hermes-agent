@@ -390,3 +390,13 @@ class TestBuildStatusPhrase:
             assert build_status_phrase("terminal", {"command": "ls"}) is None
         finally:
             set_friendly_tool_labels(True)
+
+
+def test_claude_code_card_title():
+    from agent.display import claude_code_card_title as t
+
+    assert t("Bash", {"command": "rm -rf /x", "description": "List open PRs"}) == "List open PRs"
+    assert t("Bash", {"command": "secret"}) == "Running a command"
+    assert t("Read", {"file_path": "/etc/passwd"}) == "Reading a file"
+    assert t("mcp__openviking__search", {"query": "q"}) == "Openviking search"
+    assert t("terminal", {}) is None

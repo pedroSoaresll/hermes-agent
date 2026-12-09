@@ -1347,3 +1347,33 @@ def get_cute_tool_message(tool_name: str, args: dict, duration: float, result: s
         safe_duration = f"{duration:.1f}s" if isinstance(duration, (int, float)) else t("display.cute.fallback_done")
         return t("display.cute.completed", tool=f"{safe_name:9}", duration=safe_duration)
 
+
+
+_CLAUDE_CODE_CARD_TITLES = {
+    "Read": "Reading a file", "NotebookRead": "Reading a notebook", "Edit": "Editing a file",
+    "MultiEdit": "Editing a file", "Write": "Writing a file", "NotebookEdit": "Editing a notebook",
+    "Grep": "Searching the code", "Glob": "Finding files", "LS": "Listing files",
+    "WebFetch": "Fetching a web page", "WebSearch": "Searching the web",
+    "TodoWrite": "Updating the plan", "BashOutput": "Checking a background command",
+    "KillShell": "Stopping a background command", "Skill": "Using a skill",
+}
+
+
+def claude_code_card_title(tool_name: str, args: dict | None) -> str | None:
+    """Human card title for a Claude Code tool call, or None to keep the generic verb/tool name.
+
+    Uses only text the model wrote for people (the ``description`` field of Bash/Task) or the tool's
+    kind. Commands, paths, URLs and queries never reach the title (shared-channel rule)."""
+    name = str(tool_name or "")
+    desc = ""
+    if isinstance(args, dict) and isinstance(args.get("description"), str):
+        desc = " ".join(args["description"].split())
+    if name in ("Bash", "Task", "Agent"):
+        return desc or ("Running a command" if name == "Bash" else "Running a sub-agent")
+    if name in _CLAUDE_CODE_CARD_TITLES:
+        return _CLAUDE_CODE_CARD_TITLES[name]
+    if name.startswith("mcp__"):
+        server, _, tool = name[5:].partition("__")
+        words = " ".join(w for w in (server, tool) if w).replace("_", " ").replace("-", " ").strip()
+        return (words[:1].upper() + words[1:]) if words else None
+    return None
