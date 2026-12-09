@@ -257,6 +257,54 @@ def test_interrupt_stops_the_run(fake, monkeypatch):
     assert result["error"] is None and agent.cleared
 
 
+class SteerableAgent(FakeAgent):
+    """The real agent buffers a /steer; the gateway reads it back off the turn result as the next turn."""
+
+    def __init__(self, steer: str | None = None) -> None:
+        super().__init__()
+        self.steer = steer
+        self.stopped = False
+
+    def _settle_turn_end_steer(self):
+        leftover, self.steer = self.steer, None
+        self.clear_interrupt()
+        return leftover
+
+
+def test_a_steer_sent_during_the_run_is_handed_back_as_the_next_turn(fake, monkeypatch):
+    agent = SteerableAgent(steer="also check OPS-55")
+    result, _ = _run(fake, monkeypatch, agent)
+    assert result["completed"]
+    assert result["pending_steer"] == "also check OPS-55"
+    assert agent.steer is None, "the buffer is drained so the steer runs once"
+
+
+def test_a_steer_that_interrupted_the_run_is_not_lost(fake, monkeypatch):
+    agent = SteerableAgent(steer="try again when the changes are applied")
+    import threading
+    threading.Timer(1.0, lambda: setattr(agent, "_interrupt_requested", True)).start()
+    result, _ = _run(fake, monkeypatch, agent, mode="hang")
+    assert result["interrupted"] and not result["completed"]
+    assert result["pending_steer"] == "try again when the changes are applied"
+    assert agent.cleared
+
+
+def test_no_steer_leaves_the_result_without_one(fake, monkeypatch):
+    result, _ = _run(fake, monkeypatch, SteerableAgent())
+    assert not result.get("pending_steer")
+
+
+def test_a_user_stop_drops_the_steer_and_settlement_errors_still_clear_the_interrupt(fake, monkeypatch):
+    class Broken(FakeAgent):
+        def _settle_turn_end_steer(self):
+            raise RuntimeError("lock gone")
+    agent = Broken()
+    import threading
+    threading.Timer(1.0, lambda: setattr(agent, "_interrupt_requested", True)).start()
+    result, _ = _run(fake, monkeypatch, agent, mode="hang")
+    assert result["interrupted"] and agent.cleared and not result.get("pending_steer")
+
+
 def test_conversation_key(monkeypatch):
     agent = FakeAgent()
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_42")

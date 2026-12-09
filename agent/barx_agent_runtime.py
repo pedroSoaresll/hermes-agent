@@ -242,6 +242,23 @@ def _media_lines(key: str, files: list[str]) -> list[str]:
     return out
 
 
+def _settle_steer(agent: Any) -> str | None:
+    """Clear the turn's interrupt and take back any /steer sent while the run was going.
+
+    The generic loop does this in its finalizer, which this runtime bypasses. A steer cannot reach a running
+    ``claude -p`` (its input is closed once the message is written), so it comes back on the result as
+    ``pending_steer`` and the gateway starts the next turn with it, resuming the same session. Without this a
+    /steer, and the interrupt it triggers, killed the run and left nothing to answer it (2026-12-09 OPS-55)."""
+    try:
+        from agent.interrupt_control import settle_turn_end_steer
+        return settle_turn_end_steer(agent)
+    except Exception as exc:  # never lose the reply over the steer bookkeeping
+        logger.warning("barx-agent steer settlement failed: %s", exc)
+        with suppress(Exception):
+            agent.clear_interrupt()
+        return None
+
+
 def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], new_session: bool = False) -> dict[str, Any]:
     """Run one turn through barx-agent; returns the chat_completions result shape."""
     key, priority = conversation_key(agent)
@@ -297,9 +314,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
         append_message(messages, {"role": "assistant", "content": final})
         with suppress(Exception):
             agent._flush_messages_to_session_db(messages)
-    if interrupted:
-        with suppress(Exception):
-            agent.clear_interrupt()
+    leftover_steer = _settle_steer(agent)
     if card:
         try:
             outcome = close_card(card, text, error, interrupted)
@@ -310,8 +325,12 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
     logger.info("barx-agent turn key=%s priority=%s outcome=%s run_s=%.1f tools=%d input=%s output=%s",
                 key, priority, "interrupted" if interrupted else ("error" if error else "ok"),
                 time.monotonic() - started, projector.tools, usage.get("input_tokens"), usage.get("output_tokens"))
-    return {
+    result = {
         "final_response": final, "messages": messages, "api_calls": 1,
         "completed": not interrupted and error is None, "partial": interrupted or error is not None,
         "interrupted": interrupted, "error": error, "agent_persisted": True,
     }
+    if leftover_steer:
+        # The gateway runs this as the next turn on the same key, which resumes the same Claude Code session.
+        result["pending_steer"] = leftover_steer
+    return result
