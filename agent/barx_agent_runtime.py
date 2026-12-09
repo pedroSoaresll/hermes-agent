@@ -5,7 +5,13 @@ turn: it passes the message to ``barx-agent run --key <conversation>`` as the ba
 stream-json back into the live callbacks (typing, tool progress), stores the reply and returns it to the gateway.
 The agent home owns tools, permissions, model (Haiku on GenPlat), halt and concurrency
 (barx-infra ``terraform/environments/hostinger/agent-home``). One conversation key keeps one Claude Code session,
-resumed on every later message. No fallback: a failed run is reported, never retried on another model.
+resumed on every later message; a Slack message naming a watched Jira card (``JIRA_ROUTE_PROJECTS``) uses that card's
+key, ``jira:<KEY>``, so it continues the card's session. Only the sender's own message is read for the key,
+not the thread backfill. No fallback: a failed run is reported, never retried on
+another model.
+Routing is off unless JIRA_ROUTE_PROJECTS is set. Do not enable it before two blockers are fixed: the Jira
+Stop hook forces a card comment and a REVIEW/DONE/BLOCKED prefix on a routed turn, and a second turn on the same
+card waits on the per-key lock without a timeout.
 """
 
 from __future__ import annotations
@@ -14,6 +20,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -68,8 +75,35 @@ def _command() -> list[str]:
     return [str(c) for c in cmd] if isinstance(cmd, list) and cmd else list(DEFAULT_COMMAND)
 
 
-def conversation_key(agent: Any) -> tuple[str, str]:
-    """(key, priority). A kanban card keeps its card, a Slack thread its session key, cron runs are batch."""
+# A card key: not part of a longer word, a version (OPS-1.2.3) or a number (OPS-52x); a browse URL still counts.
+_JIRA_CARD_KEY = re.compile(r"(?<![A-Za-z0-9_.:-])([A-Z][A-Z0-9_]{1,15})-([0-9]{1,9})(?![A-Za-z0-9_]|[.-]\d)")
+# An MCP sign-in command or callback must reach barx-agent's intercept, which only runs for non-Jira keys.
+_MCP_TEXT = re.compile(r"(?i)\bmcp\b|localhost:\d+/callback")
+
+
+def jira_card_key(text: str, watched: str) -> str | None:
+    """The card key in *text* (``OPS-52``) when exactly one distinct key of a watched project appears, else None.
+
+    *watched* is ``JIRA_ROUTE_PROJECTS`` (comma or space separated). Empty turns routing off. Two different watched
+    keys in one message are not routed (the owner must say which card), and an MCP sign-in text is never routed.
+    """
+    projects = {p for p in re.split(r"[,\s]+", watched.upper()) if p}
+    if not projects or _MCP_TEXT.search(text or ""):
+        return None
+    keys = {m.group(0) for m in _JIRA_CARD_KEY.finditer(text or "") if m.group(1) in projects}
+    return keys.pop() if len(keys) == 1 else None
+
+
+def _new_message_text(text: str) -> str:
+    """The sender's own message. The gateway puts the thread backfill before a ``[New message]`` line; routing must
+    read only what came after it, or a backfill that names a card would route a message that names none."""
+    marker = "\n\n[New message]\n"
+    return text.rsplit(marker, 1)[-1] if marker in text else text
+
+
+def conversation_key(agent: Any, user_message: Any = None) -> tuple[str, str]:
+    """(key, priority). A kanban card keeps its card; a Slack message naming a watched Jira card runs in that card's
+    session (``jira:<KEY>``, the key the Jira poller uses); a Slack thread keeps its session key; cron runs are batch."""
     if card := (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
         return f"card:{card}", "batch"
     session_key = ""
@@ -78,6 +112,10 @@ def conversation_key(agent: Any) -> tuple[str, str]:
         session_key = get_session_env("HERMES_SESSION_KEY", "") or ""
     platform = str(getattr(agent, "platform", "") or "")
     priority = "batch" if platform in ("cron", "webhook") else "interactive"
+    if platform == "slack":
+        card_key = jira_card_key(_new_message_text(_text_of(user_message)), os.environ.get("JIRA_ROUTE_PROJECTS", ""))
+        if card_key:
+            return f"jira:{card_key}", priority
     return (session_key or f"hermes:{getattr(agent, 'session_id', '') or 'default'}"), priority
 
 
@@ -244,7 +282,7 @@ def _media_lines(key: str, files: list[str]) -> list[str]:
 
 def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], new_session: bool = False) -> dict[str, Any]:
     """Run one turn through barx-agent; returns the chat_completions result shape."""
-    key, priority = conversation_key(agent)
+    key, priority = conversation_key(agent, user_message)
     card = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     argv = [*_command(), "run", "--key", key, "--priority", priority, *(["--new"] if new_session else [])]
     projector = _Projector(agent)

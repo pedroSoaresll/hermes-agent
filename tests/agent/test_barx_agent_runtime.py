@@ -103,14 +103,14 @@ def fake(tmp_path, monkeypatch):
     return SimpleNamespace(script=script, log=log)
 
 
-def _run(fake, monkeypatch, agent, mode="ok", messages=None):
+def _run(fake, monkeypatch, agent, mode="ok", messages=None, text="do the thing"):
     monkeypatch.setenv("FAKE_MODE", mode)
     monkeypatch.setattr(rt, "_command", lambda: [sys.executable, str(fake.script)])
     # the fake reads its log path from its last argv entry
     real_popen = rt.subprocess.Popen
     monkeypatch.setattr(rt.subprocess, "Popen", lambda argv, **kw: real_popen([*argv, str(fake.log)], **kw))
     messages = messages if messages is not None else [{"role": "user", "content": "hi"}]
-    return rt.run_turn(agent, user_message="do the thing", messages=messages), messages
+    return rt.run_turn(agent, user_message=text, messages=messages), messages
 
 
 def test_runtime_off_by_default(monkeypatch):
@@ -264,6 +264,42 @@ def test_conversation_key(monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK")
     agent.platform = "cron"
     assert rt.conversation_key(agent) == ("hermes:s1", "batch")
+
+
+@pytest.mark.parametrize(("text", "watched", "expected"), [
+    ("please finish OPS-52 today", "OPS,IAM", "OPS-52"),
+    ("PAY-9 is not routed, but IAM-2 is", "OPS, IAM", "IAM-2"),
+    ("PAY-9 only", "OPS,IAM", None),
+    ("ops-52 in lower case", "OPS", None),
+    ("OPS-52", "", None),
+    ("OPS-1.2.3 is a version", "OPS", None),
+    ("see OPS-52 and IAM-2", "OPS,IAM", None),
+    ("mcp login slack, for OPS-52", "OPS", None),
+    ("https://barx.atlassian.net/browse/IAM-2?focusedCommentId=1", "IAM", "IAM-2"),
+    ("OPS-52 and IAM-2 on one card", "OPS IAM", None),
+])
+def test_jira_card_key_routes_only_watched_projects(text, watched, expected):
+    assert rt.jira_card_key(text, watched) == expected
+
+
+def test_slack_message_naming_a_watched_card_runs_in_its_session(fake, monkeypatch):
+    session = "agent:main:slack:C1:171.0"
+    monkeypatch.setenv("HERMES_SESSION_KEY", session)
+    monkeypatch.setenv("JIRA_ROUTE_PROJECTS", "OPS")
+    _run(fake, monkeypatch, FakeAgent(), text="please finish OPS-52")
+    assert json.loads(fake.log.read_text())["argv"][:3] == ["run", "--key", "jira:OPS-52"]
+    # no card key in the message, or the feature off: the Slack session is unchanged
+    assert rt.conversation_key(FakeAgent(), "no card here") == (session, "interactive")
+    monkeypatch.setenv("JIRA_ROUTE_PROJECTS", "")
+    assert rt.conversation_key(FakeAgent(), "please finish OPS-52") == (session, "interactive")
+
+
+def test_thread_backfill_naming_a_card_does_not_route_a_message_without_one(monkeypatch):
+    monkeypatch.setenv("JIRA_ROUTE_PROJECTS", "OPS")
+    backfill = "earlier, in the thread: please check OPS-52\n\n[New message]\nhow is the weather?"
+    assert rt.conversation_key(FakeAgent(), backfill)[0] != "jira:OPS-52"
+    routed = "earlier, in the thread: please check OPS-52\n\n[New message]\nfinish OPS-52 today"
+    assert rt.conversation_key(FakeAgent(), routed) == ("jira:OPS-52", "interactive")
 
 
 def test_deliverable_files():
