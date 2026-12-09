@@ -5833,3 +5833,54 @@ class TestNativeTaskCardsTodoPlanFlag:
         adapter.config.extra = {"native_task_cards": True,
             "streaming": {"progress": {"native_task_cards_todo_plan": True}}}
         assert adapter.native_task_cards_todo_plan_enabled() is True
+
+
+class _SlackErr(Exception):
+    """Same shape as slack_sdk's SlackApiError: the Slack error code sits in ``.response``."""
+
+    def __init__(self, error):
+        super().__init__(error)
+        self.response = {"ok": False, "error": error}
+
+
+class TestReactionIdempotence:
+    """A reaction already in the wanted state is success, not a failure (fixes the spurious
+    'reactions.add failed (white_check_mark)' warning seen 2026-12-09 03:39 UTC)."""
+
+    @pytest.mark.asyncio
+    async def test_add_of_existing_reaction_is_success_without_warning(self, adapter, caplog):
+        import logging
+        adapter._app.client.reactions_add = AsyncMock(side_effect=_SlackErr("already_reacted"))
+        with caplog.at_level(logging.WARNING):
+            ok = await adapter._add_reaction("C123", "1.2", "white_check_mark")
+        assert ok is True
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.asyncio
+    async def test_remove_of_absent_reaction_is_success_without_warning(self, adapter, caplog):
+        import logging
+        adapter._app.client.reactions_remove = AsyncMock(side_effect=_SlackErr("no_reaction"))
+        with caplog.at_level(logging.WARNING):
+            ok = await adapter._remove_reaction("C123", "1.2", "eyes")
+        assert ok is True
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.asyncio
+    async def test_other_errors_still_warn_and_report_failure(self, adapter, caplog):
+        import logging
+        adapter._app.client.reactions_add = AsyncMock(side_effect=_SlackErr("missing_scope"))
+        with caplog.at_level(logging.WARNING):
+            ok = await adapter._add_reaction("C123", "1.2", "white_check_mark")
+        assert ok is False
+        assert any("reactions.add failed" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_cross_pairing_is_not_success(self, adapter, caplog):
+        """already_reacted on remove, or no_reaction on add, is not the wanted state: it still fails."""
+        import logging
+        adapter._app.client.reactions_remove = AsyncMock(side_effect=_SlackErr("already_reacted"))
+        adapter._app.client.reactions_add = AsyncMock(side_effect=_SlackErr("no_reaction"))
+        with caplog.at_level(logging.WARNING):
+            assert await adapter._remove_reaction("C123", "1.2", "eyes") is False
+            assert await adapter._add_reaction("C123", "1.2", "white_check_mark") is False
+        assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 2
