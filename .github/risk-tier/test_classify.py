@@ -81,15 +81,21 @@ def _verdict(files, *, content=None, labels=(), body="", config_text=REAL_CONFIG
 
 
 class ParseConfigTests(unittest.TestCase):
-    def test_repo_config_has_two_l4_classes_and_flag_only_review(self) -> None:
+    def test_repo_config_has_two_l4_classes_and_review_classes_that_hold(self) -> None:
         config = classify.parse_config(REAL_CONFIG_TEXT)
         self.assertEqual(config.size_budget, 800)
+        self.assertEqual(config.size_budget_bytes, 131072)
         self.assertEqual(list(config.classes), ["governance", "secrets"])
         for spec in config.classes.values():
             self.assertFalse(spec.merge_permitted, spec.name)
         self.assertEqual(
-            list(config.review),
-            ["workflows", "dependency-locks", "credential-code", "token-strings"],
+            {name: spec.holds_merge for name, spec in config.review.items()},
+            {
+                "workflows": True,
+                "dependency-locks": True,
+                "credential-code": False,
+                "token-strings": True,
+            },
         )
 
     def test_unknown_top_level_key_is_refused(self) -> None:
@@ -291,12 +297,12 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(verdict["size_lines"], 4)
         self.assertEqual(verdict["label"], "risk:T1")
 
-    def test_workflow_and_lock_changes_stay_t1_and_are_listed_for_review(self) -> None:
+    def test_workflow_and_lock_changes_stay_t1_listed_for_review_and_hold(self) -> None:
         verdict = _verdict(
             [_fc(".github/workflows/ci.yaml", 4, 0), _fc("uv.lock", 6, 6)]
         )
         self.assertEqual(verdict["tier"], "T1")
-        self.assertTrue(verdict["merge_permitted"])
+        self.assertFalse(verdict["merge_permitted"])
         self.assertEqual(verdict["classes"], [])
         self.assertIn("workflows: path .github/workflows/ci.yaml", verdict["review"])
         self.assertIn("dependency-locks: path uv.lock", verdict["review"])
@@ -350,12 +356,12 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(verdict["tier"], "L4")
         self.assertIn("secrets: private-key in notes.txt", verdict["reasons"])
 
-    def test_token_shape_is_review_only(self) -> None:
+    def test_token_shape_is_review_and_holds_the_merge(self) -> None:
         verdict = _verdict(
             [_fc("tests/t.py", 1, 0)], content={"token-shape": {"tests/t.py"}}
         )
         self.assertEqual(verdict["tier"], "T1")
-        self.assertTrue(verdict["merge_permitted"])
+        self.assertFalse(verdict["merge_permitted"])
         self.assertIn("token-strings: token-shape in tests/t.py", verdict["review"])
 
     def test_merge_permitted_class_over_budget_needs_the_exempt_pair(self) -> None:
@@ -374,6 +380,42 @@ class ClassifyTests(unittest.TestCase):
         verdict = _verdict([_fc("src/a.py")])
         self.assertTrue(GATE_FIELDS <= set(verdict))
         self.assertIsInstance(verdict["merge_permitted"], bool)
+
+    def test_review_hits_hold_the_merge_but_keep_the_tier(self) -> None:
+        cases = (
+            ("workflow", [_fc(".github/workflows/ci.yml", 4, 0)], None),
+            ("lock file", [_fc("uv.lock", 6, 6)], None),
+            ("AWS key in app.py", [_fc("app.py", 1, 0)], {"token-shape": {"app.py"}}),
+        )
+        for name, files, content in cases:
+            with self.subTest(name):
+                verdict = _verdict(files, content=content)
+                self.assertEqual(verdict["tier"], "T1")
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertTrue(
+                    any(
+                        reason.startswith("merge held") for reason in verdict["reasons"]
+                    ),
+                    verdict["reasons"],
+                )
+
+    def test_secret_like_names_match_in_any_case_and_extension(self) -> None:
+        for path in (".ENV", "secrets.env", "credentials.yaml", "Credentials.json"):
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertEqual(verdict["tier"], "L4")
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertEqual(verdict["classes"], ["secrets"])
+
+    def test_aws_key_id_is_matched_when_glued_to_other_text(self) -> None:
+        patch = (
+            "diff --git a/t.py b/t.py\n--- a/t.py\n+++ b/t.py\n@@ -0,0 +1 @@\n"
+            f'+KEY = "x{AWS_KEY_ID}y"\n'
+        )
+        content = _hits(patch)
+        self.assertEqual(content, {"token-shape": {"t.py"}})
+        verdict = _verdict([_fc("t.py", 1, 0)], content=content)
+        self.assertIs(verdict["merge_permitted"], False)
 
 
 class ScanAndNumstatUnitTests(unittest.TestCase):
@@ -398,7 +440,7 @@ class ScanAndNumstatUnitTests(unittest.TestCase):
             "-old one\n-old two\n+new one\n+new two\n+new three\n"
             "diff --git a/b.bin b/b.bin\n--- a/b.bin\n+++ b/b.bin\n@@ -0,0 +1 @@\n+blob\n"
         )
-        _, counts = classify.scan_patch(patch)
+        counts = classify.scan_patch(patch).counts
         self.assertEqual(counts, {"a.py": (3, 2), "b.bin": (1, 0)})
 
     def test_reconcile_takes_binary_counts_from_the_patch(self) -> None:
@@ -583,14 +625,14 @@ class ClassifierCliTests(unittest.TestCase):
         self.assertEqual(verdict["tier"], "L4")
         self.assertIn("secrets: path .env", verdict["reasons"])
 
-    def test_workflow_change_is_review_not_l4(self) -> None:
+    def test_workflow_change_is_review_not_l4_and_holds_the_merge(self) -> None:
         (self.repo / ".github" / "workflows").mkdir(parents=True)
         (self.repo / ".github" / "workflows" / "ci.yml").write_text(
             "name: ci\n", encoding="utf-8"
         )
         verdict = json.loads(self._run(self._commit("add workflow")).stdout)
         self.assertEqual(verdict["tier"], "T1")
-        self.assertIs(verdict["merge_permitted"], True)
+        self.assertIs(verdict["merge_permitted"], False)
         self.assertIn("workflows: path .github/workflows/ci.yml", verdict["review"])
 
     def test_symlink_is_review_not_l4(self) -> None:
@@ -617,6 +659,66 @@ class ClassifierCliTests(unittest.TestCase):
         proc = self._run(head, base="--output=/tmp/should-not-exist")
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(proc.stdout, "")
+
+    def test_empty_diff_is_refused_not_t1(self) -> None:
+        proc = self._run(self.base)
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("no changed files", proc.stderr)
+        self.assertIn("merge_permitted is false", proc.stderr)
+        with self.assertRaisesRegex(classify.ClassifierError, "no changed files"):
+            _verdict([])
+
+    def test_one_huge_added_line_is_t2_and_merge_held(self) -> None:
+        (self.repo / "blob.txt").write_text(
+            "x" * (3 * 1024 * 1024) + "\n", encoding="utf-8"
+        )
+        proc = self._run(self._commit("one huge line"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        verdict = json.loads(proc.stdout)
+        self.assertEqual(verdict["tier"], "T2")
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertTrue(
+            any("4096" in reason for reason in verdict["reasons"]), verdict["reasons"]
+        )
+
+    def test_byte_heavy_change_is_t2_until_the_exempt_pair(self) -> None:
+        # 200 lines of 1000 bytes: under the 800-line budget, over the byte budget.
+        (self.repo / "rows.txt").write_text(("y" * 999 + "\n") * 200, encoding="utf-8")
+        head = self._commit("wide rows")
+        blocked = json.loads(self._run(head).stdout)
+        self.assertEqual(blocked["tier"], "T2")
+        self.assertIs(blocked["merge_permitted"], False)
+        exempt = json.loads(
+            self._run(head, labels=["size:exempt"], body=EXEMPT_BODY).stdout
+        )
+        self.assertIs(exempt["merge_permitted"], True)
+
+    def test_pem_header_inside_a_one_line_json_value_is_l4(self) -> None:
+        line = (
+            '{"type": "service_account", "private_key": "'
+            + PEM_HEADER
+            + '\\nMIIEpAIBAAKCAQEA"}\n'
+        )
+        (self.repo / "config").mkdir()
+        (self.repo / "config" / "app.json").write_text(line, encoding="utf-8")
+        proc = self._run(self._commit("json key"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        verdict = json.loads(proc.stdout)
+        self.assertEqual(verdict["tier"], "L4")
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertIn("secrets: private-key in config/app.json", verdict["reasons"])
+
+    def test_path_with_a_space_or_a_quote_is_classified_not_refused(self) -> None:
+        for name in ("my note.md", 'say "hi".md'):
+            with self.subTest(name=name):
+                before = _git(self.repo, "rev-parse", "HEAD")
+                (self.repo / name).write_text("one\ntwo\n", encoding="utf-8")
+                proc = self._run(self._commit(f"add {name}"), base=before)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                verdict = json.loads(proc.stdout)
+                self.assertEqual(verdict["tier"], "T1")
+                self.assertEqual(verdict["size_lines"], 2)
 
 
 if __name__ == "__main__":

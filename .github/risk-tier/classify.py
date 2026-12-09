@@ -3,7 +3,8 @@
 
 This is a fork copy, not the barx-workspace canonical classifier. The canonical one makes every
 change under .github/workflows an L4 governance change. The fork's rule is different: workflow
-files and dependency locks are flagged for review, not L4 by default. Those flags come from the
+files and dependency locks are not L4, but a change to one holds the merge. The tier is reported as
+usual and ``merge_permitted`` is false, so a human merges it. The review classes come from the
 ``review`` section of .github/risk-tiers.yml and appear in the ``review`` key of the verdict.
 
 The contract is the one barx-harness's merge gate runs (barx_harness/merge_gate.py, ``_classify``):
@@ -12,29 +13,37 @@ The contract is the one barx-harness's merge gate runs (barx_harness/merge_gate.
         --base SHA --head SHA --labels-json JSON [--body FILE]
 
 It prints one JSON object on stdout and exits 0. Any refusal (bad config, bad ref, a git failure,
-a numstat that disagrees with the raw diff) prints ``error: ...`` on stderr and exits 2, which the
-gate reads as a refusal. Standard library only. It reads labels and never writes them: the fork
-has no risk-tier workflow to stamp them.
+a numstat that disagrees with the raw diff, an empty diff) prints ``error: ...`` on stderr and exits
+2, which the gate reads as a refusal. Standard library only. It reads labels and never writes them:
+the fork has no risk-tier workflow to stamp them.
 
 Tiers
-  L4  any class in ``classes`` matched, at any size: by a path glob, or by a content rule that
-      fires on an added or removed line. The built-in content rule ``private-key`` matches a line
-      that is only a PEM private-key header. ``token-shape`` is a review rule, not an L4 rule.
-  T2  nothing matched and more than ``size_budget`` changed lines.
-  T1  nothing matched and at most ``size_budget`` changed lines.
+  L4  any class in ``classes`` matched, at any size: by a path glob (case-insensitive), or by a
+      content rule that fires on an added or removed line. The built-in content rule ``private-key``
+      matches a PEM private-key header anywhere in a line.
+  T2  nothing in ``classes`` matched, and more than ``size_budget`` changed lines or more than
+      ``size_budget_bytes`` changed bytes, or any added line longer than LONG_LINE_BYTES.
+  T1  nothing matched, both size budgets met, and no added line longer than LONG_LINE_BYTES.
 
-Size is the added plus deleted lines of every changed file, minus files matching ``generated``. A
-binary file has no numstat count, so it counts the lines of its text diff. Text rows must agree with
-the patch, or the verdict is unclassifiable and refused (exit 2). ``size_exempt`` is true only when the PR has the ``size:exempt`` label and its body has a line
-``size:exempt: <reason>``. The gate strips that label unless the code owner added it.
+Size is the added plus deleted lines and bytes of every changed file, minus files matching
+``generated``. A binary file has no numstat count, so it counts the lines of its text diff. Text rows
+must agree with the patch, or the verdict is unclassifiable and refused (exit 2). An empty diff (no
+changed files) is refused too. ``size_exempt`` is true only when the PR has the ``size:exempt`` label
+and its body has a line ``size:exempt: <reason>``. The gate strips that label unless the code owner
+added it.
+
+Holds. A review class with ``holds_merge`` (the default) sets ``merge_permitted`` to false when one
+of its paths or content rules matches, at any size and whatever the label. So does an added line
+longer than LONG_LINE_BYTES. The tier is still reported, and each held item is listed in
+``reasons``. Symlinks and submodule pointers are listed in ``review`` only: they do not hold.
 
 ``merge_permitted`` says whether the tier lets an agent merge. T1: yes. T2: only when size_exempt.
 L4: only when every matched class sets ``merge_permitted: true`` (none does in this config) and the
-size is within budget or size_exempt.
+size is within budget or size_exempt. A held PR is never permitted.
 
-``review`` is informational. It lists changed paths that match a ``review`` class, every symlink
-and every submodule pointer. It never changes ``tier`` or ``merge_permitted``, and the gate reads
-neither, so a review-flagged change under the budget still merges. That is a recorded ruling.
+``review`` is informational. It lists every changed path and content hit of a review class, and
+every symlink and submodule pointer. The gate reads ``merge_permitted``, so a held review item
+blocks the merge; a review item that does not hold is listed for a human and does not.
 """
 
 from __future__ import annotations
@@ -47,8 +56,11 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from typing import NamedTuple
 
 DEFAULT_BUDGET = 800
+DEFAULT_BUDGET_BYTES = 131072
+LONG_LINE_BYTES = 4096
 EXEMPT_LABEL = "size:exempt"
 EXEMPT_LINE = re.compile(r"^\s*size:exempt:\s*(\S.*?)\s*$", re.MULTILINE)
 TIER_LABELS = {"T1": "risk:T1", "T2": "risk:T2", "L4": "risk:L4"}
@@ -58,23 +70,47 @@ SUBMODULE_MODE = b"160000"
 # Same flags on every git diff so that the numstat, raw and patch views agree on what changed.
 DIFF_FLAGS = ("--text", "--no-textconv", "--no-ext-diff", "--no-renames")
 CONFIG_KEYS = frozenset(
-    {"version", "repo", "size_budget", "generated", "classes", "review"}
+    {
+        "version",
+        "repo",
+        "size_budget",
+        "size_budget_bytes",
+        "generated",
+        "classes",
+        "review",
+    }
 )
 CLASS_KEYS = frozenset({"description", "paths", "content", "merge_permitted"})
+REVIEW_KEYS = CLASS_KEYS | {"holds_merge"}
 _KEY_LINE = re.compile(r"([A-Za-z_][\w-]*):(?:\s+(.*))?")
 _PEM_HEADER = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+# AWS key ids carry no word-boundary test: a key glued to other text is still a key.
 _TOKEN_SHAPE = re.compile(
-    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36,}|\bxox[abposr]-[A-Za-z0-9-]{10,}"
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{36,}"
+    r"|\bxox[abposr]-[A-Za-z0-9-]{10,}"
 )
+# The escapes git uses when it C-quotes a path in a patch header.
+_C_ESCAPES = {
+    "a": 7,
+    "b": 8,
+    "f": 12,
+    "n": 10,
+    "r": 13,
+    "t": 9,
+    "v": 11,
+    '"': 34,
+    "\\": 92,
+}
 
 
 class ClassifierError(Exception):
     """A config or input the classifier will not guess about. The gate reads the exit as a refusal."""
 
 
-def _line_is_private_key(text: str) -> bool:
-    """True when the whole line is a PEM private-key header (key material, not code that mentions one)."""
-    return _PEM_HEADER.fullmatch(text.strip()) is not None
+def _line_has_private_key(text: str) -> bool:
+    """True when a PEM private-key header appears anywhere in the line (key material, not prose)."""
+    return _PEM_HEADER.search(text) is not None
 
 
 def _line_has_token_shape(text: str) -> bool:
@@ -83,13 +119,16 @@ def _line_has_token_shape(text: str) -> bool:
 
 
 CONTENT_RULES: dict[str, Callable[[str], bool]] = {
-    "private-key": _line_is_private_key,
+    "private-key": _line_has_private_key,
     "token-shape": _line_has_token_shape,
 }
 
 
-def glob_regex(glob: str) -> re.Pattern[str]:
-    """Compile a repo-relative glob: ``*`` and ``?`` stay in one path segment, ``**/`` spans any depth."""
+def glob_regex(glob: str, *, ignore_case: bool = False) -> re.Pattern[str]:
+    """Compile a repo-relative glob: ``*`` and ``?`` stay in one path segment, ``**/`` spans any depth.
+
+    ``ignore_case`` matches the name in any case, as a case-insensitive filesystem would.
+    """
     parts: list[str] = []
     i = 0
     while i < len(glob):
@@ -108,18 +147,19 @@ def glob_regex(glob: str) -> re.Pattern[str]:
         else:
             parts.append(re.escape(glob[i]))
             i += 1
-    return re.compile("".join(parts))
+    return re.compile("".join(parts), re.IGNORECASE if ignore_case else 0)
 
 
 @dataclasses.dataclass(frozen=True)
 class ClassSpec:
-    """One class from risk-tiers.yml: its path globs, its content rules and its merge permission."""
+    """One class from risk-tiers.yml: its path globs, its content rules and its merge rules."""
 
     name: str
     description: str
     paths: tuple[re.Pattern[str], ...]
     content: tuple[str, ...]
     merge_permitted: bool
+    holds_merge: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -127,6 +167,7 @@ class Config:
     """The parsed risk-tiers.yml."""
 
     size_budget: int
+    size_budget_bytes: int
     generated: tuple[re.Pattern[str], ...]
     classes: Mapping[str, ClassSpec]
     review: Mapping[str, ClassSpec]
@@ -134,13 +175,30 @@ class Config:
 
 @dataclasses.dataclass(frozen=True)
 class FileChange:
-    """One changed path of base...head."""
+    """One changed path of base...head, with its line and byte counts."""
 
     path: str
     added: int
     deleted: int
     symlink: bool = False
     submodule: bool = False
+    added_bytes: int = 0
+    deleted_bytes: int = 0
+    longest_added: int = 0
+
+
+class PatchScan(NamedTuple):
+    """What one -U0 patch says about the changed paths.
+
+    ``hits`` maps a content rule to the paths where it fires on an added or removed line.
+    ``counts``, ``byte_counts`` and ``longest_added`` map a path to its (added, deleted) lines,
+    its (added, deleted) bytes, and the length in bytes of its longest added line.
+    """
+
+    hits: dict[str, set[str]]
+    counts: dict[str, tuple[int, int]]
+    byte_counts: dict[str, tuple[int, int]]
+    longest_added: dict[str, int]
 
 
 # A config line is (indent, stripped text, 1-based line number).
@@ -223,17 +281,25 @@ def _str_list(value: object, where: str) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _flag(body: Mapping[str, object], key: str, label: str, *, default: bool) -> bool:
+    value = body.get(key, default)
+    if not isinstance(value, bool):
+        raise ClassifierError(f"config: {label}.{key} must be true or false")
+    return value
+
+
 def _class_specs(value: object, where: str, *, review: bool) -> dict[str, ClassSpec]:
     if value is None:
         return {}
     if not isinstance(value, dict):
         raise ClassifierError(f"config: {where} must be a mapping of class names")
+    allowed = REVIEW_KEYS if review else CLASS_KEYS
     specs: dict[str, ClassSpec] = {}
     for name, body in value.items():
         label = f"{where}.{name}"
         if not isinstance(body, dict):
             raise ClassifierError(f"config: {label} must be a mapping")
-        unknown = sorted(set(body) - CLASS_KEYS)
+        unknown = sorted(set(body) - allowed)
         if unknown:
             raise ClassifierError(f"config: {label} has unknown keys {unknown}")
         paths = _str_list(body.get("paths"), f"{label}.paths")
@@ -246,24 +312,23 @@ def _class_specs(value: object, where: str, *, review: bool) -> dict[str, ClassS
                 raise ClassifierError(
                     f"config: {label} names an unknown content rule {rule!r}"
                 )
-        merge = body.get("merge_permitted", False)
-        if not isinstance(merge, bool):
-            raise ClassifierError(
-                f"config: {label}.merge_permitted must be true or false"
-            )
+        merge = _flag(body, "merge_permitted", label, default=False)
         if review and merge:
             raise ClassifierError(
                 f"config: {label} is review-only and cannot permit a merge"
             )
+        # A review class holds the merge unless it says otherwise: a new review class is fail-closed.
+        holds = _flag(body, "holds_merge", label, default=True) if review else False
         description = body.get("description", "")
         if not isinstance(description, str):
             raise ClassifierError(f"config: {label}.description must be text")
         specs[name] = ClassSpec(
             name=name,
             description=description,
-            paths=tuple(glob_regex(glob) for glob in paths),
+            paths=tuple(glob_regex(glob, ignore_case=True) for glob in paths),
             content=content,
             merge_permitted=merge,
+            holds_merge=holds,
         )
     return specs
 
@@ -287,6 +352,13 @@ def parse_config(text: str) -> Config:
     budget = top.get("size_budget", DEFAULT_BUDGET)
     if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
         raise ClassifierError("config: size_budget must be a positive integer")
+    budget_bytes = top.get("size_budget_bytes", DEFAULT_BUDGET_BYTES)
+    if (
+        not isinstance(budget_bytes, int)
+        or isinstance(budget_bytes, bool)
+        or budget_bytes <= 0
+    ):
+        raise ClassifierError("config: size_budget_bytes must be a positive integer")
     classes = _class_specs(top.get("classes"), "classes", review=False)
     review = _class_specs(top.get("review"), "review", review=True)
     if not classes:
@@ -295,6 +367,7 @@ def parse_config(text: str) -> Config:
         raise ClassifierError("config: a name is in both classes and review")
     return Config(
         size_budget=budget,
+        size_budget_bytes=budget_bytes,
         generated=tuple(
             glob_regex(glob) for glob in _str_list(top.get("generated"), "generated")
         ),
@@ -410,15 +483,56 @@ def parse_raw(data: bytes) -> dict[str, tuple[bool, bool]]:
     return flags
 
 
-def scan_patch(text: str) -> tuple[dict[str, set[str]], dict[str, tuple[int, int]]]:
-    """Read a -U0 patch once. Return the content-rule hits (rule -> paths where it fires on an added or
-    removed line) and each path's (added, deleted) line counts.
+def _unquote_c(quoted: str) -> str:
+    """Undo git's C-style quoting of a patch path. ``quoted`` still holds its double quotes."""
+    if len(quoted) < 2 or not (quoted.startswith('"') and quoted.endswith('"')):
+        raise ClassifierError(f"unreadable quoted path in the patch: {quoted!r}")
+    body = quoted[1:-1]
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        char = body[i]
+        if char != "\\":
+            out += char.encode("utf-8", "surrogateescape")
+            i += 1
+        elif body[i + 1 : i + 2] in _C_ESCAPES:
+            out.append(_C_ESCAPES[body[i + 1]])
+            i += 2
+        elif re.fullmatch(r"[0-7]{3}", body[i + 1 : i + 4]):
+            out.append(int(body[i + 1 : i + 4], 8))
+            i += 4
+        else:
+            raise ClassifierError(f"unreadable escape in a patch path: {quoted!r}")
+    return out.decode("utf-8", "surrogateescape")
+
+
+def _header_path(line: str) -> str | None:
+    """The repo path of a ``--- a/...`` or ``+++ b/...`` patch header, or None for ``/dev/null``.
+
+    git appends one tab when a name holds a space, and C-quotes a name that holds a double quote, a
+    backslash or a control character. Both are undone here, so the path matches the numstat path.
+    """
+    marker, _, value = line.partition(" ")
+    prefix = "a/" if marker == "---" else "b/"
+    value = value.removesuffix("\t")
+    if value.startswith('"'):
+        value = _unquote_c(value)
+    if not value.startswith(prefix):
+        return None
+    return value[len(prefix) :]
+
+
+def scan_patch(text: str) -> PatchScan:
+    """Read a -U0 patch once: the content-rule hits, and each path's line counts, byte counts and
+    longest added line.
 
     Header lines are read only before a hunk starts. Inside a hunk every line is content, so an added
     line that reads ``+++ b/x`` cannot change the path.
     """
     hits: dict[str, set[str]] = {}
     counts: dict[str, list[int]] = {}
+    # Per path: added bytes, deleted bytes, and the longest added line in bytes.
+    sizes: dict[str, list[int]] = {}
     path = "?"
     in_hunk = False
     for line in text.split("\n"):
@@ -426,20 +540,33 @@ def scan_patch(text: str) -> tuple[dict[str, set[str]], dict[str, tuple[int, int
             in_hunk, path = False, "?"
             continue
         if not in_hunk:
-            if line.startswith("--- a/") or line.startswith("+++ b/"):
-                path = line[6:]
+            if line.startswith(("--- ", "+++ ")):
+                parsed = _header_path(line)
+                if parsed is not None:
+                    path = parsed
             elif line.startswith("@@"):
                 in_hunk = True
             continue
         sign = line[:1]
         if sign not in ("+", "-"):
             continue
-        counts.setdefault(path, [0, 0])[0 if sign == "+" else 1] += 1
+        side = 0 if sign == "+" else 1
         body = line[1:]
+        length = len(body.encode("utf-8", "surrogateescape"))
+        counts.setdefault(path, [0, 0])[side] += 1
+        row = sizes.setdefault(path, [0, 0, 0])
+        row[side] += length
+        if sign == "+":
+            row[2] = max(row[2], length)
         for rule, check in CONTENT_RULES.items():
             if check(body):
                 hits.setdefault(rule, set()).add(path)
-    return hits, {path_: (added, deleted) for path_, (added, deleted) in counts.items()}
+    return PatchScan(
+        hits=hits,
+        counts={path_: (a, d) for path_, (a, d) in counts.items()},
+        byte_counts={path_: (row[0], row[1]) for path_, row in sizes.items()},
+        longest_added={path_: row[2] for path_, row in sizes.items()},
+    )
 
 
 def read_changes(
@@ -472,13 +599,25 @@ def read_changes(
         *DIFF_FLAGS,
         rng,
     )
-    hits, patch_counts = scan_patch(patch.decode("utf-8", "surrogateescape"))
-    settled = reconcile_counts(rows, patch_counts)
-    files = [
-        FileChange(path, added, deleted, *flags[path])
-        for path, (added, deleted) in sorted(settled.items())
-    ]
-    return files, hits
+    scan = scan_patch(patch.decode("utf-8", "surrogateescape"))
+    settled = reconcile_counts(rows, scan.counts)
+    files: list[FileChange] = []
+    for path, (added, deleted) in sorted(settled.items()):
+        symlink, submodule = flags[path]
+        added_bytes, deleted_bytes = scan.byte_counts.get(path, (0, 0))
+        files.append(
+            FileChange(
+                path,
+                added,
+                deleted,
+                symlink,
+                submodule,
+                added_bytes,
+                deleted_bytes,
+                scan.longest_added.get(path, 0),
+            )
+        )
+    return files, scan.hits
 
 
 def _class_hits(
@@ -504,11 +643,18 @@ def classify(
     body: str,
 ) -> dict[str, object]:
     """Return the verdict for one diff. Pure: no git and no I/O."""
-    size = sum(
-        change.added + change.deleted
+    if not files:
+        raise ClassifierError(
+            "no changed files between base and head: nothing to classify, "
+            "so merge_permitted is false"
+        )
+    counted = [
+        change
         for change in files
         if not any(pattern.fullmatch(change.path) for pattern in config.generated)
-    )
+    ]
+    size = sum(change.added + change.deleted for change in counted)
+    size_bytes = sum(change.added_bytes + change.deleted_bytes for change in counted)
     reasons: list[str] = []
     matched: list[str] = []
     for spec in config.classes.values():
@@ -517,39 +663,64 @@ def classify(
             matched.append(spec.name)
             reasons.extend(hits)
     review: list[str] = []
+    held: list[str] = []
     for spec in config.review.values():
-        review.extend(_class_hits(spec, files, content))
+        hits = _class_hits(spec, files, content)
+        review.extend(hits)
+        if spec.holds_merge:
+            held.extend(hits)
     for change in files:
         if change.symlink:
             review.append(f"symlink: path {change.path}")
         if change.submodule:
             review.append(f"submodule: path {change.path}")
+    # A long added line raises the tier to T2 and holds the merge; a review hit only holds it.
+    long_lines = [
+        f"long line: {change.path} has an added line of "
+        f"{change.longest_added} bytes > {LONG_LINE_BYTES}"
+        for change in files
+        if change.longest_added > LONG_LINE_BYTES
+    ]
 
     exempt_match = EXEMPT_LINE.search(body or "")
     exempt = EXEMPT_LABEL in labels and exempt_match is not None
     budget = config.size_budget
+    budget_bytes = config.size_budget_bytes
+    over: list[str] = []
+    if size > budget:
+        over.append(f"{size} changed lines > {budget}")
+    if size_bytes > budget_bytes:
+        over.append(f"{size_bytes} changed bytes > {budget_bytes}")
+    over_size = bool(over)
+    size_reason = "size: " + "; ".join(over)
     if matched:
         tier = "L4"
         permitted = all(config.classes[name].merge_permitted for name in matched)
-        if permitted and size > budget and not exempt:
+        if permitted and over_size and not exempt:
             permitted = False
             reasons.append(
-                f"size: {size} changed lines > {budget}; a merge-permitted class still needs "
+                f"{size_reason}; a merge-permitted class still needs "
                 f"label {EXEMPT_LABEL} and a 'size:exempt: <reason>' body line"
             )
-    elif size > budget:
+    elif over_size or long_lines:
         tier = "T2"
         permitted = exempt
-        reasons.append(
-            f"size: {size} changed lines > {budget}"
-            + (
-                ""
-                if exempt
-                else f" (needs label {EXEMPT_LABEL} and a 'size:exempt: <reason>' body line)"
+        if over_size:
+            reasons.append(
+                size_reason
+                + (
+                    ""
+                    if exempt
+                    else f" (needs label {EXEMPT_LABEL} and a 'size:exempt: <reason>' body line)"
+                )
             )
-        )
     else:
         tier, permitted = "T1", True
+    held.extend(long_lines)
+    if held:
+        # A hold is not lifted by size:exempt or by a label: a human merges a held PR.
+        permitted = False
+        reasons.extend(f"merge held: {item}" for item in dict.fromkeys(held))
     return {
         "tier": tier,
         "label": TIER_LABELS[tier],
@@ -557,9 +728,11 @@ def classify(
         "reasons": reasons,
         "size_lines": size,
         "size_budget": budget,
+        "size_bytes": size_bytes,
+        "size_budget_bytes": budget_bytes,
         "size_exempt": exempt,
         "size_exempt_reason": exempt_match.group(1)
-        if exempt and exempt_match
+        if exempt and exempt_match is not None
         else None,
         "merge_permitted": permitted,
         "review": list(dict.fromkeys(review)),
