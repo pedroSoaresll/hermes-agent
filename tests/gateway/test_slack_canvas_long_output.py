@@ -54,3 +54,21 @@ async def test_canvas_failure_falls_back_without_losing_content():
     client.api_call = AsyncMock(side_effect=RuntimeError("missing_scope"))
     assert await a._post_long_output_as_canvas(CHAT, "", "x" * 500, THREAD) is None
     client.chat_postMessage.assert_not_awaited()
+
+
+def test_completion_actions_and_disclaimer_blocks():
+    a, _ = _adapter(completion_actions=True, ai_disclaimer=True, feedback_buttons=True)
+    text = "Done. https://github.com/o/r/pull/12 and https://barx.atlassian.net/browse/IAM-2."
+    out = a._append_feedback_block([{"type": "section"}], text)
+    assert [b["type"] for b in out] == ["section", "actions", "context", "context_actions"]
+    btns = out[1]["elements"]
+    assert [b["text"]["text"] for b in btns] == ["View PR", "View card"]
+    assert btns[0]["url"] == "https://github.com/o/r/pull/12" and btns[1]["url"].endswith("IAM-2")
+    assert "AI-generated" in out[2]["elements"][0]["text"]
+
+
+def test_blocks_untouched_when_flags_off_and_no_links():
+    a, _ = _adapter()
+    assert a._append_feedback_block([{"type": "section"}], "x https://github.com/o/r/pull/1") == [{"type": "section"}]
+    a, _ = _adapter(completion_actions=True)
+    assert a._append_feedback_block([{"type": "section"}], "no links") == [{"type": "section"}]

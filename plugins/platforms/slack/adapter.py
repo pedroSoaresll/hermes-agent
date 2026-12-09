@@ -1719,6 +1719,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         for _action_id in self._CONFIRM_CHOICES:
             self._app.action(_action_id)(self._handle_slash_confirm_action)
         self._app.action("hermes_feedback")(self._handle_feedback_action)
+        self._app.action(re.compile(r"^hermes_link_\d+$"))(self._handle_link_button_action)
         # Clarify buttons (approval/clarify_gateway.py); indexed action IDs because
         # Block Kit requires unique IDs within an actions block.
         self._app.action(re.compile(r"^hermes_clarify_choice_\d+$"))(self._handle_clarify_action)
@@ -3303,10 +3304,41 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                         "accessibility_label": t("platform.slack.feedback.bad_a11y")[:75],
                         "value": "negative"}}]}
 
-    def _append_feedback_block(self, blocks: Optional[list]) -> Optional[list]:
-        """Append response feedback controls when enabled and block budget allows."""
-        if blocks and self._extra_flag("feedback_buttons") and len(blocks) < 50:
-            return [*blocks, self._feedback_block()]
+    _COMPLETION_LINKS = (
+        (re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+"), "View PR"),
+        (re.compile(r"https://[\w.-]+\.atlassian\.net/browse/[A-Z][A-Z0-9]+-\d+"), "View card"),
+        (re.compile(r"https://[\w.-]+\.slack\.com/docs/[\w/.-]+"), "Open canvas"),
+    )
+
+    def _completion_actions_block(self, content: str) -> Optional[dict[str, Any]]:
+        """Slack agent-design guide ("task completion"): offer follow-up actions on the result. Link
+        buttons for the PR / Jira card / canvas the reply names (first match per kind, max 3)."""
+        buttons: list = []
+        for idx, (pattern, label) in enumerate(self._COMPLETION_LINKS):
+            match = pattern.search(content or "")
+            if match:
+                btn = self._button(label, f"hermes_link_{idx}", "link", style="primary" if not buttons else "")
+                btn["url"] = match.group(0).rstrip(".,)")
+                buttons.append(btn)
+        return {"type": "actions", "elements": buttons} if buttons else None
+
+    def _append_feedback_block(self, blocks: Optional[list], content: str = "") -> Optional[list]:
+        """Append completion actions, the AI-generated note and response feedback controls when
+        enabled and the block budget allows."""
+        if not blocks:
+            return blocks
+        extra_blocks: list = []
+        if self._extra_flag("completion_actions"):
+            actions = self._completion_actions_block(content)
+            if actions:
+                extra_blocks.append(actions)
+        if self._extra_flag("ai_disclaimer"):
+            extra_blocks.append({"type": "context", "elements": [
+                {"type": "mrkdwn", "text": ":sparkles: " + t("platform.slack.ai_disclaimer")}]})
+        if self._extra_flag("feedback_buttons"):
+            extra_blocks.append(self._feedback_block())
+        if extra_blocks and len(blocks) + len(extra_blocks) <= 50:
+            return [*blocks, *extra_blocks]
         return blocks
 
     def _maybe_blocks(self, content: str) -> Optional[list]:
@@ -3320,12 +3352,12 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if self._extra_flag("markdown_blocks"):
             md_blocks = self._markdown_block_payload(content)
             if md_blocks:
-                return sanitize_blocks(self._append_feedback_block(md_blocks))
+                return sanitize_blocks(self._append_feedback_block(md_blocks, content))
         if not self._extra_flag("rich_blocks"):
             return None
         try:
             blocks = render_blocks(content, mrkdwn_fn=self.format_message)
-            return sanitize_blocks(self._append_feedback_block(blocks))
+            return sanitize_blocks(self._append_feedback_block(blocks, content))
         except Exception:  # pragma: no cover - renderer already guards itself
             logger.debug("[Slack] block render failed; using plain text", exc_info=True)
             return None
@@ -6059,6 +6091,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         except Exception as exc:
             logger.error(
                 "Failed to resolve slash-confirm from Slack button: %s", exc, exc_info=True)
+
+    async def _handle_link_button_action(self, ack, body, action) -> None:
+        """Link buttons open their URL client-side; Slack still sends the click, so just ack it."""
+        await ack()
 
     async def _handle_feedback_action(self, ack, body, action) -> None:
         """Ack Slack AI feedback button clicks and log the choice."""
