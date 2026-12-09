@@ -101,7 +101,7 @@ class _Projector:
         self.final_text = ""
         self.result: dict[str, Any] | None = None
         self.tools = 0
-        self._open: dict[str, tuple[str, float]] = {}
+        self._open: dict[str, tuple[str, float, dict[str, Any]]] = {}
 
     def feed(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
@@ -114,16 +114,22 @@ class _Projector:
             for block in (event.get("message") or {}).get("content") or []:
                 if block.get("type") == "tool_use":
                     name, args = str(block.get("name") or "tool"), block.get("input") or {}
-                    self._open[str(block.get("id") or "")] = (name, time.monotonic())
+                    call_id = str(block.get("id") or "")
+                    self._open[call_id] = (name, time.monotonic(), args)
                     self.tools += 1
                     _call_guarded(getattr(agent, "tool_progress_callback", None), "tool.started", name, None, args)
+                    # Stable-ID card hook: native Slack task cards ignore the name-correlated events above.
+                    _call_guarded(getattr(agent, "tool_start_callback", None), call_id, name, args)
         elif kind == "user":
             for block in (event.get("message") or {}).get("content") or []:
                 if isinstance(block, dict) and block.get("type") == "tool_result":
-                    name, started = self._open.pop(str(block.get("tool_use_id") or ""), ("tool", time.monotonic()))
+                    call_id = str(block.get("tool_use_id") or "")
+                    name, started, args = self._open.pop(call_id, ("tool", time.monotonic(), {}))
+                    result = _text_of(block.get("content"))[:2000]
                     _call_guarded(getattr(agent, "tool_progress_callback", None), "tool.completed", name, None, None,
                                   duration=time.monotonic() - started, is_error=bool(block.get("is_error")),
-                                  result=_text_of(block.get("content"))[:2000])
+                                  result=result)
+                    _call_guarded(getattr(agent, "tool_complete_callback", None), call_id, name, args, result)
         elif kind == "result":
             self.result = event
             self.final_text = str(event.get("result") or "")

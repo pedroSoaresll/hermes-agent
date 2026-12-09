@@ -39,6 +39,7 @@ class FakeAgent:
         self._interrupt_requested = False
         self.deltas: list[str] = []
         self.progress: list[tuple] = []
+        self.cards: list[tuple] = []
         self.flushed: list[list] = []
         self.cleared = False
 
@@ -47,6 +48,12 @@ class FakeAgent:
 
     def tool_progress_callback(self, *args, **kwargs) -> None:
         self.progress.append((args, kwargs))
+
+    def tool_start_callback(self, *args) -> None:
+        self.cards.append(("start", *args))
+
+    def tool_complete_callback(self, *args) -> None:
+        self.cards.append(("complete", *args))
 
     def _flush_messages_to_session_db(self, messages) -> None:
         self.flushed.append(list(messages))
@@ -98,6 +105,10 @@ def test_turn_runs_in_barx_agent_and_projects_events(fake, monkeypatch):
     events = [p[0][0] for p in agent.progress]
     assert events == ["tool.started", "tool.completed"]
     assert agent.progress[0][0][1] == "Bash" and agent.progress[1][1]["result"] == "a.txt"
+    # stable-ID card hooks fire too (native Slack task cards ignore the name-correlated events)
+    assert [c[0] for c in agent.cards] == ["start", "complete"]
+    assert agent.cards[0][1] == agent.cards[1][1] and agent.cards[0][2] == "Bash"
+    assert agent.cards[1][4] == "a.txt"
 
 
 def test_failed_run_is_reported_not_retried(fake, monkeypatch):
