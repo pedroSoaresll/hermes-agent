@@ -325,3 +325,40 @@ def test_card_closed_as_blocked_when_the_run_fails(fake, monkeypatch, board):
     result, _ = _run(fake, monkeypatch, FakeAgent(), mode="fail")
     assert board[0][0] == "block" and "exited 75" in board[0][1]["reason"]
     assert not result["completed"]
+
+
+def _ack_projector():
+    agent = FakeAgent()
+    done = []
+    agent.tool_start_callback = lambda *a: None
+    agent.tool_complete_callback = lambda *a: done.append(a)
+    return rt._Projector(agent), done
+
+
+def test_a_failed_result_marks_the_working_step_as_failed():
+    from agent.display import _detect_tool_failure
+    proj, done = _ack_projector()
+    proj.acknowledge()
+    proj.feed({"type": "result", "is_error": True})
+    proj.close()
+    assert len(done) == 1
+    assert _detect_tool_failure("barx:working", done[0][-1])[0] is True
+
+
+def test_a_crashed_run_marks_the_working_step_as_failed():
+    from agent.display import _detect_tool_failure
+    proj, done = _ack_projector()
+    proj.acknowledge()
+    proj.close()
+    assert len(done) == 1
+    assert _detect_tool_failure("barx:working", done[0][-1])[0] is True
+
+
+def test_a_successful_run_leaves_the_working_step_succeeded():
+    from agent.display import _detect_tool_failure
+    proj, done = _ack_projector()
+    proj.acknowledge()
+    proj.feed({"type": "result", "is_error": False, "result": "ok"})
+    proj.close()
+    assert len(done) == 1
+    assert _detect_tool_failure("barx:working", done[0][-1])[0] is False

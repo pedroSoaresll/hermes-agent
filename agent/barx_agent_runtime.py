@@ -125,7 +125,7 @@ class _Projector:
             if self._ack_open:
                 self._ack_open = False
                 _call_guarded(getattr(self.agent, "tool_complete_callback", None), _ACK_ID, _ACK_TITLE, {},
-                              json.dumps({"success": not failed}))
+                              json.dumps({"success": False, "error": "run failed"} if failed else {"success": True}))
 
     def close(self) -> None:
         """The run is over: no step stays running. A tool call that never got its result has failed."""
