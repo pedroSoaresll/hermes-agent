@@ -3359,8 +3359,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     async def _react(
         self, channel: str, timestamp: str, emoji: str, team_id: str, *, remove: bool) -> bool:
-        """reactions.add / reactions.remove; True on success. Failures (already reacted,
-        missing scope) are debug-logged only."""
+        """reactions.add / reactions.remove; True when the reaction is in the wanted state.
+
+        ``already_reacted`` (add) and ``no_reaction`` (remove) mean the state already holds, so they
+        return True without a warning. Any other failure (e.g. a missing 'reactions:write' scope) is
+        logged as a warning and returns False, so it stays visible."""
         if not self._app:
             return False
         try:
@@ -3369,6 +3372,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             await method(channel=channel, timestamp=timestamp, name=emoji)
             return True
         except Exception as e:
+            code = ""
+            try:
+                code = str(e.response["error"])  # slack_sdk SlackApiError carries the code here
+            except Exception:
+                pass
+            if code == ("no_reaction" if remove else "already_reacted"):
+                logger.debug("[Slack] reactions.%s: %s already in the wanted state", "remove" if remove else "add", emoji)
+                return True
             # WARNING (not debug): a reaction failure is usually a missing 'reactions:write'
             # scope — invisible to the user as "the bot never reacted" unless it is surfaced.
             logger.warning(
