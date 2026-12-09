@@ -979,7 +979,6 @@ class DefaultDenyTests(unittest.TestCase):
     ALLOWED_PATHS = (
         "docs/guide.md",
         "README.md",
-        "docs/images/diagram.png",
         "tests/test_session.py",
         "tests/unit/test_router.py",
     )
@@ -987,6 +986,7 @@ class DefaultDenyTests(unittest.TestCase):
         ".github/PULL_REQUEST_TEMPLATE.md",
         ".GITHUB/guide.md",
         "docs/.github/notes.md",
+        "docs/images/diagram.png",  # Round 4: docs/ admits Markdown only (was allowed, docs/** admitted every type)
         "skills/x/SKILL.md",
         "plugins/x/skills/y/SKILL.md",
         "tests/conftest.py",
@@ -1043,6 +1043,157 @@ class DefaultDenyTests(unittest.TestCase):
         files = [_fc("docs/big.md", 900, 0)]
         verdict = _verdict(files, labels=["size:exempt"], body=EXEMPT_BODY)
         self.assertIs(verdict["merge_permitted"], True)
+
+
+# ---- Round 4 (review of 11abba9). Each finding has a red test, which failed on 11abba9, and a green one.
+
+GH_TOKEN = "ghp_" + "a" * 36
+XOX_TOKEN = "xoxb-" + "1" * 10 + "-" + "a" * 12
+# Round-4 finding 2: agent-instruction files are held at any depth, whatever the allowlist says.
+AGENT_INSTRUCTION_PATHS = (
+    "AGENTS.md",
+    "docs/AGENTS.md",
+    "pkg/sub/SOUL.md",
+    "CLAUDE.md",
+    "docs/claude.md",
+    ".hermes.md",
+    "plugins/x/.HERMES.md",
+    ".cursorrules",
+    "docs/.cursorrules",
+)
+
+
+class Round4AllowlistTests(unittest.TestCase):
+    """Round-4 findings 1, 2, 5 and 6: the allowlist admits Markdown under docs/, root README files and test modules."""
+
+    def test_agent_instruction_files_are_held_at_any_depth(self) -> None:
+        for path in AGENT_INSTRUCTION_PATHS:
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertIn(path, verdict["off_allowlist"])
+
+    def test_optional_skills_are_held(self) -> None:
+        verdict = _verdict([_fc("optional-skills/x/SKILL.md", 2, 1)])
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertEqual(verdict["off_allowlist"], ["optional-skills/x/SKILL.md"])
+
+    def test_docs_admit_markdown_only(self) -> None:
+        for path in ("docs/run.sh", "docs/tool.py", "docs/images/diagram.png"):
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertEqual(verdict["off_allowlist"], [path])
+
+    def test_credential_and_secret_names_hold_at_any_path_segment(self) -> None:
+        for path in (
+            "tests/credentials/test_x.py",
+            "docs/credentials/setup.md",
+            "docs/SECRETS/notes.md",
+            "tests/secret_store/test_store.py",
+        ):
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertIn(path, verdict["off_allowlist"])
+
+
+class Round4PathSafetyTests(unittest.TestCase):
+    """Round-4 finding 7: a . or .. component, or a leading /, holds the merge."""
+
+    def test_dot_components_and_absolute_paths_hold(self) -> None:
+        for path in (
+            "docs/../gateway/x.py",
+            "docs/../gateway/x.md",
+            "docs/./guide.md",
+            "/README.md",
+        ):
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertIn(f"merge held: unsafe path: {path}", verdict["reasons"])
+
+    def test_dots_inside_a_name_are_not_path_components(self) -> None:
+        verdict = _verdict([_fc("docs/v1.2/guide.md", 2, 1)])
+        self.assertIs(verdict["merge_permitted"], True)
+
+
+class Round4TokenShapeTests(unittest.TestCase):
+    """Round-4 findings 3 and 8: the squash must not drop the word boundary of gh and xox tokens; two new shapes."""
+
+    def test_gh_token_after_authorization_bearer_matches(self) -> None:
+        patch = _added_patch("cfg.py", "Authorization: Bearer " + GH_TOKEN)
+        self.assertEqual(_hits(patch), {"token-shape": {"cfg.py"}})
+
+    def test_gh_token_after_the_word_token_matches(self) -> None:
+        patch = _added_patch("cfg.py", "token " + GH_TOKEN)
+        self.assertEqual(_hits(patch), {"token-shape": {"cfg.py"}})
+
+    def test_xox_token_after_bearer_matches(self) -> None:
+        patch = _added_patch("cfg.py", "Bearer " + XOX_TOKEN)
+        self.assertEqual(_hits(patch), {"token-shape": {"cfg.py"}})
+
+    def test_gh_prefix_glued_to_a_digit_or_underscore_still_misses(self) -> None:
+        # Documents the current behaviour, kept on purpose: a gh token glued to a word character is not matched.
+        for glued in ("1" + GH_TOKEN, "_" + GH_TOKEN):
+            with self.subTest(glued=glued[:6]):
+                self.assertEqual(_hits(_added_patch("cfg.py", glued)), {})
+
+    def test_shapes_without_a_boundary_still_match_after_a_space(self) -> None:
+        # Guard: the squash touched gh and xox only; these shapes never carried a boundary test.
+        lines = (
+            "key " + AWS_KEY_ID,
+            "token " + "github_pat_" + "A" * 22 + "_" + "B" * 59,
+            "x " + "sk-ant-" + "api03-" + "C" * 40,
+        )
+        for line in lines:
+            with self.subTest(line=line[:12]):
+                self.assertEqual(
+                    _hits(_added_patch("cfg.py", line)), {"token-shape": {"cfg.py"}}
+                )
+
+    def test_openai_project_key_is_token_shape(self) -> None:
+        key = "sk-proj-" + "D" * 40
+        patch = _added_patch("cfg.py", f'KEY = "{key}"')
+        self.assertEqual(_hits(patch), {"token-shape": {"cfg.py"}})
+
+    def test_google_api_key_is_token_shape(self) -> None:
+        key = "AIza" + "E" * 35
+        patch = _added_patch("cfg.py", f'KEY = "{key}"')
+        self.assertEqual(_hits(patch), {"token-shape": {"cfg.py"}})
+
+
+class Round4HeadBlobTests(RepoCaseMixin, unittest.TestCase):
+    """Round-4 finding 4: the head blob of each changed file is scanned, so a token completed by a later PR holds."""
+
+    def test_token_completed_by_a_later_change_holds(self) -> None:
+        # The first PR put the prefix on main. This PR adds only the rest of the token, so its added lines
+        # hold no token; the head blob of the file holds the whole one.
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "notes.md").write_text("token = ghp_\n", encoding="utf-8")
+        before = self._commit("prefix on main")
+        (self.repo / "docs" / "notes.md").write_text(
+            "token = ghp_\n" + "a" * 36 + "\n", encoding="utf-8"
+        )
+        proc = self._run(self._commit("complete the token"), base=before)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        verdict = json.loads(proc.stdout)
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertIn("token-strings: token-shape in docs/notes.md", verdict["review"])
+
+    def test_pem_header_completed_by_a_later_change_is_l4(self) -> None:
+        (self.repo / "notes.txt").write_text(
+            "-----BEGIN " + "OPENSSH\n", encoding="utf-8"
+        )
+        before = self._commit("first half of a key header")
+        (self.repo / "notes.txt").write_text(
+            "-----BEGIN " + "OPENSSH\n" + "PRIVATE KEY" + "-----\n", encoding="utf-8"
+        )
+        proc = self._run(self._commit("second half of the key header"), base=before)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        verdict = json.loads(proc.stdout)
+        self.assertEqual(verdict["tier"], "L4")
+        self.assertIn("secrets: private-key in notes.txt", verdict["reasons"])
 
 
 if __name__ == "__main__":
