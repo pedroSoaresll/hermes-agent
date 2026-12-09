@@ -294,6 +294,14 @@ def test_slack_message_naming_a_watched_card_runs_in_its_session(fake, monkeypat
     assert rt.conversation_key(FakeAgent(), "please finish OPS-52") == (session, "interactive")
 
 
+def test_thread_backfill_naming_a_card_does_not_route_a_message_without_one(monkeypatch):
+    monkeypatch.setenv("JIRA_ROUTE_PROJECTS", "OPS")
+    backfill = "earlier, in the thread: please check OPS-52\n\n[New message]\nhow is the weather?"
+    assert rt.conversation_key(FakeAgent(), backfill)[0] != "jira:OPS-52"
+    routed = "earlier, in the thread: please check OPS-52\n\n[New message]\nfinish OPS-52 today"
+    assert rt.conversation_key(FakeAgent(), routed) == ("jira:OPS-52", "interactive")
+
+
 def test_deliverable_files():
     text, files = rt.deliverable_files("Done.\nFILE: ../../etc/passwd\n  FILE: out.csv\nbye")
     assert text == "Done.\nbye"

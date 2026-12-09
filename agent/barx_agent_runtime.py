@@ -93,6 +93,13 @@ def jira_card_key(text: str, watched: str) -> str | None:
     return keys.pop() if len(keys) == 1 else None
 
 
+def _new_message_text(text: str) -> str:
+    """The sender's own message. The gateway puts the thread backfill before a ``[New message]`` line; routing must
+    read only what came after it, or a backfill that names a card would route a message that names none."""
+    marker = "\n\n[New message]\n"
+    return text.rsplit(marker, 1)[-1] if marker in text else text
+
+
 def conversation_key(agent: Any, user_message: Any = None) -> tuple[str, str]:
     """(key, priority). A kanban card keeps its card; a Slack message naming a watched Jira card runs in that card's
     session (``jira:<KEY>``, the key the Jira poller uses); a Slack thread keeps its session key; cron runs are batch."""
@@ -105,7 +112,7 @@ def conversation_key(agent: Any, user_message: Any = None) -> tuple[str, str]:
     platform = str(getattr(agent, "platform", "") or "")
     priority = "batch" if platform in ("cron", "webhook") else "interactive"
     if platform == "slack":
-        card_key = jira_card_key(_text_of(user_message), os.environ.get("JIRA_ROUTE_PROJECTS", ""))
+        card_key = jira_card_key(_new_message_text(_text_of(user_message)), os.environ.get("JIRA_ROUTE_PROJECTS", ""))
         if card_key:
             return f"jira:{card_key}", priority
     return (session_key or f"hermes:{getattr(agent, 'session_id', '') or 'default'}"), priority
