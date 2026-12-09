@@ -770,7 +770,7 @@ class GatewayTurnProgressMixin:
                 call_id = f"anonymous_{self.anonymous_seq}"
             tool_name = str(raw.get("tool_name") or "tool")
             if event_type == "tool.started":
-                self._upsert(call_id, self._step_title(tool_name))
+                self._upsert(call_id, str(raw.get("title") or "") or self._step_title(tool_name))
                 return True
             # Completion-only events are rare but valid on some runtimes; keep their real ID instead
             # of guessing a same-name pending call.
@@ -1605,7 +1605,7 @@ class GatewayTurnProgressMixin:
         """Queue an ID-correlated native progress start from the agent thread."""
         if not self._native_card_gate():
             return
-        from agent.display import build_tool_preview
+        from agent.display import build_tool_preview, claude_code_card_title
 
         name = str(tool_name or "tool")
         self._ctx.progress_queue.put(
@@ -1613,6 +1613,7 @@ class GatewayTurnProgressMixin:
                 "type": "tool.started",
                 "tool_call_id": str(call_id or ""),
                 "tool_name": name,
+                "title": claude_code_card_title(name, args) or "",
                 "preview": build_tool_preview(name, args or {}, max_len=64) or "",
             }
         )
