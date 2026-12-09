@@ -3372,13 +3372,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             await method(channel=channel, timestamp=timestamp, name=emoji)
             return True
         except Exception as e:
-            code = ""
+            # slack_sdk's SlackApiError keeps the Slack error code in .response["error"]
             try:
-                code = str(e.response["error"])  # slack_sdk SlackApiError carries the code here
+                code = str(e.response["error"])
             except Exception:
-                pass
+                code = ""
+            method_name = "remove" if remove else "add"
             if code == ("no_reaction" if remove else "already_reacted"):
-                logger.debug("[Slack] reactions.%s: %s already in the wanted state", "remove" if remove else "add", emoji)
+                logger.debug("[Slack] reactions.%s: %s already in the wanted state", method_name, emoji)
                 return True
             # WARNING (not debug): a reaction failure is usually a missing 'reactions:write'
             # scope — invisible to the user as "the bot never reacted" unless it is surfaced.
