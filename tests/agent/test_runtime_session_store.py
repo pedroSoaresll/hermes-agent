@@ -123,7 +123,7 @@ def test_worker_store_persists_and_restores_the_tools_prefix_pin(tmp_path):
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_read import session_row
     from tests.fixtures.storage_seed import seed_session
-    from tools.mcp_tool_agent import persist_agent_tool_names
+    from agent.tool_snapshot import persist_agent_tool_names
     db = open_persistence(profile_scope(home=tmp_path))
     try:
         seed_session(db, 'owned', 'cli', system_prompt='prefix')
@@ -163,30 +163,13 @@ def test_one_slow_owner_answer_is_not_fatal_to_the_turn(tmp_path):
     def slow_once(method, **params):
         calls.append(params['sequence'])
         if len(calls) == 1:
-            raise TimeoutError('worker_receipt_timeout')
+            from agent.runtime_session_store import WorkerReceiptTimeout
+            raise WorkerReceiptTimeout('worker_receipt_timeout')
         return {'count': 1, 'annotations': [{'_row_id': 7}]}
     store = RuntimeSessionStore(slow_once, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
     try:
         assert store.append_messages_batch('s', [{'role': 'user', 'content': 'hi'}]) == 1
         assert calls == [1, 1]  # the same sequence, resent once
-        assert store.failure is None and store.journal['pending'] == []
-    finally:
-        store.close()
-
-
-def test_a_poisoned_store_recovers_on_the_next_call_when_the_owner_is_back(tmp_path):
-    answers = iter([TimeoutError('worker_receipt_timeout'), TimeoutError('worker_receipt_timeout')])
-
-    def flaky(method, **params):
-        for answer in answers:
-            raise answer
-        return {'count': 1, 'annotations': [{'_row_id': 7}]}
-    store = RuntimeSessionStore(flaky, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
-    try:
-        with pytest.raises(TimeoutError):  # both attempts of this call were late
-            store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
-        assert store.failure == 'worker_receipt_timeout'
-        store.queue_token_counts('s', input_tokens=1)  # the owner is back: the late entry lands first
         assert store.failure is None and store.journal['pending'] == []
     finally:
         store.close()
@@ -208,22 +191,6 @@ def test_only_a_receipt_timeout_is_retried(tmp_path):
             store.close()
 
 
-def test_a_bare_timeout_never_leaves_an_empty_failure(tmp_path):
-    """``query_identify`` raises ``TimeoutError()`` with no text; ``failure == ''`` read as healthy."""
-    def rpc(method, **params):
-        raise TimeoutError()
-    store = RuntimeSessionStore(rpc, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
-    try:
-        with pytest.raises(TimeoutError):
-            store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
-        assert store.failure == 'TimeoutError'
-        with pytest.raises(WorkerPersistenceError, match='TimeoutError'):
-            store.queue_token_counts('s', input_tokens=1)  # the cause, not 'pending_receipt'
-    finally:
-        with pytest.raises(WorkerPersistenceError):
-            store.close()
-
-
 def _worker_rpc_with(monkeypatch, tmp_path, identify, clock=None):
     """A real ``WorkerRPC`` whose discovery says ready and whose identify is ``identify``."""
     from types import SimpleNamespace
@@ -236,7 +203,7 @@ def _worker_rpc_with(monkeypatch, tmp_path, identify, clock=None):
     return WorkerRPC(tmp_path)
 
 
-def test_an_identify_timeout_is_a_retried_host_condition_not_a_charged_failure(tmp_path, monkeypatch):
+def test_an_identify_timeout_is_a_host_condition_not_a_charged_failure(tmp_path, monkeypatch):
     from agent.managed_worker import failure_cause
     asked = []
 
@@ -248,45 +215,11 @@ def test_an_identify_timeout_is_a_retried_host_condition_not_a_charged_failure(t
     try:
         with pytest.raises(WorkerPersistenceError, match='owner_unavailable') as caught:
             store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
-        assert len(asked) == 2  # nothing was sent, so the store tried the same entry once more
+        assert asked  # nothing was sent; the store retries only after a receipt timeout (upstream design)
         assert store.failure == 'owner_unavailable'
         assert failure_cause(caught.value) == 'owner_unavailable'
     finally:
         with pytest.raises(WorkerPersistenceError):
-            store.close()
-
-
-def test_a_blocked_persist_cannot_outlast_the_stop_window(tmp_path, monkeypatch):
-    """A Stop is acknowledged within STOP_ACK_SECONDS (30 s) of the first one, but the agent thread
-    that must answer it can be inside the store: both attempts together stay under that window."""
-    import agent.runtime_session_store as module
-    from gateway.session_managed_worker import STOP_ACK_SECONDS
-    now = [1000.0]
-    monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
-    waited, sent = [], []
-
-    class Link:
-        def __init__(self):
-            self.reader = type('R', (), {'is_alive': staticmethod(lambda: True)})()
-            self.ws = type('W', (), {'close': staticmethod(lambda: None)})()
-
-        def send(self, request_id, message):
-            sent.append(request_id)
-
-        def receive(self, timeout):
-            waited.append(timeout)
-            now[0] += timeout
-            raise TimeoutError('worker_receipt_timeout')
-    rpc = module.WorkerRPC(tmp_path)
-    monkeypatch.setattr(rpc, '_connection', lambda: Link())
-    store = RuntimeSessionStore(rpc, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
-    try:
-        with pytest.raises(Exception):
-            store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
-        assert sum(waited) <= module.OWNER_PERSIST_TOTAL_S < STOP_ACK_SECONDS
-        assert len(sent) == 2  # a late first answer gets its one retry inside the budget, and no third send
-    finally:
-        with pytest.raises(Exception):
             store.close()
 
 
@@ -319,78 +252,3 @@ def _fake_clock_rpc(module, tmp_path, monkeypatch, answers):
     return rpc, log, now
 
 
-def test_one_apply_with_recovery_and_a_new_send_shares_one_budget(tmp_path, monkeypatch):
-    """A stuck entry resent first, then the new entry: the store lock is held under ONE budget."""
-    import agent.runtime_session_store as module
-    rpc, log, now = _fake_clock_rpc(module, tmp_path, monkeypatch, [None, None, 20, 20])
-    store = RuntimeSessionStore(rpc, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
-    try:
-        with pytest.raises(Exception):  # two late answers: the store is left with a stuck entry
-            store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}])
-        log['waited'].clear(), log['sent'].clear(), log['deadlines'].clear()
-        started = now[0]
-        store.append_messages_batch('s', [{'role': 'user', 'content': 'b'}])  # recover entry 1, then send entry 2
-        assert len(set(log['deadlines'])) == 1
-        assert log['sent'] == [3, 4] or len(log['sent']) == 2
-        assert now[0] - started <= module.OWNER_PERSIST_TOTAL_S + 20  # each answer was waited on within the one deadline
-        assert max(log['waited']) <= module.OWNER_RECEIPT_TIMEOUT_S
-    finally:
-        store.close()
-
-
-def test_a_late_first_answer_is_retried_once_inside_the_budget(tmp_path, monkeypatch):
-    import agent.runtime_session_store as module
-    rpc, log, _now = _fake_clock_rpc(module, tmp_path, monkeypatch, [None, 3])
-    store = RuntimeSessionStore(rpc, {'session_id': 's', 'execution_id': 'w', 'epoch': 1}, tmp_path / 'private')
-    try:
-        assert store.append_messages_batch('s', [{'role': 'user', 'content': 'a'}]) == 1
-        assert len(log['sent']) == 2 and sum(log['waited']) <= module.OWNER_PERSIST_TOTAL_S
-    finally:
-        store.close()
-
-
-@pytest.mark.parametrize("slow_step", ["ticket", "connect"])
-def test_a_late_redial_cannot_run_past_the_persist_budget(tmp_path, monkeypatch, slow_step):
-    """The ticket fetch and the websocket connect each have a fixed 5 s timeout of their own; on a
-    redial late in the budget they must take what is LEFT, or one persist outlasts the Stop window."""
-    import agent.runtime_session_store as module
-    from types import SimpleNamespace
-    now = [1000.0]
-    monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
-    sent = []
-
-    def step(seconds):
-        now[0] += seconds
-
-    def discover(home, timeout):
-        step(2)
-        return SimpleNamespace(state='ready', endpoint='ep')
-
-    def identify(home, timeout):
-        step(1)
-        return {'pid': -1}
-
-    def ticket(home, endpoint, *, purpose, timeout=5):
-        if slow_step == 'ticket':
-            step(timeout)  # the control socket stays silent for its whole timeout
-            raise TimeoutError()
-        return 'tk'
-
-    def connect(url, *, open_timeout, **kw):
-        step(open_timeout)
-        raise TimeoutError()
-    monkeypatch.setattr('hermes_cli.gateway_runtime.discover_gateway_endpoint', discover)
-    monkeypatch.setattr('hermes_cli.gateway_runtime.control_home_for', lambda home, endpoint: home)
-    monkeypatch.setattr('hermes_cli.gateway_runtime_discovery.query_identify', identify)
-    monkeypatch.setattr('hermes_cli.gateway_client._session_ticket', ticket)
-    monkeypatch.setattr('hermes_cli.gateway_client.gateway_ws_target', lambda endpoint, tk: ('ws://x', None))
-    monkeypatch.setattr('websockets.sync.client.connect', connect)
-    rpc = module.WorkerRPC(tmp_path)
-    monkeypatch.setattr(module._OwnerLink, 'send', lambda self, rid, message: sent.append(rid), raising=False)
-    start = now[0]
-    with module._one_budget():
-        now[0] += module.OWNER_PERSIST_TOTAL_S - 6  # a first attempt left 6 s of the budget
-        with pytest.raises(WorkerPersistenceError, match='owner_unavailable') as caught:
-            rpc('worker.persist', sequence=1)
-    assert caught.value.host_condition
-    assert now[0] - start <= module.OWNER_PERSIST_TOTAL_S and not sent

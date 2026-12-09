@@ -11,6 +11,7 @@ def _submit_raising(monkeypatch, exc):
     def fail(params, board_db):
         raise exc
     monkeypatch.setattr(client, "run", fail)
+    monkeypatch.setattr(client, "_register_worker", lambda params, board_db: True)
     for key in ("HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID",
                 "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_DB"):
         monkeypatch.setenv(key, "1")

@@ -3,7 +3,7 @@
 Compaction drops earlier skill_view / read_file results and its summary tells the model to reload
 what it still needs. Those reloads are not a replay: the guardrail must forget the result-repeat
 counts for what the compaction removed, or the 6th legitimate reload of a skill is blocked
-(``idempotent_no_progress_block``) and halts the turn. A loop with no boundary between the calls
+(``idempotent_no_progress_steer``) and halts the turn. A loop with no boundary between the calls
 must still be blocked.
 """
 
@@ -55,7 +55,7 @@ def ctl():
 
 def _work(ctl, step):
     """Unrelated progress between reloads (distinct args, so no identical streak or cycle forms)."""
-    _call(ctl, "terminal", {"command": f"make step-{step}"})
+    _call(ctl, "browser_scroll", {"pixels": step + 1})  # not a progress-reset tool: a mutation would clear the records itself
 
 
 @pytest.mark.parametrize("tool,args", _CALLS)
@@ -65,7 +65,7 @@ def test_reloads_without_a_boundary_are_still_blocked(ctl, tool, args):
         assert _call(ctl, tool, args)[0].allows_execution
         _work(ctl, step)
     decision, _ = _call(ctl, tool, args)
-    assert decision.code == "idempotent_no_progress_block"
+    assert decision.code == "idempotent_no_progress_steer"
 
 
 @pytest.mark.parametrize("tool,args", _CALLS)
@@ -93,7 +93,7 @@ def test_guard_rearms_after_the_boundary(ctl, tool, args):
         assert _call(ctl, tool, args)[0].allows_execution
         _work(ctl, step)
     decision, _ = _call(ctl, tool, args)
-    assert decision.code == "idempotent_no_progress_block"
+    assert decision.code == "idempotent_no_progress_steer"
 
 
 @pytest.mark.parametrize("tool,args", _CALLS)
@@ -111,4 +111,4 @@ def test_boundary_keeps_failure_streaks(ctl):
         ctl.before_call("web_extract", args)
         ctl.after_call("web_extract", args, '{"error": "boom"}', failed=True)
     _compaction_boundary(ctl)
-    assert ctl.before_call("web_extract", args).code == "repeated_exact_failure_block"
+    assert ctl.before_call("web_extract", args).code == "repeated_exact_failure_steer"
