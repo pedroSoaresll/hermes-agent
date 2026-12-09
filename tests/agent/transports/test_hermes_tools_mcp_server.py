@@ -317,7 +317,7 @@ class TestBuiltServer:
     def _build(monkeypatch, tmp_path, allowed, defs=None):
         import contextvars
         import mcp.server
-        import model_tools
+        import tools.schemas as model_tools
         import agent.transports.hermes_tools_mcp_server as m
 
         class Stub:
@@ -397,7 +397,7 @@ class TestAllowlistEnforcement:
 
     def test_a_call_outside_the_allowlist_is_refused_when_it_arrives(self, monkeypatch, tmp_path):
         import json
-        import model_tools
+        import tools.calls as model_tools
 
         ran = []
         monkeypatch.setattr(model_tools, "handle_function_call", lambda *a, **k: ran.append(a) or "{}")

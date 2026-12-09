@@ -123,7 +123,7 @@ def test_check_models_rejects_any_non_tier_key():
 
 
 def test_large_output_spilled_by_budget_helper():
-    from tools.budget_config import BudgetConfig
+    from tools.results import BudgetConfig
 
     transcript = _module("transcript")
     big = "x" * 5000
