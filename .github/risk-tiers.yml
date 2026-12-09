@@ -1,0 +1,86 @@
+# Merge risk tiers for pedroSoaresll/hermes-agent. Data only.
+#
+# Read by .github/risk-tier/classify.py, a fork-specific copy (not the barx-workspace canonical one).
+# The spine's merge gate (barx-harness merge_gate.py, _classify) runs that classifier and this file
+# from origin/main. This file on main is therefore the policy that judges every fork PR.
+#
+# Tiers. A class below that matches at any size makes the PR L4. With no class matched, more than
+# size_budget changed lines is T2 and at most size_budget is T1. Size counts the added and deleted
+# lines of every changed file. There is no `generated` list, so lock files count toward size.
+#
+# Workflow files and dependency locks are NOT L4 by default. They are listed under `review`. That
+# section is flag-only: it never changes the tier or merge_permitted, and the merge gate does not
+# read it. A small workflow or lock change under the budget is therefore T1 and mergeable. To hold
+# one, move its paths into `classes` with merge_permitted left false.
+version: 1
+repo: hermes-agent
+size_budget: 800
+
+# L4 classes. None sets merge_permitted, so an agent never merges a PR that touches one.
+#
+# governance: the merge gate itself. A PR that edits this file or the classifier would be judged by the
+# policy it is about to replace, so it is L4 by its own rule. Without this class, a small PR could weaken
+# the gate and still come out T1.
+#
+# secrets: credential files, .env files and key material. `.env.*` also matches `.env.example`, a
+# template. That is L4 on purpose: a change there is rare and worth a human look.
+classes:
+  governance:
+    description: "the merge gate itself: this file, the classifier and CODEOWNERS; a PR that edits them is never agent-merged"
+    paths:
+      - ".github/risk-tiers.yml"
+      - ".github/risk-tier/**"
+      - ".github/CODEOWNERS"
+  secrets:
+    description: "credential files, .env files and key files; a change to one is never agent-merged"
+    content:
+      - private-key
+    paths:
+      - ".env"
+      - ".env.*"
+      - "**/.env"
+      - "**/.env.*"
+      - ".envrc"
+      - "**/.envrc"
+      - ".npmrc"
+      - "**/.npmrc"
+      - "**/.pypirc"
+      - "**/.netrc"
+      - "**/credentials"
+      - "**/credentials.json"
+      - "**/*credentials*.json"
+      - "**/*.pem"
+      - "**/*.key"
+      - "**/*.p12"
+      - "**/*.pfx"
+      - "**/*.jks"
+      - "**/*.keystore"
+      - "**/*.kdbx"
+      - "**/id_rsa*"
+      - "**/id_ecdsa*"
+      - "**/id_ed25519*"
+
+# Flag-only. Each entry lists its changed paths in the verdict's `review` key for a human to read.
+# Symlinks and submodule pointers are always listed there too (built into the classifier).
+review:
+  workflows:
+    description: "GitHub Actions workflows and composite actions; they run with repository tokens in CI"
+    paths:
+      - ".github/workflows/**"
+      - ".github/actions/**"
+  dependency-locks:
+    description: "dependency lock and requirement files; one edit changes the code every install runs"
+    paths:
+      - "**/uv.lock"
+      - "**/pnpm-lock.yaml"
+      - "**/package-lock.json"
+      - "**/poetry.lock"
+      - "**/requirements*.txt"
+  credential-code:
+    description: "modules that read or write credentials; this is code, not a credential file, so it is not L4"
+    paths:
+      - "**/*credential*.py"
+  token-strings:
+    description: "a token-shaped string (AWS key id, GitHub or Slack token) on an added or removed line"
+    content:
+      - token-shape
