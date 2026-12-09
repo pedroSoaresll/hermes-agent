@@ -2310,7 +2310,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 # stay stuck on "is thinking..." (#24117).
                 return SendResult(success=True)
             thread_ts = self._resolve_thread_ts(reply_to, metadata)
-            last_result = await self._post_chunks(chat_id, team_id, content, formatted, thread_ts)
+            last_result = await self._post_long_output_as_canvas(chat_id, team_id, content, thread_ts)
+            if last_result is None:
+                last_result = await self._post_chunks(chat_id, team_id, content, formatted, thread_ts)
             # Clear Slack Assistant status as soon as the final message is posted.
             if thread_ts:
                 await self.stop_typing(chat_id, metadata=metadata)
@@ -2336,6 +2338,52 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return SendResult(
                 success=False, error=str(e), retryable=_retryable,
                 retry_after=self._retry_after_from_exc(e) if _retryable else None)
+
+    _CANVAS_THRESHOLD_DEFAULT = 6000
+
+    async def _post_long_output_as_canvas(
+        self, chat_id: str, team_id: str, content: str, thread_ts: Optional[str]
+    ) -> Optional[Any]:
+        """Slack agent-design guide ("task completion"): larger outputs belong in a canvas, with the
+        message carrying a short summary and a link. Opt-in via ``extra.canvas_long_output``; over
+        ``extra.canvas_threshold`` characters (default 6000). Returns the ``chat.postMessage``
+        response, or ``None`` on any failure so the caller falls back to the normal chunked post
+        and no content is ever lost."""
+        if not self._extra_flag("canvas_long_output"):
+            return None
+        try:
+            threshold = int(self.config.extra.get("canvas_threshold") or self._CANVAS_THRESHOLD_DEFAULT)
+        except (TypeError, ValueError):
+            threshold = self._CANVAS_THRESHOLD_DEFAULT
+        if not thread_ts or len(content) <= threshold:
+            return None
+        try:
+            client = self._get_client(chat_id, team_id=team_id)
+            first_line = next((ln.strip("# *").strip() for ln in content.splitlines() if ln.strip()), "")
+            title = (first_line or "Result")[:80]
+            created = await client.api_call(
+                "canvases.create",
+                json={"title": title, "document_content": {"type": "markdown", "markdown": content}})
+            canvas_id = (created or {}).get("canvas_id")
+            if not canvas_id:
+                return None
+            with contextlib.suppress(Exception):
+                await client.api_call(
+                    "canvases.access.set",
+                    json={"canvas_id": canvas_id, "access_level": "read", "channel_ids": [chat_id]})
+            link = ""
+            with contextlib.suppress(Exception):
+                info = await client.api_call("files.info", params={"file": canvas_id})
+                link = str(((info or {}).get("file") or {}).get("permalink") or "")
+            summary = self.format_message(content[:700].rsplit("\n", 1)[0] or content[:700])
+            note = f"<{link}|{title}>" if link else title
+            text = f"{summary}\n…\n:page_facing_up: Full result in a canvas: {note}"
+            return await client.chat_postMessage(
+                channel=chat_id, text=text, thread_ts=thread_ts, mrkdwn=True,
+                **_slack_unfurl_kwargs(self.config.extra))
+        except Exception as e:
+            logger.warning("[Slack] canvas for long output failed, posting normally: %s", e)
+            return None
 
     async def _post_chunks(
         self, chat_id: str, team_id: str, content: str, formatted: str, thread_ts: Optional[str]
