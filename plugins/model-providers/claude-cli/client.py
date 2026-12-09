@@ -99,7 +99,7 @@ class _ExecutionSlotsBusy(ClaudeCLIError):
 def _activity_callback():
     """Hermes' per-thread activity heartbeat, so a long run never looks idle to the gateway."""
     with contextlib.suppress(Exception):
-        from tools.environments.base import get_activity_callback
+        from terminal_backends.environment import get_activity_callback
 
         if callback := get_activity_callback():
             return callback

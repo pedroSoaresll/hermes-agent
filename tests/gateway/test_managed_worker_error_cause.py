@@ -27,7 +27,7 @@ def host(token):
     exc = WorkerPersistenceError(token)
     exc.host_condition = True  # only WorkerRPC sets it: the owner was too slow, nothing about the card failed
     return exc
-def boom(frame, channel):
+def boom(frame, channel, *rest):
     raise eval(sys.argv[1])
 m.execute = boom
 raise SystemExit(m.main())

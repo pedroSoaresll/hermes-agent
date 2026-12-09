@@ -15,7 +15,7 @@ import pytest
 import gateway.run as gateway_run
 from gateway import restart_when_idle
 from tests.gateway.restart_test_helpers import make_restart_runner
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 
 SESSION = "agent:main:telegram:dm:123456"
 

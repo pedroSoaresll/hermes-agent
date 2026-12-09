@@ -566,7 +566,7 @@ def test_without_a_bound_session_or_tools_the_call_stays_in_chat_mode(fake, monk
 
 def test_agent_mode_e2e_fake_claude(fake, tmp_path):
     from agent import executed_rows
-    from tools.environments.base import set_activity_callback
+    from terminal_backends.environment import set_activity_callback
 
     _configure()
     fake.script([_stream_turn(tmp_path)])
