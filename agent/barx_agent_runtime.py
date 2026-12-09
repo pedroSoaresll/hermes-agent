@@ -158,7 +158,7 @@ class _Projector:
 
     def _tool_started(self, block: dict[str, Any]) -> None:
         raw = str(block.get("name") or "tool")
-        # Claude Code's own names reach every callback (card titles key on them); TodoWrite alone becomes the
+        # Claude Code's own names reach every callback (a title mapper, e.g. gateway card titles, can key on them); TodoWrite alone becomes the
         # Hermes todo tool, so that it feeds the plan.
         name, args = "todo_list" if raw == "TodoWrite" else raw, block.get("input") or {}
         call_id = str(block.get("id") or "")
