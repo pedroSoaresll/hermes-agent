@@ -6,7 +6,8 @@ stream-json back into the live callbacks (typing, tool progress), stores the rep
 The agent home owns tools, permissions, model (Haiku on GenPlat), halt and concurrency
 (barx-infra ``terraform/environments/hostinger/agent-home``). One conversation key keeps one Claude Code session,
 resumed on every later message; a Slack message naming a watched Jira card (``JIRA_ROUTE_PROJECTS``) uses that card's
-key, ``jira:<KEY>``, so it continues the card's session. No fallback: a failed run is reported, never retried on
+key, ``jira:<KEY>``, so it continues the card's session. Only the sender's own message is read for the key,
+not the thread backfill. No fallback: a failed run is reported, never retried on
 another model.
 Routing is off unless JIRA_ROUTE_PROJECTS is set. Do not enable it before two blockers are fixed: the Jira
 Stop hook forces a card comment and a REVIEW/DONE/BLOCKED prefix on a routed turn, and a second turn on the same
