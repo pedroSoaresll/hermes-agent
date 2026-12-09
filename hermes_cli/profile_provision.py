@@ -251,8 +251,20 @@ def provision_profile(request: ProfileCreateRequest) -> ProvisionResult:
             path, quiet=request.quiet, problems=problems))
         if request.quiet:  # nothing printed them: the caller (a gateway's client) shows them
             result.warnings.extend(line.strip().removeprefix("⚠ ") for line in problems if line.strip())
-        from hermes_cli.default_plugins import spawn_install
-        step("default plugins", lambda: spawn_install(path))  # detached: a create never waits on git
+        from hermes_cli import default_plugins
+
+        def _ensure_profile_defaults() -> None:
+            timeout = default_plugins.PROFILE_CREATE_ENSURE_TIMEOUT
+            code, payload = default_plugins.ensure_defaults(homes=[path], timeout=timeout, say=logger.info)
+            if code == default_plugins.ENSURE_EXIT_TIMEOUT:
+                result.warnings.append(
+                    f"default plugins: timed out after {int(timeout)}s; continuing in background")
+            elif code == default_plugins.ENSURE_EXIT_OWED:
+                owed = ", ".join(str(x) for x in payload.get("owed") or ())
+                result.warnings.append(
+                    f"default plugins: could not install ({owed or 'unknown'}); will retry on next start")
+
+        step("default plugins", _ensure_profile_defaults)
     if request.alias:
         result.alias_path, result.alias_collision = step(
             "alias wrapper", lambda: write_alias(request.name), default=(None, None))
@@ -446,10 +458,11 @@ def _mirror_voice_sections(path: Path) -> bool:
     if not sections:
         return False
     with profile_config_scope(path), CONFIG_MUTATION_LOCK:
-        profile_raw = read_user_config_raw() or {}
+        profile_raw = read_user_config_raw()
         missing = {k: v for k, v in sections.items() if k not in profile_raw}
         if missing:
-            save_config({**profile_raw, **missing})
+            profile_raw.update(missing)
+            save_config(profile_raw)
     return bool(missing)
 
 
@@ -463,7 +476,7 @@ def inherit_launch_model(path: Path) -> bool:
     from tui_gateway.launch_profile_policy import profile_config_scope
     with CONFIG_MUTATION_LOCK:
         with profile_config_scope(path):
-            cfg = _normalize_root_model_keys(read_user_config_raw() or {})
+            cfg = _normalize_root_model_keys(read_user_config_raw())
         dst_model = cfg.get("model") or {}
         if dst_model.get("provider") and dst_model.get("default"):
             return False
@@ -534,7 +547,7 @@ def mirror_launch_credentials(path: Path, mirrored: dict[str, Any], *, share_aut
             # Single-use OAuth grants stay in the root store; the profile reads them via the pool fallback.
             def _strip_grants():
                 from hermes_cli.auth import strip_cloned_single_use_oauth_grants
-                stripped = strip_cloned_single_use_oauth_grants(path)
+                stripped = strip_cloned_single_use_oauth_grants(path, source_profile_dir=auth_home)
                 return tuple(sorted({*stripped["pool"], *stripped["providers"]}))
             kept_root = _try("OAuth grant strip", _strip_grants, ()) or ()
     mirrored["voice"] = _try("voice sections", lambda: _mirror_voice_sections(path), False)
