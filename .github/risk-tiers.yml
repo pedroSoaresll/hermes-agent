@@ -13,12 +13,29 @@
 # Holds. A review class matches by path (case-insensitively) or by a content rule. With holds_merge
 # true (the default) a match sets merge_permitted to false. The tier is still reported as above.
 # So does an added line longer than 4096 bytes. A hold is not lifted by the size:exempt label: a
-# human merges that PR. Symlinks and submodule pointers are listed in the verdict's `review` key
-# only; they do not hold.
+# human merges that PR. Any symlink, any submodule pointer (gitlink), and any path under a symlink or
+# submodule parent directory in the head tree also holds.
+#
+# Default-deny (owner ruling, 2026-12-09). A PR merges without a person only when EVERY changed path
+# matches allow_paths and none matches allow_except, and nothing else holds. Every other path is held.
 version: 1
 repo: hermes-agent
 size_budget: 800
 size_budget_bytes: 131072
+
+# Allowlist. Keep it short: a path merges without a person only if it matches allow_paths and no
+# allow_except glob. An empty or missing allow_paths holds every PR. Exclusions: .github/ (workflows
+# and actions run in CI), skills/ (loaded as agent instructions), and any name with credential or
+# secret in it (a credential-code hit must not ride the allowlist). Matching is case-insensitive.
+allow_paths:
+  - "docs/**"
+  - "**/*.md"
+  - "tests/**/test_*.py"
+allow_except:
+  - "**/.github/**"
+  - "**/skills/**"
+  - "**/*credential*"
+  - "**/*secret*"
 
 # L4 classes. None sets merge_permitted, so an agent never merges a PR that touches one.
 #
@@ -82,8 +99,21 @@ classes:
       - "**/*.keystore"
       - "**/*.kdbx"
       - "**/id_rsa*"
+      - "**/id_dsa*"
       - "**/id_ecdsa*"
       - "**/id_ed25519*"
+      - "**/.git-credentials"
+      - "**/kubeconfig"
+      - "**/kubeconfig.*"
+      - "**/.kube/config"
+      - "**/.docker/config.json"
+      - "**/.htpasswd"
+      - "**/service-account.json"
+      - "**/terraform.tfstate*"
+      - "**/*.tfvars"
+      - "**/*.tfvars.json"
+      - "**/.pgpass"
+      - "**/secrets/**"
 
 # Review classes. Each entry lists its changed paths in the verdict's `review` key. holds_merge (the
 # default) also sets merge_permitted to false when a path or content rule matches; see the header.

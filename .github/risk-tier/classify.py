@@ -35,15 +35,27 @@ added it.
 Holds. A review class with ``holds_merge`` (the default) sets ``merge_permitted`` to false when one
 of its paths or content rules matches, at any size and whatever the label. So does an added line
 longer than LONG_LINE_BYTES. The tier is still reported, and each held item is listed in
-``reasons``. Symlinks and submodule pointers are listed in ``review`` only: they do not hold.
+``reasons``. Round 3: any symlink, any submodule pointer (gitlink, mode 160000), and any changed
+path with a symlink or submodule as a parent directory in the head tree, also holds.
 
-``merge_permitted`` says whether the tier lets an agent merge. T1: yes. T2: only when size_exempt.
-L4: only when every matched class sets ``merge_permitted: true`` (none does in this config) and the
-size is within budget or size_exempt. A held PR is never permitted.
+Default-deny (owner ruling, 2026-12-09). ``merge_permitted`` is true only when EVERY changed path
+matches ``allow_paths`` and none matches ``allow_except``, and no other hold applies. Each other
+path is listed in ``reasons`` as ``default-deny: PATH`` and in the ``off_allowlist`` key. A config
+with no ``allow_paths`` holds every PR.
+
+Content rules read the joined added text of each file (and the joined removed text) with whitespace
+removed, and match PEM headers in any case. A token or header split across lines, padded with
+spaces, or in lower case still matches. Limit: a deliberately obfuscated secret (encoded, or split by
+other characters) can still evade a pattern scan. The default-deny allowlist is the real control.
+
+``merge_permitted`` says whether the tier lets an agent merge. T1: only when the allowlist passes and
+nothing holds. T2: only when size_exempt, the allowlist passes and nothing holds. L4: only when every
+matched class sets ``merge_permitted: true`` (none does in this config), the size is within budget or
+size_exempt, and the allowlist passes and nothing holds. A held PR is never permitted.
 
 ``review`` is informational. It lists every changed path and content hit of a review class, and
-every symlink and submodule pointer. The gate reads ``merge_permitted``, so a held review item
-blocks the merge; a review item that does not hold is listed for a human and does not.
+every symlink, submodule pointer and symlink parent. The gate reads ``merge_permitted``, so a held
+item blocks the merge; a review item that does not hold is listed for a human and does not.
 """
 
 from __future__ import annotations
@@ -78,17 +90,24 @@ CONFIG_KEYS = frozenset(
         "generated",
         "classes",
         "review",
+        "allow_paths",
+        "allow_except",
     }
 )
 CLASS_KEYS = frozenset({"description", "paths", "content", "merge_permitted"})
 REVIEW_KEYS = CLASS_KEYS | {"holds_merge"}
 _KEY_LINE = re.compile(r"([A-Za-z_][\w-]*):(?:\s+(.*))?")
-_PEM_HEADER = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
-# AWS key ids carry no word-boundary test: a key glued to other text is still a key.
+# Matched on squashed text (whitespace removed, see _squash), so a header split across lines or padded
+# with spaces still matches. The header is matched in any case.
+_PEM_HEADER = re.compile(r"-----BEGIN[A-Z0-9]*PRIVATEKEY(?:BLOCK)?-----", re.IGNORECASE)
+# Also matched on squashed text. AWS key ids carry no word-boundary test: a key glued to other text is
+# still a key. The GitHub fine-grained (github_pat_) and Anthropic (sk-ant-) shapes carry none either.
 _TOKEN_SHAPE = re.compile(
     r"(?:AKIA|ASIA)[0-9A-Z]{16}"
     r"|\bgh[pousr]_[A-Za-z0-9]{36,}"
     r"|\bxox[abposr]-[A-Za-z0-9-]{10,}"
+    r"|github_pat_[A-Za-z0-9_]{22,}"
+    r"|sk-ant-[A-Za-z0-9_-]{20,}"
 )
 # The escapes git uses when it C-quotes a path in a patch header.
 _C_ESCAPES = {
@@ -108,19 +127,24 @@ class ClassifierError(Exception):
     """A config or input the classifier will not guess about. The gate reads the exit as a refusal."""
 
 
-def _line_has_private_key(text: str) -> bool:
-    """True when a PEM private-key header appears anywhere in the line (key material, not prose)."""
-    return _PEM_HEADER.search(text) is not None
+def _squash(text: str) -> str:
+    """Remove every whitespace character, so a token or a PEM header split across lines still matches."""
+    return re.sub(r"\s+", "", text)
 
 
-def _line_has_token_shape(text: str) -> bool:
-    """True when the line holds a token-shaped string: an AWS key id, a GitHub or a Slack token."""
-    return _TOKEN_SHAPE.search(text) is not None
+def _text_has_private_key(squashed: str) -> bool:
+    """True when a PEM private-key header appears in the squashed added text (key material, not prose)."""
+    return _PEM_HEADER.search(squashed) is not None
+
+
+def _text_has_token_shape(squashed: str) -> bool:
+    """True when the squashed text holds a token-shaped string: AWS, GitHub, Slack, GitHub PAT or Anthropic."""
+    return _TOKEN_SHAPE.search(squashed) is not None
 
 
 CONTENT_RULES: dict[str, Callable[[str], bool]] = {
-    "private-key": _line_has_private_key,
-    "token-shape": _line_has_token_shape,
+    "private-key": _text_has_private_key,
+    "token-shape": _text_has_token_shape,
 }
 
 
@@ -171,11 +195,18 @@ class Config:
     generated: tuple[re.Pattern[str], ...]
     classes: Mapping[str, ClassSpec]
     review: Mapping[str, ClassSpec]
+    # The default-deny allowlist. A path merges without a person only if it matches allow_paths and not allow_except.
+    allow_paths: tuple[re.Pattern[str], ...] = ()
+    allow_except: tuple[re.Pattern[str], ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
 class FileChange:
-    """One changed path of base...head, with its line and byte counts."""
+    """One changed path of base...head, with its line and byte counts.
+
+    ``parent_symlink`` is true when a parent directory of the path is a symlink or submodule in the
+    head tree, so the path would be written through that link.
+    """
 
     path: str
     added: int
@@ -185,6 +216,7 @@ class FileChange:
     added_bytes: int = 0
     deleted_bytes: int = 0
     longest_added: int = 0
+    parent_symlink: bool = False
 
 
 class PatchScan(NamedTuple):
@@ -373,6 +405,15 @@ def parse_config(text: str) -> Config:
         ),
         classes=classes,
         review=review,
+        allow_paths=_globs(top, "allow_paths"),
+        allow_except=_globs(top, "allow_except"),
+    )
+
+
+def _globs(top: Mapping[str, object], key: str) -> tuple[re.Pattern[str], ...]:
+    """Compile a list of globs from the config. Matching is case-insensitive, as for the class paths."""
+    return tuple(
+        glob_regex(glob, ignore_case=True) for glob in _str_list(top.get(key), key)
     )
 
 
@@ -528,11 +569,16 @@ def scan_patch(text: str) -> PatchScan:
 
     Header lines are read only before a hunk starts. Inside a hunk every line is content, so an added
     line that reads ``+++ b/x`` cannot change the path.
+
+    Content rules run once per file and side, on the added (and on the removed) lines joined in order
+    with whitespace removed. A token or header split across two lines therefore still matches.
     """
     hits: dict[str, set[str]] = {}
     counts: dict[str, list[int]] = {}
     # Per path: added bytes, deleted bytes, and the longest added line in bytes.
     sizes: dict[str, list[int]] = {}
+    # Per path and side: the bodies of its lines, in patch order, for the joined content scan.
+    texts: dict[str, tuple[list[str], list[str]]] = {}
     path = "?"
     in_hunk = False
     for line in text.split("\n"):
@@ -558,15 +604,36 @@ def scan_patch(text: str) -> PatchScan:
         row[side] += length
         if sign == "+":
             row[2] = max(row[2], length)
-        for rule, check in CONTENT_RULES.items():
-            if check(body):
-                hits.setdefault(rule, set()).add(path)
+        texts.setdefault(path, ([], []))[side].append(body)
+    for changed, sides in texts.items():
+        for side_bodies in sides:
+            squashed = _squash("".join(side_bodies))
+            for rule, check in CONTENT_RULES.items():
+                if check(squashed):
+                    hits.setdefault(rule, set()).add(changed)
     return PatchScan(
         hits=hits,
         counts={path_: (a, d) for path_, (a, d) in counts.items()},
         byte_counts={path_: (row[0], row[1]) for path_, row in sizes.items()},
         longest_added={path_: row[2] for path_, row in sizes.items()},
     )
+
+
+def _link_paths(repo: pathlib.Path, ref: str) -> frozenset[str]:
+    """The symlink and submodule paths of ``ref``'s tree, lower-cased so the parent test ignores case."""
+    links: set[str] = set()
+    for record in _git(repo, "ls-tree", "-r", "-z", "--full-tree", ref).split(b"\0"):
+        meta, _, path = record.partition(b"\t")
+        mode = meta.split(b" ", 1)[0]
+        if path and mode in (SYMLINK_MODE, SUBMODULE_MODE):
+            links.add(path.decode("utf-8", "surrogateescape").lower())
+    return frozenset(links)
+
+
+def _under_link(path: str, links: frozenset[str]) -> bool:
+    """True when a parent directory of ``path`` is one of ``links``, so the path resolves through it."""
+    parts = path.lower().split("/")
+    return any("/".join(parts[:depth]) in links for depth in range(1, len(parts)))
 
 
 def read_changes(
@@ -601,6 +668,7 @@ def read_changes(
     )
     scan = scan_patch(patch.decode("utf-8", "surrogateescape"))
     settled = reconcile_counts(rows, scan.counts)
+    links = _link_paths(repo, head)
     files: list[FileChange] = []
     for path, (added, deleted) in sorted(settled.items()):
         symlink, submodule = flags[path]
@@ -615,6 +683,7 @@ def read_changes(
                 added_bytes,
                 deleted_bytes,
                 scan.longest_added.get(path, 0),
+                parent_symlink=_under_link(path, links),
             )
         )
     return files, scan.hits
@@ -633,6 +702,13 @@ def _class_hits(
             f"{spec.name}: {rule} in {path}" for path in sorted(content.get(rule, ()))
         ]
     return list(dict.fromkeys(hits))
+
+
+def _allowlisted(config: Config, path: str) -> bool:
+    """True when ``path`` matches the default-deny allowlist and no exclusion."""
+    if any(pattern.fullmatch(path) for pattern in config.allow_except):
+        return False
+    return any(pattern.fullmatch(path) for pattern in config.allow_paths)
 
 
 def classify(
@@ -672,8 +748,20 @@ def classify(
     for change in files:
         if change.symlink:
             review.append(f"symlink: path {change.path}")
+            held.append(f"symlink: path {change.path}")
         if change.submodule:
             review.append(f"submodule: path {change.path}")
+            held.append(f"submodule: path {change.path}")
+        if change.parent_symlink:
+            review.append(f"symlink parent: path {change.path}")
+            held.append(f"symlink parent: path {change.path}")
+    # Default-deny: every changed path must be on the allowlist, or the PR is held at any tier.
+    off_allowlist = [
+        change.path for change in files if not _allowlisted(config, change.path)
+    ]
+    held.extend(
+        f"default-deny: {path} is not on the allowlist" for path in off_allowlist
+    )
     # A long added line raises the tier to T2 and holds the merge; a review hit only holds it.
     long_lines = [
         f"long line: {change.path} has an added line of "
@@ -736,6 +824,7 @@ def classify(
         else None,
         "merge_permitted": permitted,
         "review": list(dict.fromkeys(review)),
+        "off_allowlist": off_allowlist,
     }
 
 

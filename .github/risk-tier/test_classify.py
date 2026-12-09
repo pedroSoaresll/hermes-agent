@@ -49,6 +49,8 @@ version: 1
 size_budget: 10
 generated:
   - "**/*.snap"
+allow_paths:
+  - "db/**"
 classes:
   secrets:
     paths:
@@ -282,17 +284,21 @@ class ClassifyTests(unittest.TestCase):
             [_fc("plugins/config_backends/remote/credentials.py", 20, 3)]
         )
         self.assertEqual(verdict["tier"], "T1")
-        self.assertTrue(verdict["merge_permitted"])
+        # Round 3 changed this expectation: the module does not hold by its own class (review, not L4),
+        # but it is off the default-deny allowlist, so the PR is held.
+        self.assertIs(verdict["merge_permitted"], False)
         self.assertEqual(verdict["classes"], [])
         self.assertIn(
             "credential-code: path plugins/config_backends/remote/credentials.py",
             verdict["review"],
         )
 
-    def test_plain_source_change_is_t1_and_permitted(self) -> None:
+    def test_plain_source_change_is_t1_and_held_by_default_deny(self) -> None:
+        # Round 3 changed this expectation: source is off the allowlist, so it is held (was permitted).
         verdict = _verdict([_fc("agent/loop.py", 3, 1)])
         self.assertEqual(verdict["tier"], "T1")
-        self.assertTrue(verdict["merge_permitted"])
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertEqual(verdict["off_allowlist"], ["agent/loop.py"])
         self.assertEqual(verdict["review"], [])
         self.assertEqual(verdict["size_lines"], 4)
         self.assertEqual(verdict["label"], "risk:T1")
@@ -315,7 +321,9 @@ class ClassifyTests(unittest.TestCase):
         self.assertFalse(verdict["size_exempt"])
 
     def test_size_exempt_needs_the_label_and_the_body_line(self) -> None:
-        files = [_fc("agent/big.py", 900, 0)]
+        # Round 3: the path is under docs/ (allowlisted). agent/big.py with the pair is held; see
+        # DefaultDenyTests.test_size_exempt_does_not_lift_a_default_deny_hold.
+        files = [_fc("docs/big.md", 900, 0)]
         self.assertFalse(_verdict(files, labels=[])["merge_permitted"])
         self.assertFalse(
             _verdict(files, labels=["size:exempt"], body="")["merge_permitted"]
@@ -337,7 +345,8 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(verdict["size_lines"], 3)
         self.assertEqual(verdict["tier"], "T1")
 
-    def test_symlink_and_submodule_are_review_only(self) -> None:
+    def test_symlink_and_submodule_are_listed_and_hold(self) -> None:
+        # Round 3 changed this expectation: symlinks and submodule pointers hold (were review only).
         verdict = _verdict(
             [
                 _fc("alias.md", 1, 0, symlink=True),
@@ -345,7 +354,7 @@ class ClassifyTests(unittest.TestCase):
             ]
         )
         self.assertEqual(verdict["tier"], "T1")
-        self.assertTrue(verdict["merge_permitted"])
+        self.assertIs(verdict["merge_permitted"], False)
         self.assertIn("symlink: path alias.md", verdict["review"])
         self.assertIn("submodule: path vendor/lib", verdict["review"])
 
@@ -521,8 +530,8 @@ def _git(repo: pathlib.Path, *args: str) -> str:
     ).stdout.strip()
 
 
-class ClassifierCliTests(unittest.TestCase):
-    """End to end: a real git repository, the real risk-tiers.yml, and the CLI the gate runs."""
+class RepoCaseMixin:
+    """A real git repository with the real risk-tiers.yml, and a helper that runs the CLI the gate runs."""
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -560,6 +569,10 @@ class ClassifierCliTests(unittest.TestCase):
             cmd, capture_output=True, text=True, check=False, timeout=120
         )
 
+
+class ClassifierCliTests(RepoCaseMixin, unittest.TestCase):
+    """End to end: a real git repository, the real risk-tiers.yml, and the CLI the gate runs."""
+
     def test_env_file_is_l4_through_the_cli(self) -> None:
         (self.repo / ".env").write_text("API_TOKEN=placeholder\n", encoding="utf-8")
         proc = self._run(self._commit("add env"))
@@ -578,12 +591,16 @@ class ClassifierCliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         verdict = json.loads(proc.stdout)
         self.assertEqual(verdict["tier"], "T1")
-        self.assertIs(verdict["merge_permitted"], True)
+        # Round 3 changed this expectation: src/ is off the default-deny allowlist (was permitted).
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertEqual(verdict["off_allowlist"], ["src/app.py"])
         self.assertEqual(verdict["review"], [])
         self.assertTrue(GATE_FIELDS <= set(verdict))
 
     def test_large_change_is_t2_until_the_exempt_pair_is_present(self) -> None:
-        (self.repo / "big.txt").write_text("line\n" * 900, encoding="utf-8")
+        # Round 3: moved under docs/ so the size exemption is tested on an allowlisted path.
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "big.md").write_text("line\n" * 900, encoding="utf-8")
         head = self._commit("big change")
         blocked = json.loads(self._run(head).stdout)
         self.assertEqual(blocked["tier"], "T2")
@@ -684,7 +701,11 @@ class ClassifierCliTests(unittest.TestCase):
 
     def test_byte_heavy_change_is_t2_until_the_exempt_pair(self) -> None:
         # 200 lines of 1000 bytes: under the 800-line budget, over the byte budget.
-        (self.repo / "rows.txt").write_text(("y" * 999 + "\n") * 200, encoding="utf-8")
+        # Round 3: moved under docs/ so the size exemption is tested on an allowlisted path.
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "rows.md").write_text(
+            ("y" * 999 + "\n") * 200, encoding="utf-8"
+        )
         head = self._commit("wide rows")
         blocked = json.loads(self._run(head).stdout)
         self.assertEqual(blocked["tier"], "T2")
@@ -719,6 +740,309 @@ class ClassifierCliTests(unittest.TestCase):
                 verdict = json.loads(proc.stdout)
                 self.assertEqual(verdict["tier"], "T1")
                 self.assertEqual(verdict["size_lines"], 2)
+
+
+# ---- Round 3 (review of 758d84f). Each finding has a red test, which failed on 758d84f, and a green one.
+
+
+def _added_patch(path: str, *lines: str) -> str:
+    body = "".join(f"+{line}\n" for line in lines)
+    return (
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+        f"@@ -0,0 +1,{len(lines)} @@\n" + body
+    )
+
+
+# Round-3 finding 2: credential names belong to the secrets class, in any case.
+SECRET_NAME_CASES = (
+    ".git-credentials",
+    "home/.GIT-CREDENTIALS",
+    "kubeconfig",
+    "deploy/KubeConfig",
+    "kubeconfig.yaml",
+    ".kube/config",
+    "infra/.KUBE/CONFIG",
+    ".docker/config.json",
+    "ci/.htpasswd",
+    "service-account.json",
+    "gcp/SERVICE-ACCOUNT.JSON",
+    "terraform.tfstate",
+    "infra/terraform.tfstate.backup",
+    "prod.tfvars",
+    "envs/PROD.TFVARS",
+    "id_dsa",
+    "keys/ID_DSA.pub",
+    "id_ecdsa",
+    "id_ed25519",
+    ".netrc",
+    ".pgpass",
+    "home/.PGPASS",
+    "secrets/app.yaml",
+    "config/Secrets/db.txt",
+    "a/secrets/b/c.json",
+)
+
+# Round-3 finding 5: build and dependency manifests are not allowlisted, so they are held.
+BUILD_MANIFESTS = (
+    "pyproject.toml",
+    "package.json",
+    "Dockerfile",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "services/api/Dockerfile",
+)
+
+
+def _secret_name_check(path: str):
+    def check(self: unittest.TestCase) -> None:
+        verdict = _verdict([_fc(path, 1, 0)])
+        self.assertEqual(verdict["tier"], "L4", path)
+        self.assertEqual(verdict["classes"], ["secrets"], path)
+        self.assertIs(verdict["merge_permitted"], False, path)
+
+    return check
+
+
+def _manifest_check(path: str):
+    def check(self: unittest.TestCase) -> None:
+        verdict = _verdict([_fc(path, 3, 1)])
+        self.assertIs(verdict["merge_permitted"], False, path)
+        self.assertIn(
+            f"merge held: default-deny: {path} is not on the allowlist",
+            verdict["reasons"],
+        )
+
+    return check
+
+
+class CredentialNameTests(unittest.TestCase):
+    """One test per credential name (generated below, one method per entry of SECRET_NAME_CASES)."""
+
+
+class ManifestHoldTests(unittest.TestCase):
+    """One test per build or dependency manifest (generated below)."""
+
+
+for _index, _path in enumerate(SECRET_NAME_CASES):
+    setattr(
+        CredentialNameTests, f"test_secret_name_{_index:02d}", _secret_name_check(_path)
+    )
+for _index, _path in enumerate(BUILD_MANIFESTS):
+    setattr(ManifestHoldTests, f"test_manifest_{_index:02d}", _manifest_check(_path))
+
+
+class SymlinkAndSubmoduleHoldTests(unittest.TestCase):
+    """Round-3 findings 1 and 6: a symlink, a gitlink or a path under a symlinked directory holds."""
+
+    def test_symlink_in_diff_holds_the_merge(self) -> None:
+        verdict = _verdict([_fc("docs/alias.md", 1, 0, symlink=True)])
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertIn("merge held: symlink: path docs/alias.md", verdict["reasons"])
+
+    def test_directory_symlink_over_workflows_holds_the_merge(self) -> None:
+        # The CLI version of this check is in RoundThreeCliTests; this one is classify-level.
+        verdict = _verdict(
+            [
+                _fc(".github/workflows", 1, 0, symlink=True),
+                _fc("evil/ci.yml", 4, 0),
+            ]
+        )
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertIn("merge held: symlink: path .github/workflows", verdict["reasons"])
+
+    def test_path_under_a_symlinked_directory_of_the_head_tree_holds(self) -> None:
+        # docs/link is a symlink in the head tree, so docs/link/x.md resolves through it.
+        answers = {
+            "--numstat": b"1\t0\tdocs/link/x.md\x00",
+            "--raw": b":000000 100644 0000000 1111111 A\x00docs/link/x.md\x00",
+            "-U0": (
+                b"diff --git a/docs/link/x.md b/docs/link/x.md\n--- /dev/null\n"
+                b"+++ b/docs/link/x.md\n@@ -0,0 +1 @@\n+hi\n"
+            ),
+            "ls-tree": b"120000 blob 2222222\tdocs/link\x00",
+        }
+
+        def fake_git(repo, *args):
+            for key in ("ls-tree", "--numstat", "--raw", "-U0"):
+                if key in args:
+                    return answers[key]
+            raise AssertionError(f"unexpected git call: {args}")
+
+        original = classify._git
+        classify._git = fake_git
+        try:
+            files, content = classify.read_changes(ROOT, "a" * 40, "b" * 40)
+        finally:
+            classify._git = original
+        self.assertEqual([change.path for change in files], ["docs/link/x.md"])
+        self.assertTrue(files[0].parent_symlink)
+        verdict = classify.classify(
+            classify.parse_config(REAL_CONFIG_TEXT), files, content, [], ""
+        )
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertIn("symlink parent: path docs/link/x.md", verdict["review"])
+
+
+class RoundThreeCliTests(RepoCaseMixin, unittest.TestCase):
+    """End to end on a real repository, through the CLI the gate runs."""
+
+    def test_docs_only_pr_merges_through_the_cli(self) -> None:
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "guide.md").write_text("one\ntwo\n", encoding="utf-8")
+        proc = self._run(self._commit("docs only"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        verdict = json.loads(proc.stdout)
+        self.assertEqual(verdict["tier"], "T1")
+        self.assertIs(verdict["merge_permitted"], True)
+
+    def test_directory_symlink_over_workflows_holds_the_merge(self) -> None:
+        (self.repo / "evil").mkdir()
+        (self.repo / "evil" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+        os.symlink("../evil", self.repo / ".github" / "workflows")
+        proc = self._run(self._commit("symlink the workflows directory"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        verdict = json.loads(proc.stdout)
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertIn("symlink: path .github/workflows", verdict["review"])
+        self.assertIn("merge held: symlink: path .github/workflows", verdict["reasons"])
+
+    def test_gitlink_change_holds_the_merge(self) -> None:
+        _git(
+            self.repo,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{'1' * 40},vendor/lib",
+        )
+        _git(self.repo, "commit", "-q", "-m", "pin submodule")
+        head = _git(self.repo, "rev-parse", "HEAD")
+        proc = self._run(head)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        verdict = json.loads(proc.stdout)
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertIn("submodule: path vendor/lib", verdict["review"])
+
+
+class TokenShapeTests(unittest.TestCase):
+    """Round-3 finding 3: fine-grained GitHub tokens and Anthropic keys are token shapes."""
+
+    def test_github_fine_grained_token_is_token_shape(self) -> None:
+        token = "github_pat_" + "A" * 22 + "_" + "B" * 59
+        patch = _added_patch("cfg.py", f'TOKEN = "{token}"')
+        self.assertEqual(_hits(patch), {"token-shape": {"cfg.py"}})
+        verdict = _verdict([_fc("cfg.py", 1, 0)], content=_hits(patch))
+        self.assertIs(verdict["merge_permitted"], False)
+
+    def test_anthropic_key_is_token_shape(self) -> None:
+        key = "sk-ant-" + "api03-" + "C" * 40
+        patch = _added_patch("cfg.py", f'KEY = "{key}"')
+        self.assertEqual(_hits(patch), {"token-shape": {"cfg.py"}})
+        verdict = _verdict([_fc("cfg.py", 1, 0)], content=_hits(patch))
+        self.assertIs(verdict["merge_permitted"], False)
+
+
+class SplitAndCaseScanTests(unittest.TestCase):
+    """Round-3 finding 4: the scan reads the joined added text of a file, whitespace removed, PEM in any case."""
+
+    def test_pem_header_split_across_two_added_lines_hits(self) -> None:
+        patch = _added_patch("k.txt", "-----BEGIN OPENSSH", "PRIVATE KEY-----")
+        self.assertEqual(_hits(patch), {"private-key": {"k.txt"}})
+
+    def test_pem_header_with_a_double_space_hits(self) -> None:
+        # Built at runtime, as PEM_HEADER is, so that this file holds no literal key header.
+        patch = _added_patch("k.txt", "-----BEGIN" + "  OPENSSH PRIVATE KEY-----")
+        self.assertEqual(_hits(patch), {"private-key": {"k.txt"}})
+
+    def test_lowercase_pem_header_hits(self) -> None:
+        patch = _added_patch("k.txt", "-----begin " + "openssh private key-----")
+        self.assertEqual(_hits(patch), {"private-key": {"k.txt"}})
+
+    def test_github_token_split_across_two_added_lines_hits(self) -> None:
+        patch = _added_patch("t.txt", "TOKEN = 'ghp_" + "a" * 18, "a" * 18 + "'")
+        self.assertEqual(_hits(patch), {"token-shape": {"t.txt"}})
+
+    def test_aws_key_id_split_across_two_added_lines_hits(self) -> None:
+        patch = _added_patch("t.txt", "KEY = 'AKIA" + "Q" * 8, "Q" * 8 + "'")
+        self.assertEqual(_hits(patch), {"token-shape": {"t.txt"}})
+
+
+class DefaultDenyTests(unittest.TestCase):
+    """Owner ruling 2026-12-09: default-deny on paths. Only the allowlist merges without a person."""
+
+    SOURCE_PATHS = (
+        "agent/loop.py",
+        "gateway/run.py",
+        "tools/shell.py",
+        "hermes_cli/main.py",
+        "plugins/x/plugin.py",
+    )
+    ALLOWED_PATHS = (
+        "docs/guide.md",
+        "README.md",
+        "docs/images/diagram.png",
+        "tests/test_session.py",
+        "tests/unit/test_router.py",
+    )
+    NOT_ALLOWED_PATHS = (
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        ".GITHUB/guide.md",
+        "docs/.github/notes.md",
+        "skills/x/SKILL.md",
+        "plugins/x/skills/y/SKILL.md",
+        "tests/conftest.py",
+        "tests/fixtures/data.json",
+        "tests/test_credentials.py",
+    )
+
+    def test_source_code_is_held_by_default_deny(self) -> None:
+        for path in self.SOURCE_PATHS:
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertEqual(verdict["tier"], "T1")
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertEqual(verdict["off_allowlist"], [path])
+
+    def test_docs_markdown_and_test_modules_merge_without_a_person(self) -> None:
+        for path in self.ALLOWED_PATHS:
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertEqual(verdict["tier"], "T1")
+                self.assertIs(verdict["merge_permitted"], True)
+
+    def test_paths_outside_the_allowlist_or_excluded_are_held(self) -> None:
+        for path in self.NOT_ALLOWED_PATHS:
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertIn(
+                    f"merge held: default-deny: {path} is not on the allowlist",
+                    verdict["reasons"],
+                )
+
+    def test_one_path_off_the_allowlist_holds_the_whole_pr(self) -> None:
+        verdict = _verdict([_fc("docs/a.md", 1, 0), _fc("agent/b.py", 1, 0)])
+        self.assertIs(verdict["merge_permitted"], False)
+        self.assertEqual(verdict["off_allowlist"], ["agent/b.py"])
+
+    def test_missing_allowlist_holds_every_path(self) -> None:
+        text = 'version: 1\nclasses:\n  a:\n    paths:\n      - ".env"\n'
+        verdict = _verdict([_fc("docs/guide.md", 1, 0)], config_text=text)
+        self.assertIs(verdict["merge_permitted"], False)
+
+    def test_allow_paths_must_be_a_list(self) -> None:
+        text = 'version: 1\nallow_paths: docs/**\nclasses:\n  a:\n    paths:\n      - ".env"\n'
+        with self.assertRaisesRegex(classify.ClassifierError, "must be a list"):
+            classify.parse_config(text)
+
+    def test_size_exempt_does_not_lift_a_default_deny_hold(self) -> None:
+        files = [_fc("agent/big.py", 900, 0)]
+        verdict = _verdict(files, labels=["size:exempt"], body=EXEMPT_BODY)
+        self.assertIs(verdict["merge_permitted"], False)
+
+    def test_size_exempt_docs_change_merges(self) -> None:
+        files = [_fc("docs/big.md", 900, 0)]
+        verdict = _verdict(files, labels=["size:exempt"], body=EXEMPT_BODY)
+        self.assertIs(verdict["merge_permitted"], True)
 
 
 if __name__ == "__main__":
