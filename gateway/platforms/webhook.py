@@ -73,8 +73,11 @@ _SIGNATURE_SCHEMES: dict[str, frozenset[str]] = {
     "github": frozenset({"github"}),
     "gitlab": frozenset({"gitlab", "standard"}),
     "linear": frozenset({"linear"}),
+    # Jira Cloud signs with ``X-Hub-Signature: sha256=<hex>`` (the header without the ``-256``). Pin-only:
+    # an unpinned route never accepts it, so existing routes keep their families.
+    "jira": frozenset({"jira"}),
 }
-_UNPINNED_SIGNATURE_FAMILIES = frozenset().union(*_SIGNATURE_SCHEMES.values())
+_UNPINNED_SIGNATURE_FAMILIES = frozenset().union(*_SIGNATURE_SCHEMES.values()) - {"jira"}
 _TEMPLATE_KEY_RE = re.compile(r"\{([a-zA-Z0-9_.]+)\}")
 _REPO_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 # Credentials `gh` reads; a routed profile's github_comment must use its own, never the process env's.
@@ -84,7 +87,8 @@ _GH_TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN")
 def _header_delivery_id(headers) -> str:
     """The provider's delivery id (GitHub, Svix, Standard Webhooks, generic), else a fresh one."""
     return headers.get("X-GitHub-Delivery", headers.get("svix-id", headers.get(
-        "webhook-id", headers.get("X-Request-ID", uuid.uuid4().hex))))
+        "webhook-id", headers.get("X-Atlassian-Webhook-Identifier", headers.get(
+            "X-Request-ID", uuid.uuid4().hex)))))
 
 
 @dataclass(frozen=True)
@@ -1023,7 +1027,8 @@ class WebhookAdapter(BasePlatformAdapter):
         # The first family present commits the request to that scheme. V2 ranks above V1 so a
         # captured mixed V1+V2 request with its timestamp stripped cannot downgrade to body-only V1.
         present = {"standard": any(svix), "linear": _header("linear-signature"),
-                   "github": headers.get("X-Hub-Signature-256", ""), "gitlab": headers.get("X-Gitlab-Token", ""),
+                   "github": headers.get("X-Hub-Signature-256", ""),
+                   "jira": headers.get("X-Hub-Signature", ""), "gitlab": headers.get("X-Gitlab-Token", ""),
                    "v2": headers.get("X-Webhook-Signature-V2", ""), "v1": headers.get("X-Webhook-Signature", "")}
         family = next((name for name, value in present.items() if value), None)
         route_name = request.match_info.get("route_name", "")
@@ -1052,6 +1057,8 @@ class WebhookAdapter(BasePlatformAdapter):
             return secrets_match(present["linear"], _hex_hmac(secret, body))
         if family == "github":
             return secrets_match(present["github"], "sha256=" + _hex_hmac(secret, body))
+        if family == "jira":
+            return secrets_match(present["jira"], "sha256=" + _hex_hmac(secret, body))
         if family == "gitlab":
             return secrets_match(present["gitlab"], secret)
         # Generic V2: hex HMAC-SHA256 of "<timestamp>.<body>", X-Webhook-Timestamp required. Presence of
