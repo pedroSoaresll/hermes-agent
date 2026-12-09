@@ -368,3 +368,28 @@ async def test_seal_during_a_rejected_call_keeps_the_retry_after():
     a._now[0] += 2.0
     await a.send_typing(CHAT, metadata=THREAD)
     assert a._app.client.agents_sessions_setStatus.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_waiting_on_the_user_suspends_then_resumes_processing():
+    """Slack agent-design guide: a clarify/approval prompt puts the session on ``suspended`` and
+    the keep-typing refresh must not flip it back until the user answers."""
+    a = _adapter()
+    await a.send_typing(CHAT, metadata=THREAD)
+    assert _sent(a) == ["processing"]
+    await a._suspend_status(CHAT, THREAD)
+    for _ in range(3):
+        a._now[0] += 2.0
+        await a.send_typing(CHAT, metadata=THREAD)
+    assert _sent(a) == ["processing", "suspended"]
+    a._resume_status(CHAT, THREAD["thread_id"])
+    a._now[0] += 2.0
+    await a.send_typing(CHAT, metadata=THREAD)
+    assert _sent(a) == ["processing", "suspended", "processing"]
+
+
+@pytest.mark.asyncio
+async def test_suspend_without_a_tracked_turn_sends_nothing():
+    a = _adapter()
+    await a._suspend_status(CHAT, THREAD)
+    assert _sent(a) == []

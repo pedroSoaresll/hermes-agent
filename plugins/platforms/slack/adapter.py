@@ -2,6 +2,7 @@
 """Slack platform adapter: slack-bolt Socket Mode (messages, slash commands, threads)."""
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import inspect
@@ -1030,6 +1031,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     _REACTING_MESSAGE_IDS_MAX = _TITLED_ASSISTANT_THREADS_MAX = 5000
     _CHANNEL_TEAM_MAX = 10000
     _PROCESSING_REFRESH_SECONDS = 3000.0  # re-send ``processing`` inside Slack's 1 h timeout
+    _SUSPEND_HOLD_SECONDS = 600.0  # suspended outlives a typed answer by at most this long
     _STATUS_RETRY_SECONDS = 30.0  # retry a rejected status call no sooner than this
     _STATUS_RETRY_MAX_SECONDS = 300.0  # ceiling for a server-supplied Retry-After
     _APPROVAL_RESOLVED_MAX = _CLARIFY_RESOLVED_MAX = _ACTIVE_STATUS_THREADS_MAX = 1000
@@ -5292,6 +5294,28 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         team_id = self._metadata_team_id(metadata) if team_scoped else None
         return await self._get_client(chat_id, team_id=team_id).chat_postMessage(**kwargs)
 
+    async def _suspend_status(self, chat_id: str, metadata: Optional[dict[str, Any]]) -> None:
+        """Slack agent-design guide: while the agent waits on the user (clarify, approval) the session
+        status is ``suspended``, not ``processing``. The keep-typing refresh is held off so it does not
+        flip the status back; ``_resume_status`` (or the hold expiring) returns it to ``processing``."""
+        if not metadata or not _sdk_supports_agent_sessions():
+            return
+        thread_ts = self._resolve_thread_ts(reply_to=metadata.get("message_id"), metadata=metadata)
+        if not thread_ts:
+            return
+        team_id = self._metadata_team_id(metadata) or self._channel_team.get(chat_id, "")
+        entry = self._active_status_threads.get(self._workspace_thread_key(team_id, chat_id, str(thread_ts)))
+        if not isinstance(entry, dict):
+            return  # no turn is tracked here: nothing to suspend
+        entry["next_due"] = self._status_clock() + self._SUSPEND_HOLD_SECONDS
+        await self._set_thread_status(chat_id, str(team_id or ""), str(thread_ts), "suspended", "suspend failed")
+
+    def _resume_status(self, channel_id: str, thread_ts: str) -> None:
+        """The user answered: let the next keep-typing tick send ``processing`` again."""
+        for key, entry in list(self._active_status_threads.items()):
+            if isinstance(entry, dict) and key[1] == str(channel_id) and key[2] == str(thread_ts):
+                entry["next_due"] = None
+
     async def _send_interactive_prompt(
         self, chat_id: str, metadata: Optional[dict[str, Any]],
         build: Callable[[], tuple[str, list]], label: str, *,
@@ -5314,6 +5338,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     key = self._workspace_message_marker(self._metadata_team_id(metadata), msg_ts)
                 resolved[key] = False
                 self._trim_oldest_dict_entries(resolved, resolved_max)
+            with contextlib.suppress(Exception):
+                await self._suspend_status(chat_id, metadata)
             return SendResult(success=True, message_id=msg_ts, raw_response=result)
         except Exception as e:
             logger.error("[Slack] %s failed: %s", label, e, exc_info=True)
@@ -6014,6 +6040,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return
         if self._approval_resolved.pop(approval_key, True):  # double-click guard (atomic pop)
             return
+        self._resume_status(channel_id, str(message.get("thread_ts") or ""))
         request_id = self._approval_request_ids.pop(approval_key, None)
         # Resolve FIRST (unblocks the agent); render after so a click past the
         # timeout (count == 0) shows "expired", not "approved".
@@ -6072,6 +6099,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Double-click guard — atomic pop (mirrors approval).
         if self._clarify_resolved.pop(msg_ts, True):
             return
+        if not value.endswith("|other"):
+            self._resume_status(channel_id, str(message.get("thread_ts") or ""))
         original_text = self._section_text(message, limit=None)
         from tools import clarify_gateway as _clarify_mod
         # "Other" → text-capture mode: mark_awaiting_text flips the entry and the
