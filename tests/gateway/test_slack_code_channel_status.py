@@ -2,6 +2,8 @@
 channel, including a Jira poller run (docs.slack.dev agents.sessions.setStatus, agent_session_stopped)."""
 
 import asyncio
+import fcntl
+import hashlib
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -20,14 +22,16 @@ BASE = f"agent:barx:slack:group:T1:{CODE}"
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch, tmp_path):
-    (tmp_path / "jira").mkdir()
+    (tmp_path / "registry").mkdir()
+    (tmp_path / "locks").mkdir()
     for var in ("SLACK_ALLOWED_USERS", "SLACK_ALLOW_ALL_USERS", "GATEWAY_ALLOW_ALL_USERS"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("GATEWAY_ALLOWED_USERS", "U_FOUNDER")
     # The module the adapter class really reads its globals from.
     for module in (_slack_mod, adapter_module):
         monkeypatch.setattr(module, "_AGENT_SESSIONS_SUPPORTED", True)
-        monkeypatch.setattr(module, "_JIRA_STOP_DIR", str(tmp_path / "jira"), raising=False)
+        monkeypatch.setattr(module, "_CODE_CHANNEL_REGISTRY", str(tmp_path / "registry"), raising=False)
+        monkeypatch.setattr(module, "_BARX_AGENT_LOCKS_DIR", str(tmp_path / "locks"), raising=False)
     barx_code_channels.clear()
     yield
     barx_code_channels.clear()
@@ -228,14 +232,49 @@ async def test_stop_without_a_thread_in_a_normal_channel_is_ignored():
     assert runner.interrupted == [] and _statuses(a) == []
 
 
+# The contract the Jira poller and `barx-slack session stop` share: <registry>/<sha256(session)>.stop, and the
+# run is alive while barx-agent holds <locks>/<sha256(session)[:24]>.lock.
+MARKER = hashlib.sha256(b"jira:OPS-52").hexdigest() + ".stop"
+
+
+def _run_lock(tmp_path):
+    fh = open(tmp_path / "locks" / (hashlib.sha256(b"jira:OPS-52").hexdigest()[:24] + ".lock"), "w")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    return fh
+
+
 @pytest.mark.asyncio
-async def test_stop_marks_the_jira_poller_run(tmp_path, caplog):
+async def test_stop_asks_the_live_jira_poller_run_to_stop(tmp_path, caplog):
+    a = _adapter("jira:OPS-52")
+    a.gateway_runner = _Runner()
+    with _run_lock(tmp_path):
+        await a._handle_agent_session_stopped(_event(), body={"team_id": "T1"})
+    assert [p.name for p in (tmp_path / "registry").iterdir()] == [MARKER]
+    a._app.client.chat_postMessage.assert_awaited_once_with(channel=CODE, text="Stop requested.")
+    assert "found no running turn" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lock_file_left", [False, True])
+async def test_stop_with_no_live_poller_run_does_not_claim_anything_stopped(lock_file_left, tmp_path, caplog):
+    if lock_file_left:
+        _run_lock(tmp_path).close()
     a = _adapter("jira:OPS-52")
     a.gateway_runner = _Runner()
     await a._handle_agent_session_stopped(_event(), body={"team_id": "T1"})
-    assert [p.name for p in (tmp_path / "jira").iterdir()] == ["stop-OPS-52"]
+    # Still written: the poller may be between claiming the card and starting the run; it drops stale ones.
+    assert [p.name for p in (tmp_path / "registry").iterdir()] == [MARKER]
+    a._app.client.chat_postMessage.assert_not_awaited()
+    assert "found no running turn" in caplog.text
+    assert _statuses(a) == [{"channel_id": CODE, "status": "active"}]
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_gateway_turn_in_a_card_channel_with_no_poller_run_says_stopped(tmp_path):
+    a = _adapter("jira:OPS-52")
+    a.gateway_runner = _Runner(BASE)
+    await a._handle_agent_session_stopped(_event(), body={"team_id": "T1"})
     a._app.client.chat_postMessage.assert_awaited_once_with(channel=CODE, text="Stopped.")
-    assert "found no running turn" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -244,18 +283,19 @@ async def test_only_a_well_formed_jira_key_writes_a_marker(origin, tmp_path):
     a = _adapter(origin)
     a.gateway_runner = _Runner()
     await a._handle_agent_session_stopped(_event(), body={"team_id": "T1"})
-    assert list((tmp_path / "jira").iterdir()) == []
+    assert list((tmp_path / "registry").iterdir()) == []
     a._app.client.chat_postMessage.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_a_marker_that_cannot_be_written_is_not_reported_as_stopped(tmp_path, monkeypatch):
-    missing = tmp_path / "absent"
+async def test_a_marker_that_cannot_be_written_is_not_reported_as_requested(tmp_path, monkeypatch):
+    missing = tmp_path / "absent"  # never created here: barx-slack owns the registry and its mode
     for module in (_slack_mod, adapter_module):
-        monkeypatch.setattr(module, "_JIRA_STOP_DIR", str(missing))
+        monkeypatch.setattr(module, "_CODE_CHANNEL_REGISTRY", str(missing))
     a = _adapter("jira:OPS-52")
     a.gateway_runner = _Runner()
-    await a._handle_agent_session_stopped(_event(), body={"team_id": "T1"})
+    with _run_lock(tmp_path):
+        await a._handle_agent_session_stopped(_event(), body={"team_id": "T1"})
     assert not missing.exists()
     a._app.client.chat_postMessage.assert_not_awaited()
     assert _statuses(a) == [{"channel_id": CODE, "status": "active"}]
@@ -266,7 +306,7 @@ async def test_unauthorized_stop_writes_nothing(tmp_path):
     a = _adapter("jira:OPS-52")
     a.gateway_runner = runner = _Runner(BASE)
     await a._handle_agent_session_stopped(_event(user="U_OTHER"), body={"team_id": "T1"})
-    assert runner.interrupted == [] and _statuses(a) == [] and list((tmp_path / "jira").iterdir()) == []
+    assert runner.interrupted == [] and _statuses(a) == [] and list((tmp_path / "registry").iterdir()) == []
     a._app.client.chat_postMessage.assert_not_awaited()
     a._app.client.conversations_info.assert_not_awaited()
 

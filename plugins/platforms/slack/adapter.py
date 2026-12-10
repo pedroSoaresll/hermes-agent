@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -286,8 +287,11 @@ class _ThreadContextCache:
 _AGENT_SESSIONS_SUPPORTED: Optional[bool] = None
 
 
-# The Jira poller runs a card outside this process; ``stop-<KEY>`` in its state directory asks it to stop.
-_JIRA_STOP_DIR = "/var/lib/barx-agent/jira-poller"
+# The Jira poller runs a card outside this process. barx-slack's stop contract: ``<registry>/<sha256(session)>.stop``
+# asks it to stop (it drops a stale marker before each run). barx-agent holds ``<sha256(session)[:24]>.lock`` while
+# a run of that session is alive.
+_CODE_CHANNEL_REGISTRY = os.environ.get("BARX_SLACK_REGISTRY") or "/var/lib/barx-agent/code-channels"
+_BARX_AGENT_LOCKS_DIR = "/var/lib/barx-agent/locks"
 _JIRA_ISSUE_KEY = re.compile(r"[A-Z][A-Z0-9_]{1,15}-[0-9]{1,9}")
 
 
@@ -4230,13 +4234,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 stopped = await self._stop_channel_runs(channel_id, team_id=team_id, user_id=user_id)
         except Exception as e:  # the status must still leave processing
             logger.warning("[Slack] stop for %s thread %s failed: %s", channel_id, thread_ts, e)
-        stopped = self._request_jira_stop(channel_id) or stopped
-        if stopped:
+        # A poller run only gets a request here: it stops on its own side, so do not say it has stopped.
+        requested = self._request_jira_stop(channel_id)
+        if stopped or requested:
             # Doc contract step 2: the user must see that work stopped.
             try:
                 thread = {"thread_ts": thread_ts} if thread_ts else {}
                 await self._get_client(channel_id, team_id=team_id).chat_postMessage(
-                    channel=channel_id, text="Stopped.", **thread)
+                    channel=channel_id, text="Stop requested." if requested else "Stopped.", **thread)
             except Exception as e:
                 logger.warning("[Slack] stop confirmation in %s thread %s failed: %s",
                                channel_id, thread_ts, _slack_error_code(e) or e)
@@ -4289,17 +4294,29 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         return stopped
 
     def _request_jira_stop(self, channel_id: str) -> bool:
-        """A card's channel (origin ``jira:KEY``): ask the poller process to stop its run."""
+        """A card's channel (origin ``jira:KEY``): ask the poller process to stop its run.
+
+        The marker is written even with no live run (the poller may be about to start it). True only when a run
+        of that key is alive and the marker was written."""
         origin = code_channel_origin(channel_id) or ""
         key = origin.removeprefix("jira:")
         if key == origin or not _JIRA_ISSUE_KEY.fullmatch(key):
             return False
+        digest = hashlib.sha256(origin.encode()).hexdigest()
         try:
-            _Path(_JIRA_STOP_DIR, f"stop-{key}").touch()
+            _Path(_CODE_CHANNEL_REGISTRY, f"{digest}.stop").touch(mode=0o600)
         except OSError as e:
             logger.warning("[Slack] stop marker for %s could not be written: %s", key, e)
             return False
-        return True
+        try:
+            import fcntl  # POSIX only, as is the poller host
+            with open(_Path(_BARX_AGENT_LOCKS_DIR, f"{digest[:24]}.lock"), "rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except (ImportError, OSError):
+            pass
+        return False
 
     async def _stop_thread_run(self, channel_id: str, thread_ts: str, *, team_id: str = "",
                                user_id: str = "") -> bool:
