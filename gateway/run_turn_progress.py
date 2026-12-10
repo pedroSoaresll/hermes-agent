@@ -344,6 +344,10 @@ class GatewayTurnProgressMixin:
                 if ctx._thinking_enabled
                 else None
             )
+            if thinking_text and ctx._native_slack_task_cards:
+                # Native cards render it as a "Thinking" row (Slack thinking steps), not chat text.
+                ctx.progress_queue.put({"type": "thinking", "text": str(thinking_text)})
+                return
             if thinking_text:
                 ctx.progress_queue.put(
                     t("gateway.progress.thinking_prefix", text=thinking_text)
@@ -666,7 +670,7 @@ class GatewayTurnProgressMixin:
         def snapshot(self) -> tuple:
             """Comparable state of the visible card: changed means a publish is owed."""
             return (self.plan_title,) + tuple(
-                (t["id"], t["title"], t["status"]) for t in self.visible_tasks()
+                (t["id"], t["title"], t["status"], t.get("output", "")) for t in self.visible_tasks()
             )
 
         def mark_published(self) -> None:
@@ -760,6 +764,14 @@ class GatewayTurnProgressMixin:
             event_type = raw.get("type") if isinstance(raw, dict) else None
             if event_type == "todo.updated":
                 return self._apply_todo_update(raw)
+            if event_type == "thinking":
+                if self.plan_mode or not raw.get("text"):
+                    return False
+                self.anonymous_seq += 1
+                task = self._upsert(f"thinking_{self.anonymous_seq}", "Thinking")
+                task["details"] = self._compact(raw["text"], 280)
+                task["status"] = "complete"
+                return True
             if event_type not in {"tool.started", "tool.completed"}:
                 return False
             if self.plan_mode:
@@ -779,6 +791,10 @@ class GatewayTurnProgressMixin:
             # of guessing a same-name pending call.
             task = self.tasks.get(call_id) or self._upsert(call_id, self._step_title(tool_name))
             task["status"] = "error" if raw.get("is_error") else "complete"
+            if raw.get("output"):
+                task["output"] = self._compact(raw["output"], 300)
+            if isinstance(raw.get("sources"), list) and raw["sources"]:
+                task["sources"] = raw["sources"][:5]
             return True
 
     def _tool_progress_in_plan(self) -> bool:
@@ -1640,6 +1656,8 @@ class GatewayTurnProgressMixin:
             return
         from agent.display import _detect_tool_failure
 
+        from agent.display import claude_code_card_output
+
         name = str(tool_name or "tool")
         is_error, _ = _detect_tool_failure(name, result)
         self._ctx.progress_queue.put(
@@ -1648,6 +1666,7 @@ class GatewayTurnProgressMixin:
                 "tool_call_id": str(call_id or ""),
                 "tool_name": name,
                 "is_error": bool(is_error),
+                **({} if is_error else claude_code_card_output(name, args, result)),
             }
         )
         from gateway import local_viewer_events

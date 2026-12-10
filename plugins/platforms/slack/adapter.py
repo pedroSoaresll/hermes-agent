@@ -2140,6 +2140,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         key = self._native_task_card_key(chat_id, reply_to, metadata)
         if key is None:
             return SendResult(success=False, error="No Slack thread target")
+        # extra.task_display_mode pins one look for every turn: "timeline" (task cards interleaved with
+        # text, Slack's code-channel look) or "plan" (one plan block); unset keeps the gateway's choice.
+        _forced = str(self.config.extra.get("task_display_mode") or "").strip().lower()
+        task_display_mode = _forced if _forced in {"plan", "timeline"} else task_display_mode
         mode = task_display_mode if task_display_mode in {"plan", "timeline"} else "plan"
         stream = self._native_task_card_streams.get(key)
         if stream is None or stream.stopped:
@@ -2217,9 +2221,18 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         status = str(task.get("status") or "in_progress")
         status = status if status in {"in_progress", "complete", "error"} else "in_progress"
         task_id = str(task.get("id") or task.get("task_id") or "task")
-        return {
+        chunk: dict[str, Any] = {
             "type": "task_update", "id": task_id, "title": str(task.get("title") or task_id)[:256],
             "status": status}
+        # Result summary under the row ("3 results found", a file name) and source links.
+        for key, limit in (("details", 300), ("output", 300)):
+            if task.get(key):
+                chunk[key] = str(task[key])[:limit]
+        if isinstance(task.get("sources"), list) and task["sources"]:
+            chunk["sources"] = [
+                {"type": "url", "text": str(src.get("text") or src.get("url"))[:80], "url": str(src["url"])}
+                for src in task["sources"][:5] if isinstance(src, dict) and src.get("url")]
+        return chunk
 
     async def _stop_native_task_card_stream(
         self, key: tuple[str, str, str], stream: _NativeTaskCardStream) -> None:

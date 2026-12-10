@@ -400,3 +400,13 @@ def test_claude_code_card_title():
     assert t("Read", {"file_path": "/etc/passwd"}) == "Reading a file"
     assert t("mcp__openviking__search", {"query": "q"}) == "Openviking search"
     assert t("terminal", {}) is None
+
+
+def test_claude_code_card_output():
+    from agent.display import claude_code_card_output as o
+
+    assert o("Read", {"file_path": "/srv/app/src/BuyNowButton.tsx"}, "contents") == {"output": "BuyNowButton.tsx"}
+    assert o("Grep", {"pattern": "secret"}, "a.py:1\nb.py:2\nc.py:3") == {"output": "3 results found"}
+    assert o("Glob", {}, "") == {"output": "No results"}
+    assert o("WebFetch", {"url": "https://example.com/x"}, "")["sources"][0]["text"] == "example.com"
+    assert o("Bash", {"command": "cat /etc/shadow"}, "root:x") == {}

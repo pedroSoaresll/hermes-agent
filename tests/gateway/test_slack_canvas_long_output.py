@@ -72,3 +72,13 @@ def test_blocks_untouched_when_flags_off_and_no_links():
     assert a._append_feedback_block([{"type": "section"}], "x https://github.com/o/r/pull/1") == [{"type": "section"}]
     a, _ = _adapter(completion_actions=True)
     assert a._append_feedback_block([{"type": "section"}], "no links") == [{"type": "section"}]
+
+
+def test_task_update_chunk_carries_result_summary_and_sources():
+    chunk = SlackAdapter._task_update_chunk({
+        "id": "t1", "title": "Searched the code", "status": "complete", "output": "3 results found",
+        "sources": [{"type": "url", "text": "example.com", "url": "https://example.com/x"}]})
+    assert chunk["output"] == "3 results found"
+    assert chunk["sources"] == [{"type": "url", "text": "example.com", "url": "https://example.com/x"}]
+    bare = SlackAdapter._task_update_chunk({"id": "t2", "title": "x"})
+    assert "output" not in bare and "sources" not in bare
