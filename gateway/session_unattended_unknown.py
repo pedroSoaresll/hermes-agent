@@ -34,9 +34,42 @@ def is_unattended(row) -> bool:
             or 'automation' in native or 'webhook_delivery' in native)
 
 
-def _unattended_unknown(records):
+RELAY_REPLAY_NOTE = ('[System note: your previous attempt at this message was cut off when the gateway restarted. '
+                     'This is the same message again. Check what was already done in this conversation before '
+                     'repeating any action, then finish the request.]\n\n')
+
+
+def _relay_resumes_lost_turns() -> bool:
+    """Pure relay (``agent.runtime: barx_agent``): the Claude Code session holds the conversation, so a person's
+    lost turn is safe to hand back to it instead of pausing the conversation for a manual /discard."""
+    try:
+        from agent import barx_agent_runtime
+        return barx_agent_runtime.relay_only()
+    except Exception:
+        return False
+
+
+def _unattended_unknown(records, *, include_people=False):
+    """``include_people``: boot recovery under pure relay, which also replays what it settles."""
     from gateway.session_authority import admission_row
-    return [row for row in map(admission_row, records) if row['status'] == 'unknown' and is_unattended(row)]
+    relay = include_people and _relay_resumes_lost_turns()
+    return [row for row in map(admission_row, records)
+            if row['status'] == 'unknown' and (relay or is_unattended(row))]
+
+
+def _replay_for_relay(store, epoch, row) -> None:
+    """Queue a lost person's message again, behind what is already queued, with a note that it is a retry. The
+    original settles ``interrupted`` and is never run twice; the replay is a new admission under a stable request
+    id, so another boot cannot queue it a second time."""
+    if is_unattended(row):
+        return
+    payload = dict(row.get('payload') or {})
+    text = payload.get('text')
+    if not isinstance(text, str) or not text.strip():
+        return
+    payload['text'] = RELAY_REPLAY_NOTE + text
+    store.admissions.admit(epoch=epoch, principal_id=row['principal_id'], session_id=row['target_session_id'],
+                           request_id=f"restart-replay:{row['admission_id']}", payload=payload)
 
 
 def settle_recovered_unattended(store, epoch) -> int:
@@ -47,7 +80,7 @@ def settle_recovered_unattended(store, epoch) -> int:
     from gateway.session_ingress_media import release_admission_media
     from persistence.core.errors import AuthorityRefusal
     settled = 0
-    for row in _unattended_unknown(store.admissions.list_unknown()):
+    for row in _unattended_unknown(store.admissions.list_unknown(), include_people=True):
         try:
             store.admissions.resolve_unknown(epoch=epoch, admission_id=row['admission_id'],
                                              generation=row['generation'], notice=AUTOMATION_INTERRUPTED_NOTICE)
@@ -55,6 +88,11 @@ def settle_recovered_unattended(store, epoch) -> int:
             logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue
         release_admission_media(store, row['admission_id'])
+        if _relay_resumes_lost_turns():
+            try:
+                _replay_for_relay(store, epoch, row)
+            except Exception as exc:  # the lost turn is settled either way; a failed replay must not stop boot
+                logger.warning('Lost admission %s could not be queued again: %s', row['admission_id'], exc)
         settled += 1
         logger.info('Lost automation admission %s on session %s settled interrupted (not replayed)',
                     row['admission_id'], row['target_session_id'])
