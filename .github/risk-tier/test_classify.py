@@ -1401,12 +1401,12 @@ class Round6ConfigSyntaxTests(unittest.TestCase):
         with self.assertRaisesRegex(classify.ClassifierError, "closing quote"):
             classify.parse_config(_with_allow_except('  - "**/AGENTS.md" extra'))
 
-    def test_hash_inside_quotes_stays_legal(self) -> None:
-        # Guard: a quoted '#' in a class path is part of the value and stays legal. allow_paths and allow_except
-        # refuse it (round 7), so this test covers classes only.
+    def test_hash_inside_quotes_in_a_class_path_is_refused(self) -> None:
+        # Round 8 reverses the round-6 guard that a quoted '#' in a class path stays legal. A '#' is outside the
+        # glob allowlist (owner ruling, round 8), so a class path with one is refused.
         text = 'version: 1\nclasses:\n  a:\n    paths:\n      - "docs/#notes/**/*.md"\n'
-        spec = classify.parse_config(text).classes["a"]
-        self.assertTrue(any(p.fullmatch("docs/#notes/x/y.md") for p in spec.paths))
+        with self.assertRaisesRegex(classify.ClassifierError, "not an allowed glob character"):
+            classify.parse_config(text)
 
     def test_real_config_parses_and_its_exclusions_still_hold(self) -> None:
         # Guard: the real risk-tiers.yml has no trailing comment, so it parses and every exclusion applies.
@@ -1580,6 +1580,141 @@ class Round7HashSyntaxCliTests(RepoCaseMixin, unittest.TestCase):
     def test_unquoted_hash_in_allow_paths_fails_closed_through_the_cli(self) -> None:
         config = self._alt_config(_with_allow_paths_entry("  - docs/x.md#frag"))
         self._assert_refused(self._run(self._add_docs_file("guide.md"), config=config))
+
+
+# ---- Round 8 (review of cf5ae27). Owner ruling: every glob, path and class value in risk-tiers.yml may hold only
+# ASCII letters, digits and _ - . / * ? [ ] ! { } , @ + ~ after quote stripping. Anything else refuses the config
+# (exit 2): '#', spaces, tabs, CR, NBSP, form feed, U+2028 and every other non-ASCII character. Each finding has a
+# red test, which failed on cf5ae27, and a green one. A guard passes on both sides.
+
+GLOB_ALLOWED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./*?[]!{},@+~"
+
+
+def _with_real_entry(anchor: str, entry: str) -> str:
+    """The real config with the line ``entry`` added after the one line ``anchor`` (both with their newline)."""
+    if REAL_CONFIG_TEXT.count(anchor) != 1:
+        raise AssertionError(f"risk-tiers.yml no longer has the line {anchor!r} once")
+    return REAL_CONFIG_TEXT.replace(anchor, anchor + entry + "\n", 1)
+
+
+class Round8GlobAllowlistTests(unittest.TestCase):
+    """Round-8 ruling, config level: a value outside the glob allowlist refuses the file, in every glob list."""
+
+    def test_quoted_hash_in_a_review_path_is_refused(self) -> None:
+        text = (
+            'version: 1\nclasses:\n  a:\n    paths:\n      - ".env"\n'
+            'review:\n  b:\n    paths:\n      - "docs/x.md # note"\n'
+        )
+        with self.assertRaisesRegex(classify.ClassifierError, "not an allowed glob character"):
+            classify.parse_config(text)
+
+    def test_fullwidth_hash_glued_to_an_allow_except_glob_is_refused(self) -> None:
+        # U+FF03 is not '#' to the comment check, so before round 8 it stayed in the glob and dropped the exclusion.
+        for entry in ('  - **/AGENTS.md\uff03note', '  - "**/AGENTS.md\uff03note"'):
+            with self.subTest(entry=entry):
+                with self.assertRaisesRegex(
+                    classify.ClassifierError, "not an allowed glob character"
+                ):
+                    classify.parse_config(_with_allow_except(entry))
+
+    def test_carriage_return_inside_a_quoted_glob_is_refused(self) -> None:
+        with self.assertRaisesRegex(classify.ClassifierError, "carriage return"):
+            classify.parse_config(_with_allow_except('  - "docs/x\ry.md"'))
+
+    def test_crlf_line_endings_are_refused(self) -> None:
+        # Round 8 refuses any CR in the config, so a CRLF file is refused until it is saved with LF.
+        text = REAL_CONFIG_TEXT.replace("version: 1\n", "version: 1\r\n", 1)
+        with self.assertRaisesRegex(classify.ClassifierError, "carriage return"):
+            classify.parse_config(text)
+
+    def test_space_inside_a_quoted_glob_is_refused(self) -> None:
+        with self.assertRaisesRegex(classify.ClassifierError, "not an allowed glob character"):
+            classify.parse_config(_with_allow_paths_entry('  - "docs/my notes/**/*.md"'))
+
+    def test_tab_inside_a_quoted_glob_is_refused(self) -> None:
+        # Guard: _tokenize already refuses a tab on any config line, so this passes on both sides.
+        with self.assertRaises(classify.ClassifierError):
+            classify.parse_config(_with_allow_paths_entry('  - "docs/my\tnotes/**/*.md"'))
+
+    def test_non_breaking_space_and_other_non_ascii_characters_are_refused(self) -> None:
+        for char in ("\u00a0", "\u2028", "\x0c", "\u3000", "\u200b", "\u00e9"):
+            with self.subTest(char=hex(ord(char))):
+                with self.assertRaisesRegex(
+                    classify.ClassifierError, "not an allowed glob character"
+                ):
+                    classify.parse_config(_with_allow_paths_entry(f'  - "docs/x{char}y.md"'))
+
+    def test_every_allowed_character_is_accepted(self) -> None:
+        # Guard: a value built from every allowed character parses, in allow_paths and in a class path, and the
+        # compiled glob matches a path that spells the same characters.
+        value = "docs/" + GLOB_ALLOWED + "/*.md"
+        literal = "docs/" + GLOB_ALLOWED + "/x.md"
+        config = classify.parse_config(_with_allow_paths_entry(f'  - "{value}"'))
+        self.assertTrue(config.allow_paths[0].fullmatch(literal))
+        class_text = f'version: 1\nclasses:\n  a:\n    paths:\n      - "{value}"\n'
+        spec = classify.parse_config(class_text).classes["a"]
+        self.assertTrue(spec.paths[0].fullmatch(literal))
+
+    def test_real_config_parses_and_its_agent_instruction_files_are_held(self) -> None:
+        # Guard: the real risk-tiers.yml uses only allowed characters, so it parses. docs/AGENTS.md and docs/HERMES.md
+        # are held, and docs/guide.md is permitted.
+        classify.parse_config(REAL_CONFIG_TEXT)
+        for path in ("docs/AGENTS.md", "docs/HERMES.md"):
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertIn(path, verdict["off_allowlist"])
+        self.assertIs(_verdict([_fc("docs/guide.md", 2, 1)])["merge_permitted"], True)
+
+
+class Round8GlobAllowlistCliTests(RepoCaseMixin, unittest.TestCase):
+    """Round-8 ruling end to end: a refused config exits 2 with nothing on stdout, so the gate reads a refusal."""
+
+    def _alt_config(self, text: str) -> pathlib.Path:
+        path = self.tmp / "alt-risk-tiers.yml"
+        path.write_bytes(text.encode("utf-8"))
+        return path
+
+    def _add_docs_file(self, name: str) -> str:
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs" / name).write_text("text\n", encoding="utf-8")
+        return self._commit(f"add {name}")
+
+    def _assert_refused(self, proc: subprocess.CompletedProcess[str], reason: str) -> None:
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertEqual(proc.stdout, "")
+        self.assertTrue(proc.stderr.startswith("error:"), proc.stderr)
+        self.assertIn(reason, proc.stderr)
+
+    def test_quoted_hash_in_a_class_path_fails_closed_through_the_cli(self) -> None:
+        text = _with_real_entry('      - ".github/risk-tiers.yml"\n', '      - "docs/x.md # note"')
+        proc = self._run(self._add_docs_file("guide.md"), config=self._alt_config(text))
+        self._assert_refused(proc, "not an allowed glob character")
+
+    def test_quoted_hash_in_a_review_path_fails_closed_through_the_cli(self) -> None:
+        text = _with_real_entry('      - ".github/workflows/**"\n', '      - "docs/x.md # note"')
+        proc = self._run(self._add_docs_file("guide.md"), config=self._alt_config(text))
+        self._assert_refused(proc, "not an allowed glob character")
+
+    def test_fullwidth_hash_glued_to_an_allow_except_glob_fails_closed_through_the_cli(
+        self,
+    ) -> None:
+        # Before round 8 this exits 0 with merge_permitted true, because docs/AGENTS.md is no longer excluded.
+        text = _with_allow_except('  - "**/AGENTS.md\uff03note"')
+        proc = self._run(self._add_docs_file("AGENTS.md"), config=self._alt_config(text))
+        self._assert_refused(proc, "not an allowed glob character")
+
+    def test_lone_carriage_return_before_a_hash_fails_closed_through_the_cli(self) -> None:
+        # Before round 8 read_text turned the CR into a line break, so the '#' line was a comment and the
+        # classifier exited 0.
+        text = REAL_CONFIG_TEXT.replace('  - "**/AGENTS.md"\n', '  - "**/AGENTS.md"\r# note\n', 1)
+        proc = self._run(self._add_docs_file("AGENTS.md"), config=self._alt_config(text))
+        self._assert_refused(proc, "carriage return")
+
+    def test_space_inside_a_quoted_glob_fails_closed_through_the_cli(self) -> None:
+        text = _with_allow_paths_entry('  - "docs/my notes/**/*.md"')
+        proc = self._run(self._add_docs_file("guide.md"), config=self._alt_config(text))
+        self._assert_refused(proc, "not an allowed glob character")
 
 
 if __name__ == "__main__":
