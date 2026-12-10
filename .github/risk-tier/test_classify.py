@@ -1402,7 +1402,8 @@ class Round6ConfigSyntaxTests(unittest.TestCase):
             classify.parse_config(_with_allow_except('  - "**/AGENTS.md" extra'))
 
     def test_hash_inside_quotes_stays_legal(self) -> None:
-        # Guard: a quoted '#' was already read as part of the value, and that stays legal.
+        # Guard: a quoted '#' in a class path is part of the value and stays legal. allow_paths and allow_except
+        # refuse it (round 7), so this test covers classes only.
         text = 'version: 1\nclasses:\n  a:\n    paths:\n      - "docs/#notes/**/*.md"\n'
         spec = classify.parse_config(text).classes["a"]
         self.assertTrue(any(p.fullmatch("docs/#notes/x/y.md") for p in spec.paths))
@@ -1490,6 +1491,95 @@ class Round6TokenShapeTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 patch = _added_patch("docs/notes.md", "key=" + prefix + "K" * 23)
                 self.assertEqual(_hits(patch), {})
+
+
+# ---- Round 7 (review of 4fff4dc). A '#' that is not a comment must refuse the config, never sit in a glob that
+# matches nothing. An unquoted '#' is refused anywhere; a '#' in an allow_paths or allow_except entry is refused
+# quoted or not. Each finding has a red test, which failed on 4fff4dc, and a green one. A guard passes on both sides.
+
+
+def _with_allow_paths_entry(entry: str) -> str:
+    """The real config with ``entry`` added as the first allow_paths item."""
+    old = "allow_paths:\n"
+    if REAL_CONFIG_TEXT.count(old) != 1:
+        raise AssertionError("risk-tiers.yml no longer has one allow_paths list")
+    return REAL_CONFIG_TEXT.replace(old, old + entry + "\n", 1)
+
+
+class Round7HashSyntaxTests(unittest.TestCase):
+    """Round-7 finding: a '#' outside a comment is refused, so no exclusion or path is read with a silent '#'."""
+
+    def test_unquoted_hash_glued_to_an_allow_except_glob_is_refused(self) -> None:
+        with self.assertRaisesRegex(classify.ClassifierError, "'#'"):
+            classify.parse_config(_with_allow_except("  - **/AGENTS.md#note"))
+
+    def test_quoted_hash_with_a_space_in_an_allow_except_glob_is_refused(self) -> None:
+        with self.assertRaisesRegex(classify.ClassifierError, "'#'"):
+            classify.parse_config(_with_allow_except('  - "**/AGENTS.md # note"'))
+
+    def test_quoted_hash_glued_in_an_allow_except_glob_is_refused(self) -> None:
+        with self.assertRaisesRegex(classify.ClassifierError, "'#'"):
+            classify.parse_config(_with_allow_except('  - "**/AGENTS.md#note"'))
+
+    def test_unquoted_hash_in_an_allow_paths_glob_is_refused(self) -> None:
+        with self.assertRaisesRegex(classify.ClassifierError, "'#'"):
+            classify.parse_config(_with_allow_paths_entry("  - docs/x.md#frag"))
+
+    def test_quoted_hash_in_an_allow_paths_glob_is_refused(self) -> None:
+        # No real config line or test needs a '#' in allow_paths, so a quoted one is refused too (fail closed).
+        with self.assertRaisesRegex(classify.ClassifierError, "'#'"):
+            classify.parse_config(_with_allow_paths_entry('  - "docs/x.md # frag"'))
+
+    def test_unquoted_hash_in_a_class_path_is_refused(self) -> None:
+        text = "version: 1\nclasses:\n  a:\n    paths:\n      - docs/x#y\n"
+        with self.assertRaisesRegex(classify.ClassifierError, "'#'"):
+            classify.parse_config(text)
+
+    def test_unquoted_hash_in_a_plain_text_value_is_refused(self) -> None:
+        text = "version: 1\nclasses:\n  a:\n    description: review#y\n    paths:\n      - .env\n"
+        with self.assertRaisesRegex(classify.ClassifierError, "'#'"):
+            classify.parse_config(text)
+
+    def test_real_config_still_parses_and_holds_agent_instruction_files(self) -> None:
+        # Guard: the real risk-tiers.yml has no '#' outside a comment line, so it parses and its exclusions hold.
+        classify.parse_config(REAL_CONFIG_TEXT)
+        for path in ("docs/AGENTS.md", "docs/HERMES.md"):
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertIn(path, verdict["off_allowlist"])
+        self.assertIs(_verdict([_fc("docs/guide.md", 2, 1)])["merge_permitted"], True)
+
+
+class Round7HashSyntaxCliTests(RepoCaseMixin, unittest.TestCase):
+    """Round-7 finding end to end: a refused config exits 2 with nothing on stdout, so the gate reads a refusal."""
+
+    def _alt_config(self, text: str) -> pathlib.Path:
+        path = self.tmp / "alt-risk-tiers.yml"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def _add_docs_file(self, name: str) -> str:
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs" / name).write_text("text\n", encoding="utf-8")
+        return self._commit(f"add {name}")
+
+    def _assert_refused(self, proc: subprocess.CompletedProcess[str]) -> None:
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertEqual(proc.stdout, "")
+        self.assertTrue(proc.stderr.startswith("error:"), proc.stderr)
+
+    def test_unquoted_hash_in_allow_except_fails_closed_through_the_cli(self) -> None:
+        config = self._alt_config(_with_allow_except("  - **/AGENTS.md#note"))
+        self._assert_refused(self._run(self._add_docs_file("AGENTS.md"), config=config))
+
+    def test_quoted_hash_in_allow_except_fails_closed_through_the_cli(self) -> None:
+        config = self._alt_config(_with_allow_except('  - "**/AGENTS.md # note"'))
+        self._assert_refused(self._run(self._add_docs_file("AGENTS.md"), config=config))
+
+    def test_unquoted_hash_in_allow_paths_fails_closed_through_the_cli(self) -> None:
+        config = self._alt_config(_with_allow_paths_entry("  - docs/x.md#frag"))
+        self._assert_refused(self._run(self._add_docs_file("guide.md"), config=config))
 
 
 if __name__ == "__main__":
