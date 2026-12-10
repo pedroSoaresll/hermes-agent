@@ -610,7 +610,7 @@ def stop_run_process_group(
             # The caller verified a different identity than the run recorded: a recycled or foreign
             # spawn pid. Nothing is attributed to this run, so nothing is probed as ours.
             return report
-        if not _worker_alive(spawn_pid, spawn_started):
+        if not _worker_alive(spawn_pid, spawn_started) and not _group_has_members(spawn_pid):
             return report
         if spawn_started == UNVERIFIED_WORKER_FINGERPRINT or _group_has_members(spawn_pid):
             report["pids"] = [spawn_pid]
