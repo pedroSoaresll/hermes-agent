@@ -24,7 +24,18 @@ def _entry(chat_id: Any) -> tuple[bool, str | None, float] | None:
     return entry if entry and _now() < entry[2] else None
 
 
-def remember(channel_id: str, channel: dict[str, Any]) -> None:
+def _trusted_origin(origin: str, channel: dict[str, Any], own_bot_user_id: str) -> bool:
+    """The origin counts only on a channel this bot created, and a Slack key only for the channel's own workspace:
+    another app's channel must not be able to pick which session a turn resumes."""
+    if not own_bot_user_id or channel.get("creator") != own_bot_user_id or not origin.startswith(_TRUSTED_ORIGINS):
+        return False
+    if origin.startswith("jira:"):
+        return True
+    parts = origin.split(":")
+    return len(parts) > 4 and parts[4] == channel.get("context_team_id")
+
+
+def remember(channel_id: str, channel: dict[str, Any], own_bot_user_id: str) -> None:
     """Cache what a successful ``conversations.info`` said about ``channel_id``."""
     properties = channel.get("properties")
     record = properties.get("record_channel") if isinstance(properties, dict) else None
@@ -33,7 +44,7 @@ def remember(channel_id: str, channel: dict[str, Any]) -> None:
         return
     parts = str(record.get("record_id") or "").split(":", 3)  # the session id keeps its own colons
     origin = parts[3] if len(parts) == 4 and parts[0] == "AC" else ""
-    _cache[str(channel_id)] = (True, origin if origin.startswith(_TRUSTED_ORIGINS) else None, float("inf"))
+    _cache[str(channel_id)] = (True, origin if _trusted_origin(origin, channel, own_bot_user_id) else None, float("inf"))
 
 
 def is_known(chat_id: Any) -> bool:

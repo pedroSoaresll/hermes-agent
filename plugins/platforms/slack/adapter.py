@@ -3125,7 +3125,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             logger.warning("[Slack] Code-channel lookup failed for %s: %s", channel_id, e)
             return
         if payload.get("ok") and isinstance(payload.get("channel"), dict):
-            remember_channel(channel_id, payload["channel"])
+            bot_uid = self._team_bot_user_ids.get(team_id) or self._bot_user_id or ""
+            remember_channel(channel_id, payload["channel"], bot_uid)
 
     async def handle_message(self, event: MessageEvent) -> None:
         """Revived turns (restart auto-resume, background and plugin injections) are internal events that skip the

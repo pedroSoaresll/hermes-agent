@@ -449,7 +449,7 @@ def _code_channel(monkeypatch, record_id, chat_id="C_CODE"):
     from agent import barx_code_channels
     monkeypatch.setattr(barx_code_channels, "_cache", {})
     barx_code_channels.remember("C_CODE", {"properties": {"record_channel": {
-        "record_type": "agent_channel", "record_id": record_id}}})
+        "record_type": "agent_channel", "record_id": record_id}}, "creator": "U_BOT", "context_team_id": "T1"}, "U_BOT")
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:slack:group:T1:C_CODE")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", chat_id)

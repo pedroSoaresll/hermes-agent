@@ -18,7 +18,8 @@ def _info():
     """conversations.info: only CODE carries an agent_channel record."""
     async def call(channel):
         properties = {"record_channel": {"record_type": "agent_channel", "record_id": f"AC:1:2:{ORIGIN}"}}
-        return {"ok": True, "channel": {"id": channel, "name": "n", "properties": properties if channel == CODE else {}}}
+        return {"ok": True, "channel": {"id": channel, "name": "n", "creator": "U_BOT", "context_team_id": "T1",
+                                        "properties": properties if channel == CODE else {}}}
     return AsyncMock(side_effect=call)
 
 
@@ -69,6 +70,11 @@ async def _learn(adapter):
 
 # -- detection ----------------------------------------------------------------------------------
 
+def _channel(record_id, creator="U_BOT", team="T1"):
+    return {"creator": creator, "context_team_id": team, "properties": {"record_channel": {
+        "record_type": "agent_channel", "record_id": record_id}}}
+
+
 @pytest.mark.parametrize("record_id,origin", [
     ("AC:1:2:jira:OPS-52", "jira:OPS-52"),
     (f"AC:1:2:{ORIGIN}", ORIGIN),
@@ -79,11 +85,21 @@ async def _learn(adapter):
     ("XX:1:2:jira:OPS-52", None),
 ])
 def test_origin_comes_from_a_trusted_session_id_only(record_id, origin):
-    barx_code_channels.remember(CODE, {"properties": {"record_channel": {
-        "record_type": "agent_channel", "record_id": record_id}}})
+    barx_code_channels.remember(CODE, _channel(record_id), "U_BOT")
     assert barx_code_channels.is_code_channel(CODE)
     assert barx_code_channels.is_code_channel(f"{CODE}:{ROOT}")
     assert barx_code_channels.origin_key(CODE) == origin
+
+
+@pytest.mark.parametrize("record_id,creator,team,own", [
+    ("AC:1:2:jira:OPS-52", "U_OTHER_APP", "T1", "U_BOT"),
+    ("AC:1:2:jira:OPS-52", None, "T1", ""),
+    (f"AC:1:2:{ORIGIN}", "U_BOT", "T2", "U_BOT"),
+])
+def test_foreign_channel_or_workspace_cannot_pick_the_session(record_id, creator, team, own):
+    barx_code_channels.remember(CODE, _channel(record_id, creator, team), own)
+    assert barx_code_channels.is_code_channel(CODE)
+    assert barx_code_channels.origin_key(CODE) is None
 
 
 @pytest.mark.parametrize("channel", [
@@ -91,7 +107,7 @@ def test_origin_comes_from_a_trusted_session_id_only(record_id, origin):
     {"properties": {"record_channel": {"record_type": "list", "record_id": "AC:1:2:jira:OPS-1"}}},
 ])
 def test_other_channels_are_not_code_channels(channel):
-    barx_code_channels.remember(CODE, channel)
+    barx_code_channels.remember(CODE, channel, "U_BOT")
     assert not barx_code_channels.is_code_channel(CODE)
     assert barx_code_channels.origin_key(CODE) is None
 
