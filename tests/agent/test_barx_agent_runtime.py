@@ -112,14 +112,14 @@ def fake(tmp_path, monkeypatch):
     return SimpleNamespace(script=script, log=log)
 
 
-def _run(fake, monkeypatch, agent, mode="ok", messages=None):
+def _run(fake, monkeypatch, agent, mode="ok", messages=None, text="do the thing"):
     monkeypatch.setenv("FAKE_MODE", mode)
     monkeypatch.setattr(rt, "_command", lambda: [sys.executable, str(fake.script)])
     # the fake reads its log path from its last argv entry
     real_popen = rt.subprocess.Popen
     monkeypatch.setattr(rt.subprocess, "Popen", lambda argv, **kw: real_popen([*argv, str(fake.log)], **kw))
     messages = messages if messages is not None else [{"role": "user", "content": "hi"}]
-    return rt.run_turn(agent, user_message="do the thing", messages=messages), messages
+    return rt.run_turn(agent, user_message=text, messages=messages), messages
 
 
 def test_runtime_off_by_default(monkeypatch):
@@ -443,3 +443,52 @@ def test_run_time_cap_stops_the_run_and_says_so(fake, monkeypatch):
     result, _ = _run(fake, monkeypatch, agent, mode="hang")
     assert not result["completed"] and "exceeded" in result["error"] and "1s" in result["error"]
     assert not result["interrupted"]
+
+
+def _code_channel(monkeypatch, record_id, chat_id="C_CODE"):
+    from agent import barx_code_channels
+    monkeypatch.setattr(barx_code_channels, "_cache", {})
+    barx_code_channels.remember("C_CODE", {"properties": {"record_channel": {
+        "record_type": "agent_channel", "record_id": record_id}}})
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:slack:group:T1:C_CODE")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", chat_id)
+
+
+@pytest.mark.parametrize("origin", ["jira:OPS-52", "agent:main:slack:group:T1:C_HOME:1700000000.000001"])
+def test_code_channel_turn_runs_in_the_origin_session(fake, monkeypatch, origin):
+    _code_channel(monkeypatch, f"AC:1:2:{origin}")
+    _run(fake, monkeypatch, FakeAgent())
+    sent = json.loads(fake.log.read_text())
+    assert sent["argv"][:5] == ["run", "--key", origin, "--priority", "interactive"]
+    assert sent["stdin"] == "do the thing" + rt._CODE_CHANNEL_NOTE
+
+
+@pytest.mark.parametrize("command", ["mcp status", "mcp login atlassian", "http://localhost:8787/callback?code=x"])
+def test_mcp_sign_in_text_reaches_barx_agent_unchanged_in_a_code_channel(fake, monkeypatch, command):
+    """barx-agent intercepts these only when nothing follows the command."""
+    _code_channel(monkeypatch, "AC:1:2:agent:main:slack:group:T1:C_HOME:1700000000.000001")
+    _run(fake, monkeypatch, FakeAgent(), text=command)
+    assert json.loads(fake.log.read_text())["stdin"] == command
+
+
+@pytest.mark.parametrize(("record_id", "chat_id", "platform"), [
+    ("AC:1:2:card:t_1", "C_CODE", "slack"),       # untrusted prefix
+    ("AC:1:2:", "C_CODE", "slack"),               # no origin
+    ("AC:1:2:jira:OPS-52", "C_OTHER", "slack"),   # not a code channel
+    ("AC:1:2:jira:OPS-52", "C_CODE", "cron"),     # not a Slack turn
+])
+def test_other_turns_keep_their_own_session(fake, monkeypatch, record_id, chat_id, platform):
+    _code_channel(monkeypatch, record_id, chat_id)
+    agent = FakeAgent()
+    agent.platform = platform
+    _run(fake, monkeypatch, agent)
+    sent = json.loads(fake.log.read_text())
+    assert sent["argv"][2] == "agent:main:slack:group:T1:C_CODE"
+    assert sent["stdin"] == "do the thing"
+
+
+def test_kanban_card_wins_over_the_code_channel(monkeypatch):
+    _code_channel(monkeypatch, "AC:1:2:jira:OPS-52")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_9")
+    assert rt.conversation_key(FakeAgent()) == ("card:t_9", "batch")
