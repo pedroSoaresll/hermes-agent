@@ -1377,3 +1377,29 @@ def claude_code_card_title(tool_name: str, args: dict | None) -> str | None:
         words = " ".join(w for w in (server, tool) if w).replace("_", " ").replace("-", " ").strip()
         return (words[:1].upper() + words[1:]) if words else None
     return None
+
+
+def _basename(value: Any) -> str:
+    text = str(value or "").replace("\\", "/").rstrip("/")
+    return text.rsplit("/", 1)[-1][:120]
+
+
+def claude_code_card_output(tool_name: str, args: dict | None, result: Any) -> dict[str, Any]:
+    """Short result summary for a Claude Code tool card: ``{"output": str, "sources": [...]}`` keys
+    only when there is something to show. File names (not full paths) and result counts; never
+    command output, file contents or search queries."""
+    name, args = str(tool_name or ""), (args if isinstance(args, dict) else {})
+    out: dict[str, Any] = {}
+    if name in ("Read", "NotebookRead", "Edit", "MultiEdit", "Write", "NotebookEdit"):
+        base = _basename(args.get("file_path") or args.get("notebook_path"))
+        if base:
+            out["output"] = base
+    elif name in ("Grep", "Glob", "LS"):
+        text = result if isinstance(result, str) else ""
+        n = sum(1 for ln in text.splitlines() if ln.strip() and not ln.startswith(("No ", "Found ")))
+        out["output"] = f"{n} result{'s' if n != 1 else ''} found" if n else "No results"
+    elif name == "WebFetch" and isinstance(args.get("url"), str):
+        url = args["url"]
+        host = url.split("//", 1)[-1].split("/", 1)[0][:80]
+        out["sources"] = [{"type": "url", "text": host or url[:80], "url": url}]
+    return out

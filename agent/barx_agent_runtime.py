@@ -144,6 +144,8 @@ class _Projector:
     def _relay_pending(self) -> None:
         text, self._pending_text = self._pending_text.strip(), ""
         if text:
+            # Narration that precedes more work is the agent's "thinking" step (a card row on Slack).
+            _call_guarded(getattr(self.agent, "tool_progress_callback", None), "_thinking", " ".join(text.split())[:280])
             _call_guarded(getattr(self.agent, "interim_assistant_callback", None), text)
 
     def acknowledge(self) -> None:

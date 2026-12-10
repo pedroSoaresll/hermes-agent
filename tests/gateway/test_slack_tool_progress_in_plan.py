@@ -257,3 +257,17 @@ async def test_agent_session_title_without_thread_or_title_is_ignored():
         {"channel": "C123", "thread_ts": "1.2", "title": "   "}
     )
     assert not getattr(adapter, "_agent_session_titles", {})
+
+
+def test_thinking_and_result_rows_carry_details_and_output():
+    runner = _Runner(_Ctx(slack_cards=True))
+    st = runner._TaskCardState(_FailingCardAdapter())
+    assert st.apply_event({"type": "thinking", "text": "Checking the best fix for dark mode."})
+    thinking = st.visible_tasks()[0]
+    assert thinking["title"] == "Thinking" and thinking["status"] == "complete"
+    assert thinking["details"] == "Checking the best fix for dark mode."
+    st.apply_event({"type": "tool.started", "tool_call_id": "g", "tool_name": "Grep", "title": "Searching the code"})
+    st.apply_event({"type": "tool.completed", "tool_call_id": "g", "tool_name": "Grep", "output": "3 results found"})
+    row = st.tasks["g"]
+    assert row["status"] == "complete" and row["output"] == "3 results found"
+    assert st.snapshot() != (st.plan_title,)
