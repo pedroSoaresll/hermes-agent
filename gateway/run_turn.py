@@ -981,10 +981,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 if is_buzz:
                     _progress_reply_in_thread = getattr(_adapter, "_reply_to_mode", "first") != "off"
                 else:
-                    # Relay lane: the adapter owns mode resolution; native lane: flat extra key.
+                    # Relay lane: the adapter owns mode resolution; native lane: per-chat hook, else flat key.
+                    _chat_fn = getattr(type(_adapter), "reply_in_thread_for", None)
                     _mode_fn = getattr(_adapter, "_effective_reply_in_thread", None)
                     _progress_reply_in_thread = bool(
-                        _mode_fn() if callable(_mode_fn) else _adapter.config.extra.get("reply_in_thread", True)
+                        _chat_fn(_adapter, source.chat_id) if callable(_chat_fn)
+                        else _mode_fn() if callable(_mode_fn) else _adapter.config.extra.get("reply_in_thread", True)
                     )
             except Exception:
                 _progress_reply_in_thread = True

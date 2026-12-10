@@ -14,6 +14,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -32,6 +33,11 @@ _CARD_NOTE = (
     "End with the handoff summary. If you cannot finish without a person's input, start the final reply "
     "with \"BLOCKED: <what you need>\".]"
 )
+_CODE_CHANNEL_NOTE = (
+    "\n\n[This message comes from the Slack code channel opened for this work; your reply is posted there.]"
+)
+# barx-agent intercepts an MCP sign-in command or callback only when nothing follows it, so these get no note.
+_MCP_TEXT = re.compile(r"(?i)\bmcp\b|localhost:\d+/callback")
 _OUTBOX = "/var/lib/barx-agent/outbox"
 # A run that has produced no step this long (waiting for a slot, or only thinking) gets one anyway.
 _ACK_AFTER_S = 3.0
@@ -80,6 +86,8 @@ def conversation_key(agent: Any) -> tuple[str, str]:
     """(key, priority). A kanban card keeps its card, a Slack thread its session key, cron runs are batch."""
     if card := (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
         return f"card:{card}", "batch"
+    if origin := _code_channel_origin(agent):
+        return origin, "interactive"
     session_key = ""
     with suppress(Exception):
         from gateway.session_context import get_session_env
@@ -95,6 +103,15 @@ def _text_of(content: Any) -> str:
     if isinstance(content, list):
         return "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
     return str(content or "")
+
+
+def _code_channel_origin(agent: Any) -> str | None:
+    """The session that opened the Slack code channel this turn comes from, else None."""
+    if str(getattr(agent, "platform", "") or "") != "slack":
+        return None
+    from agent import barx_code_channels
+    from gateway.session_context import get_session_env
+    return barx_code_channels.origin_key(get_session_env("HERMES_SESSION_CHAT_ID", ""))
 
 
 def _call_guarded(fn: Any, *args: Any, **kwargs: Any) -> None:
@@ -319,7 +336,11 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
         watcher = threading.Thread(target=contextvars.copy_context().run, args=(watch_run,), daemon=True)
         watcher.start()
         try:
-            child.stdin.write(_text_of(user_message) + (_CARD_NOTE.format(card=card) if card else ""))
+            text = _text_of(user_message)
+            note = _CARD_NOTE.format(card=card) if card else ""
+            if not card and key == _code_channel_origin(agent) and not _MCP_TEXT.search(text):
+                note = _CODE_CHANNEL_NOTE
+            child.stdin.write(text + note)
             child.stdin.close()
             for line in child.stdout:
                 with suppress(ValueError):

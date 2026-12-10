@@ -42,6 +42,7 @@ from agent.compression_marker import ELISION_MARKER_MAX_LEN, elide
 from agent.i18n import t
 from agent.retry_utils import parse_retry_after_seconds
 from agent.secret_scope import get_secret
+from agent.barx_code_channels import is_code_channel, is_known as is_known_channel, remember as remember_channel
 from gateway.config import Platform, PlatformConfig
 from gateway.approval_actor import approval_refusal, clarify_refusal, refusal_text, slash_confirm_refusal
 from gateway.platforms._shared import (
@@ -2115,7 +2116,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     def _native_task_card_key(
         self, chat_id: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]]
     ) -> Optional[tuple[str, str, str]]:
-        thread_ts = self._resolve_thread_ts(reply_to, metadata)
+        thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
         if not thread_ts:
             return None
         return self._workspace_thread_key(
@@ -2339,7 +2340,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 # "(empty)" final responses are filtered upstream), the assistant thread status must not
                 # stay stuck on "is thinking..." (#24117).
                 return SendResult(success=True)
-            thread_ts = self._resolve_thread_ts(reply_to, metadata)
+            thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
             last_result = await self._post_long_output_as_canvas(chat_id, team_id, content, thread_ts)
             if last_result is None:
                 last_result = await self._post_chunks(chat_id, team_id, content, formatted, thread_ts)
@@ -2480,7 +2481,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return SendResult(success=False, error="chat_id and user_id are required")
         try:
             formatted = self.format_message(content)
-            thread_ts = self._resolve_thread_ts(reply_to, metadata)
+            thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
             kwargs = {"channel": chat_id, "user": user_id, "text": formatted, "mrkdwn": True}
             if thread_ts:
                 kwargs["thread_ts"] = thread_ts
@@ -2504,7 +2505,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         during long retry loops. The first call posts and the message ts is remembered; subsequent calls
         with the same (channel, thread, status_key) edit that message in place via ``chat.update``.
         """
-        thread_ts = self._resolve_thread_ts(None, metadata) or ""
+        thread_ts = self._resolve_thread_ts(None, metadata, chat_id) or ""
         key = (str(chat_id), str(thread_ts), str(status_key))
         cached_id = self._status_message_ids.get(key)
         if cached_id is not None:
@@ -2598,13 +2599,18 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         "method_deprecated", "not_authed", "streaming_not_allowed")
 
     def supports_draft_streaming(
-        self, chat_type: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> bool:
+        self, chat_type: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
+        chat_id: Optional[str] = None) -> bool:
         """Return whether Slack's native stream can preserve configured behavior."""
         if self._native_stream_unsupported:
             return False
         # chat.*Stream has no unfurl controls; configured unfurl behavior needs
         # the edit-based transport whose chat.postMessage carries them.
         if _slack_unfurl_kwargs(self.config.extra):
+            return False
+        # chat.startStream requires a thread_ts, which a flat code-channel reply has none of.
+        md = metadata or {}
+        if is_code_channel(chat_id) and not self._resolve_thread_ts(md.get("message_id"), md, chat_id):
             return False
         return self._app is not None
 
@@ -2731,7 +2737,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         md = metadata or {}
         team_id = self._metadata_team_id(md) or self.scope_id_for_chat(chat_id) or ""
         return self._workspace_thread_key(
-            team_id, chat_id, str(self._resolve_thread_ts(None, md) or ""))
+            team_id, chat_id, str(self._resolve_thread_ts(None, md, chat_id) or ""))
 
     @staticmethod
     def _mrkdwn_insensitive(text: str) -> str:
@@ -2879,7 +2885,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # Same synthetic-thread guard as sending: with reply_in_thread=false thread_id is the
             # message's own ts, and setStatus on it would open an assistant thread prematurely.
             thread_ts = self._resolve_thread_ts(
-                reply_to=metadata.get("message_id"), metadata=metadata)
+                reply_to=metadata.get("message_id"), metadata=metadata, chat_id=chat_id)
         if not thread_ts:
             return  # Can only set status in a thread context
         team_id = self._metadata_team_id(metadata) or self._channel_team.get(chat_id, "")
@@ -3137,14 +3143,40 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return event.get("user") not in self._slack_api_human_users()
         return False
 
+    async def _refresh_code_channel(self, channel_id: str, team_id: str) -> None:
+        """Learn whether ``channel_id`` is a code channel. An API error caches nothing, so it needs a mention."""
+        if not channel_id or is_known_channel(channel_id) or not getattr(self, "_app", None):
+            return
+        try:
+            client = self._get_client(channel_id, team_id=team_id or None)
+            payload = _slack_response_payload(await client.conversations_info(channel=channel_id))
+        except Exception as e:
+            logger.warning("[Slack] Code-channel lookup failed for %s: %s", channel_id, e)
+            return
+        if payload.get("ok") and isinstance(payload.get("channel"), dict):
+            bot_uid = self._team_bot_user_ids.get(team_id) or self._bot_user_id or ""
+            remember_channel(channel_id, payload["channel"], bot_uid)
+
+    async def handle_message(self, event: MessageEvent) -> None:
+        """Revived turns (restart auto-resume, background and plugin injections) are internal events that skip the
+        inbound handler, so learn their code channel here, before the runtime picks the session."""
+        if event.internal and event.source.chat_type != "dm":
+            await self._refresh_code_channel(event.source.chat_id, event.source.scope_id or "")
+        await super().handle_message(event)
+
+    def reply_in_thread_for(self, chat_id: Optional[str]) -> bool:
+        """``reply_in_thread`` for one chat: code channels are always flat."""
+        return not is_code_channel(chat_id) and bool(self.config.extra.get("reply_in_thread", True))
+
     def _resolve_thread_ts(
-        self, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None
+        self, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
+        chat_id: Optional[str] = None,
     ) -> Optional[str]:
         """thread_ts for an API call: metadata thread_id (parent ts) over reply_to (may be a child
         ts). With ``reply_in_thread: false`` top-level messages get flat replies."""
         # Inbound sets metadata.thread_id to the message's own ts for top-level messages
         # (session keying), so thread_id == reply_to means a synthetic thread → reply flat.
-        if not self.config.extra.get("reply_in_thread", True):
+        if not self.reply_in_thread_for(chat_id):
             md = metadata or {}
             existing_thread = md.get("thread_id") or md.get("thread_ts")
             if existing_thread and reply_to and existing_thread == reply_to:
@@ -3187,7 +3219,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
         chat_id = await self._dm_target(chat_id, metadata)
-        thread_ts = self._resolve_thread_ts(reply_to, metadata)
+        thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
         return await self._upload_with_retry(
             chat_id, file_path, os.path.basename(file_path), caption, thread_ts, metadata)
 
@@ -3202,7 +3234,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return SendResult(success=False, error=not_found_error)
         chat_id = await self._dm_target(chat_id, metadata)
         try:
-            thread_ts = self._resolve_thread_ts(reply_to, metadata)
+            thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
             label = f"{kind.capitalize()} upload"
             return await self._upload_with_retry(
                 chat_id, file_path, filename, caption, thread_ts, metadata, label)
@@ -3229,7 +3261,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             from utils.url_safety import create_ssrf_safe_async_client, is_safe_url as _is_safe_url
         except Exception:
             return await super().send_multiple_images(chat_id, images, metadata, human_delay)
-        thread_ts = self._resolve_thread_ts(None, metadata)
+        thread_ts = self._resolve_thread_ts(None, metadata, chat_id)
         CHUNK = 10
         chunks = [images[i : i + CHUNK] for i in range(0, len(images), CHUNK)]
         delivered = False
@@ -3776,7 +3808,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 async with client.stream("GET", image_url) as response:
                     response.raise_for_status()
                     content = await read_httpx_body_with_limit(response, media_type="image")
-            thread_ts = self._resolve_thread_ts(reply_to, metadata)
+            thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
             chat_id = await self._dm_target(chat_id, metadata)
             return await self._upload_with_retry(
                 chat_id, None, "image.png", caption, thread_ts, metadata, content=content,
@@ -4812,7 +4844,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # (Copilot on #15464).
         if event_thread_ts_raw and event_thread_ts_raw != ts:
             return event_thread_ts_raw
-        if self.config.extra.get("reply_in_thread", True):
+        if self.reply_in_thread_for(event.get("channel")):
             return ts
         return None
 
@@ -5152,6 +5184,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if self._early_reject_unauthorized(
                 user_id, channel_id, is_dm, thread_id=thread_ts, is_bot=sender_is_bot):
             return
+        if not is_dm:
+            # After the allowlist (no API call for strangers), before the mention gate; a code channel is flat.
+            await self._refresh_code_channel(channel_id, team_id)
+            thread_ts = self._session_thread_ts(event, ts, is_dm, assistant_meta)
         bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
         # Mentions may live only in Block Kit blocks.
         # See #52387.
@@ -5249,7 +5285,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # the gateway as a person and escape the bot loop guard. Cached by _peer_bot_drop.
             is_bot=self._event_declares_bot_sender(event) or await self._resolve_user_is_bot(
                 user_id, chat_id=channel_id, team_id=team_id))
-        source.shared_session = event.get("channel_type") == "mpim"  # a group DM keys "dm" but is shared
+        # A group DM keys "dm" but is shared; a code channel is one session for everyone in it.
+        source.shared_session = event.get("channel_type") == "mpim" or (not is_dm and is_code_channel(channel_id))
         from gateway.platforms.base import resolve_channel_skills
         # Remaining ``<@UID>`` are OTHER participants (own mention stripped
         # above); render as ``@DisplayName`` so the agent knows who is addressed.
@@ -5447,7 +5484,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         kwargs: dict[str, Any] = {
             "channel": chat_id, "text": text,
             "blocks": sanitize_blocks(blocks) if sanitize else blocks}
-        thread_ts = self._resolve_thread_ts(None, metadata)
+        thread_ts = self._resolve_thread_ts(None, metadata, chat_id)
         if thread_ts:
             kwargs["thread_ts"] = thread_ts
         team_id = self._metadata_team_id(metadata) if team_scoped else None
@@ -5459,7 +5496,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         flip the status back; ``_resume_status`` (or the hold expiring) returns it to ``processing``."""
         if not metadata or not _sdk_supports_agent_sessions():
             return
-        thread_ts = self._resolve_thread_ts(reply_to=metadata.get("message_id"), metadata=metadata)
+        thread_ts = self._resolve_thread_ts(
+            reply_to=metadata.get("message_id"), metadata=metadata, chat_id=chat_id)
         if not thread_ts:
             return
         team_id = self._metadata_team_id(metadata) or self._channel_team.get(chat_id, "")
@@ -5705,7 +5743,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             chat_id, team_id=self._metadata_team_id(metadata)
         )
         try:
-            thread_ts = self._resolve_thread_ts(None, metadata)
+            thread_ts = self._resolve_thread_ts(None, metadata, chat_id)
 
             try:
                 from hermes_cli.providers import get_label
@@ -6679,6 +6717,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         source = self.build_source(
             chat_id=channel_id, chat_type="dm" if is_dm else "group", user_id=user_id,
             thread_id=thread_id, scope_id=team_id or None)
+        source.shared_session = not is_dm and is_code_channel(channel_id)  # same key as its messages
         from gateway.platforms.base import resolve_channel_skills
         event = MessageEvent(
             text=text,
@@ -6977,7 +7016,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     def _slack_is_free_channel(self, channel_id: str) -> bool:
         """Does ``channel_id`` admit messages without an @mention?"""
         return channel_id not in self._slack_require_mention_channels() and (
-            channel_id in self._slack_free_response_channels() or not self._slack_require_mention())
+            channel_id in self._slack_free_response_channels() or is_code_channel(channel_id)
+            or not self._slack_require_mention())
 
     def _slack_reply_expected(
         self, routing_text: str, bot_uid: Optional[str], *, channel_id: str, addressed: bool,
