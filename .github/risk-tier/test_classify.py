@@ -1589,8 +1589,9 @@ class Round7HashSyntaxCliTests(RepoCaseMixin, unittest.TestCase):
 # (exit 2): '#', spaces, tabs, CR, NBSP, form feed, U+2028 and every other non-ASCII character. Each finding has a
 # red test, which failed on cf5ae27, and a green one. A guard passes on both sides.
 
+# Round 9 removed [ ] { } ! from the allowlist (see the Round 9 section at the end of this file), so they are not in GLOB_ALLOWED.
 GLOB_ALLOWED = (
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./*?[]!{},@+~"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./*?,@+~"
 )
 
 
@@ -1671,6 +1672,39 @@ class Round8GlobAllowlistTests(unittest.TestCase):
         spec = classify.parse_config(class_text).classes["a"]
         self.assertTrue(spec.paths[0].fullmatch(literal))
 
+    def test_brackets_braces_and_bang_are_refused_in_every_glob_list(self) -> None:
+        # Round 9, finding 1: glob_regex escapes [ ] { } ! as literal text, so an exclusion written with one of them
+        # matched nothing and dropped silently. Each one now refuses the config (exit 2) in every glob list.
+        for char in "[]{}!":
+            value = f"docs/x{char}y.md"
+            cases = (
+                ("allow_paths", _with_allow_paths_entry(f'  - "{value}"')),
+                (
+                    "allow_except",
+                    _with_real_entry('  - "**/*secret*/**"\n', f'  - "**/x{char}y"'),
+                ),
+                (
+                    "classes",
+                    f'version: 1\nclasses:\n  a:\n    paths:\n      - "{value}"\n',
+                ),
+                (
+                    "review",
+                    'version: 1\nclasses:\n  a:\n    paths:\n      - ".env"\n'
+                    f'review:\n  b:\n    paths:\n      - "{value}"\n',
+                ),
+                (
+                    "generated",
+                    'version: 1\ngenerated:\n  - "' + value + '"\n'
+                    'classes:\n  a:\n    paths:\n      - ".env"\n',
+                ),
+            )
+            for where, text in cases:
+                with self.subTest(char=char, where=where):
+                    with self.assertRaisesRegex(
+                        classify.ClassifierError, "not an allowed glob character"
+                    ):
+                        classify.parse_config(text)
+
     def test_real_config_parses_and_its_agent_instruction_files_are_held(self) -> None:
         # Guard: the real risk-tiers.yml uses only allowed characters, so it parses. docs/AGENTS.md and docs/HERMES.md
         # are held, and docs/guide.md is permitted.
@@ -1745,6 +1779,131 @@ class Round8GlobAllowlistCliTests(RepoCaseMixin, unittest.TestCase):
         text = _with_allow_paths_entry('  - "docs/my notes/**/*.md"')
         proc = self._run(self._add_docs_file("guide.md"), config=self._alt_config(text))
         self._assert_refused(proc, "not an allowed glob character")
+
+
+# ---- Round 9 (review of 5250d60). Two findings, each with a red test that fails on 5250d60 and a green one.
+# Finding 1 (HIGH, fail-open): [ ] { } ! were on the allowlist, but glob_regex escapes them as literal text, so an
+# exclusion written with one of them matched nothing and the file it was meant to hold was permitted. They are refused
+# now, and the allowlist is ASCII letters, digits and _ - . / * ? , @ + ~.
+# Finding 2 (LOW): an unquoted value was trimmed with Python strip(), which also removes NBSP, U+2028 and the other
+# Unicode spaces, so an edge character was dropped with exit 0. Only spaces are trimmed now, and an unquoted value
+# that holds a character outside printable ASCII is refused. Quoted values keep their refusal.
+
+
+class Round9BracketCliTests(RepoCaseMixin, unittest.TestCase):
+    """Round-9 finding 1, end to end: a bracket, brace or bang in an exclusion refuses the config (exit 2)."""
+
+    def _alt_config(self, text: str) -> pathlib.Path:
+        path = self.tmp / "alt-risk-tiers.yml"
+        path.write_bytes(text.encode("utf-8"))
+        return path
+
+    def _add_docs_file(self, name: str) -> str:
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs" / name).write_text("text\n", encoding="utf-8")
+        return self._commit(f"add {name}")
+
+    def _assert_refused(
+        self, proc: subprocess.CompletedProcess[str], reason: str
+    ) -> None:
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertEqual(proc.stdout, "")
+        self.assertTrue(proc.stderr.startswith("error:"), proc.stderr)
+        self.assertIn(reason, proc.stderr)
+
+    def test_bracket_in_an_allow_except_glob_fails_closed_through_the_cli(self) -> None:
+        text = _with_real_entry('  - "**/*secret*/**"\n', '  - "**/*[Ss]ecret*"')
+        proc = self._run(
+            self._add_docs_file("secret.md"), config=self._alt_config(text)
+        )
+        self._assert_refused(proc, "not an allowed glob character")
+
+    def test_brace_in_an_allow_except_glob_fails_closed_through_the_cli(self) -> None:
+        text = _with_real_entry('  - "**/*secret*/**"\n', '  - "docs/{a,b}.md"')
+        proc = self._run(self._add_docs_file("a.md"), config=self._alt_config(text))
+        self._assert_refused(proc, "not an allowed glob character")
+
+    def test_bang_in_an_allow_except_glob_fails_closed_through_the_cli(self) -> None:
+        text = _with_real_entry('  - "**/*secret*/**"\n', '  - "!"')
+        proc = self._run(self._add_docs_file("guide.md"), config=self._alt_config(text))
+        self._assert_refused(proc, "not an allowed glob character")
+
+    def test_comma_glob_in_allow_paths_is_still_accepted_through_the_cli(self) -> None:
+        # Guard: a comma has no special meaning in glob_regex, so it stays on the allowlist.
+        text = _with_allow_paths_entry('  - "docs/a,b.md"')
+        proc = self._run(self._add_docs_file("a,b.md"), config=self._alt_config(text))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIs(json.loads(proc.stdout)["merge_permitted"], True)
+
+    def test_real_config_still_parses_and_holds_the_agent_files(self) -> None:
+        # Guard: the real risk-tiers.yml parses, docs/AGENTS.md and docs/HERMES.md are held, docs/guide.md is permitted.
+        proc = self._run(self._add_docs_file("guide.md"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIs(json.loads(proc.stdout)["merge_permitted"], True)
+        classify.parse_config(REAL_CONFIG_TEXT)
+        for path in ("docs/AGENTS.md", "docs/HERMES.md"):
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertIn(path, verdict["off_allowlist"])
+
+
+class Round9EdgeWhitespaceTests(unittest.TestCase):
+    """Round-9 finding 2: an unquoted value that holds a non-printable-ASCII character is refused, never trimmed."""
+
+    def test_unquoted_value_with_a_trailing_nbsp_is_refused(self) -> None:
+        text = _with_real_entry('  - "**/*secret*/**"\n', "  - **/ghost.md\u00a0")
+        with self.assertRaisesRegex(classify.ClassifierError, "printable ASCII"):
+            classify.parse_config(text)
+
+    def test_unquoted_value_with_a_leading_u2028_is_refused(self) -> None:
+        text = _with_real_entry('  - "**/*secret*/**"\n', "  - \u2028**/ghost.md")
+        with self.assertRaisesRegex(classify.ClassifierError, "printable ASCII"):
+            classify.parse_config(text)
+
+    def test_edge_unicode_whitespace_is_refused_in_every_unquoted_position(
+        self,
+    ) -> None:
+        cases = (
+            (
+                "allow_paths value, trailing U+2028",
+                _with_allow_paths_entry("  - docs/x.md\u2028"),
+            ),
+            (
+                "list item, NBSP after the dash",
+                _with_allow_paths_entry("  - \u00a0docs/x.md"),
+            ),
+            (
+                "quoted value, NBSP after the closing quote",
+                _with_allow_paths_entry('  - "docs/x.md"\u00a0'),
+            ),
+            (
+                "key value, trailing NBSP",
+                'version: 1\u00a0\nclasses:\n  a:\n    paths:\n      - ".env"\n',
+            ),
+            (
+                "key and value separator, NBSP",
+                'version:\u00a01\nclasses:\n  a:\n    paths:\n      - ".env"\n',
+            ),
+            (
+                "key line, trailing NBSP after the colon",
+                'version: 1\nrepo:\u00a0x\nclasses:\n  a:\n    paths:\n      - ".env"\n',
+            ),
+        )
+        for where, text in cases:
+            with self.subTest(where=where):
+                with self.assertRaises(classify.ClassifierError):
+                    classify.parse_config(text)
+
+    def test_comma_glob_is_accepted_and_matches_its_path(self) -> None:
+        # Guard: docs/a,b.md is an allow_paths entry that matches its own path and permits it.
+        text = _with_allow_paths_entry('  - "docs/a,b.md"')
+        config = classify.parse_config(text)
+        self.assertTrue(config.allow_paths[0].fullmatch("docs/a,b.md"))
+        self.assertIs(
+            _verdict([_fc("docs/a,b.md", 1, 0)], config_text=text)["merge_permitted"],
+            True,
+        )
 
 
 if __name__ == "__main__":
