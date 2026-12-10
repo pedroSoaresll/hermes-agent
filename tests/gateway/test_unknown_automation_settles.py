@@ -265,3 +265,26 @@ async def test_lost_automation_worker_settles_on_its_own_exit_and_runs_the_queue
         assert statuses[follower.admission_id][0] == 'terminal'
     finally:
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_pure_relay_settles_a_persons_lost_turn_and_asks_the_agent_again(tmp_path, monkeypatch):
+    """Under ``agent.runtime: barx_agent`` the Claude Code session keeps the conversation, so a restart must not
+    pause it for a manual /discard: the lost turn settles interrupted and its text runs again with a retry note,
+    once, behind the follower."""
+    from agent import barx_agent_runtime
+    monkeypatch.setattr(barx_agent_runtime, 'relay_only', lambda: True)
+    executed = []
+    store, authority, head_id, follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _person_head)
+    try:
+        assert _statuses(authority.persistence)[head_id] == ('terminal', 'interrupted')
+        authority._schedule(SessionRef('p', 's'))
+        live = authority.sessions['s']
+        await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
+        assert len(executed) == 2 and executed[0] == 'FOLLOWER'
+        assert executed[1].startswith('[System note: your previous attempt') and executed[1].endswith('HEAD')
+        replays = [r for r in authority.persistence.admissions.list(session_id='s', pending_only=False)
+                   if r.request_id.startswith('restart-replay:')]
+        assert len(replays) == 1
+    finally:
+        store.close_all_db_handles()
