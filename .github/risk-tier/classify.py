@@ -56,6 +56,10 @@ Round 5: so does a path with a backslash (a Windows separator). A path with a do
 a directory whose name begins with ``.``) is never on the allowlist; see the ``allow_except`` comments in
 risk-tiers.yml.
 
+Round 6: the config parser refuses, rather than reads, a trailing ``#`` comment, an unclosed quote and text after a
+closing quote. A comment kept in a glob matches nothing, so its exclusion would be dropped silently. Comments go on
+their own line. The token shapes also cover Stripe test-mode and restricted keys (sk_test_, rk_live_, rk_test_).
+
 ``merge_permitted`` says whether the tier lets an agent merge. T1: only when the allowlist passes and
 nothing holds. T2: only when size_exempt, the allowlist passes and nothing holds. L4: only when every
 matched class sets ``merge_permitted: true`` (none does in this config), the size is within budget or
@@ -106,6 +110,8 @@ CONFIG_KEYS = frozenset(
 CLASS_KEYS = frozenset({"description", "paths", "content", "merge_permitted"})
 REVIEW_KEYS = CLASS_KEYS | {"holds_merge"}
 _KEY_LINE = re.compile(r"([A-Za-z_][\w-]*):(?:\s+(.*))?")
+# A '#' that starts a plain value, or follows whitespace in it, begins a comment (round 6: refused, see _scalar).
+_COMMENT_START = re.compile(r"(?:^|\s)#")
 # Matched on squashed text (whitespace removed, see _squash), so a header split across lines or padded
 # with spaces still matches. The header is matched in any case.
 _PEM_HEADER = re.compile(r"-----BEGIN[A-Z0-9]*PRIVATEKEY(?:BLOCK)?-----", re.IGNORECASE)
@@ -121,7 +127,7 @@ _SQUASHED_SHAPE = re.compile(
     r"|sk-ant-[A-Za-z0-9_-]{20,}"
     r"|sk-proj-[A-Za-z0-9_-]{20,}"
     r"|sk-[A-Za-z0-9]{48,}"
-    r"|sk_live_[A-Za-z0-9]{24,}"
+    r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}"
     r"|AIza[0-9A-Za-z_-]{35,}"
 )
 # The escapes git uses when it C-quotes a path in a patch header.
@@ -153,7 +159,7 @@ def _text_has_private_key(text: str) -> bool:
 
 
 def _text_has_token_shape(text: str) -> bool:
-    """True when the joined text holds a token-shaped string (AWS, GitHub, GitHub PAT, Slack, Anthropic, OpenAI, Stripe live, Google)."""
+    """True when the joined text holds a token-shaped string (AWS, GitHub, GitHub PAT, Slack, Anthropic, OpenAI, Stripe secret and restricted keys in live and test mode, Google)."""
     return _SQUASHED_SHAPE.search(_squash(text)) is not None
 
 
@@ -271,9 +277,33 @@ def _tokenize(text: str) -> list[_Line]:
     return lines
 
 
-def _scalar(text: str) -> object:
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
-        return text[1:-1]
+def _scalar(text: str, number: int) -> object:
+    """Read one config value: a quoted string, a boolean, an integer or a plain string.
+
+    A quoted value must end at its closing quote, and a '#' inside the quotes is part of the value. Outside
+    the quotes a comment is refused, not read: a trailing comment would stay in a glob and match nothing,
+    so the exclusion it belonged to would be dropped without a word.
+    """
+    if text[:1] in ('"', "'"):
+        close = text.find(text[0], 1)
+        if close == -1:
+            raise ClassifierError(f"config line {number}: unclosed quote in {text!r}")
+        tail = text[close + 1 :].strip()
+        if tail.startswith("#"):
+            raise ClassifierError(
+                f"config line {number}: a trailing '#' comment is not allowed; "
+                "put comments on their own line"
+            )
+        if tail:
+            raise ClassifierError(
+                f"config line {number}: text after the closing quote is not allowed"
+            )
+        return text[1:close]
+    if _COMMENT_START.search(text):
+        raise ClassifierError(
+            f"config line {number}: a trailing '#' comment is not allowed; "
+            "put comments on their own line"
+        )
     if text in ("true", "false"):
         return text == "true"
     if re.fullmatch(r"-?[0-9]+", text):
@@ -290,7 +320,7 @@ def _list_block(
         text, number = lines[i][1], lines[i][2]
         if not text.startswith("- "):
             raise ClassifierError(f"config line {number}: expected a list item")
-        items.append(_scalar(text[2:].strip()))
+        items.append(_scalar(text[2:].strip(), number))
         i += 1
     return items, i
 
@@ -310,7 +340,7 @@ def _map_block(
             raise ClassifierError(f"config line {number}: duplicate key {key!r}")
         i += 1
         if rest:
-            mapping[key] = _scalar(rest)
+            mapping[key] = _scalar(rest, number)
         elif i < len(lines) and lines[i][0] > indent:
             mapping[key], i = _block(lines, i, lines[i][0])
         else:
