@@ -51,6 +51,15 @@ FAKE = textwrap.dedent('''
             time.sleep(0.05)
         open(log + ".seen", "w").write(str(os.path.exists(log + ".go")))
         finish(); sys.exit(0)
+    if mode == "talky":
+        # status replies between steps, the way a long review loop talks, then the final reply
+        def say(t): out({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}})
+        say("Reviewing PR 573"); use("t1", "Bash", {"command": "ls"}); done("t1", "a")
+        say("Fixing the findings"); say("   ")
+        use("t2", "Agent", {"prompt": "x"}); use("s1", "Bash", {"command": "ls"}, parent_tool_use_id="t2")
+        out({"type": "assistant", "message": {"content": [{"type": "text", "text": "subagent chatter"}]}, "parent_tool_use_id": "t2"})
+        say("All done")
+        out({"type": "result", "subtype": "success", "is_error": False, "result": "All done"}); sys.exit(0)
     if mode == "hang":
         out({"type": "system", "subtype": "init"}); time.sleep(60); sys.exit(0)
     out({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "Hel"}}})
@@ -410,3 +419,27 @@ def test_a_successful_run_leaves_the_working_step_succeeded():
     proj.close()
     assert len(done) == 1
     assert _detect_tool_failure("barx:working", done[0][-1])[0] is False
+
+
+def test_status_replies_reach_the_chat_before_the_run_ends(fake, monkeypatch):
+    """A long run used to show only 'working' until exit: earlier replies are relayed as interim messages, the last
+    one stays the final reply (never duplicated), blank text and a subagent's own chatter are not relayed."""
+    agent = FakeAgent()
+    agent.interim = []
+    agent.interim_assistant_callback = lambda text, **kw: agent.interim.append(text)
+    result, _ = _run(fake, monkeypatch, agent, mode="talky")
+    assert agent.interim == ["Reviewing PR 573", "Fixing the findings"]
+    assert result["final_response"] == "All done"
+
+
+def test_runs_without_an_interim_callback_still_work(fake, monkeypatch):
+    result, _ = _run(fake, monkeypatch, FakeAgent(), mode="talky")
+    assert result["final_response"] == "All done"
+
+
+def test_run_time_cap_stops_the_run_and_says_so(fake, monkeypatch):
+    monkeypatch.setattr(rt, "_agent_cfg", lambda: {"barx_agent": {"max_run_s": 1}})
+    agent = FakeAgent()
+    result, _ = _run(fake, monkeypatch, agent, mode="hang")
+    assert not result["completed"] and "exceeded" in result["error"] and "1s" in result["error"]
+    assert not result["interrupted"]
