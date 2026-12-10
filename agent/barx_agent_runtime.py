@@ -63,6 +63,14 @@ def relay_only() -> bool:
 RELAY_CONTROL_COMMANDS = frozenset({"stop", "new", "reset"})
 
 
+def _max_run_s() -> float:
+    """Wall-clock cap for one run, in seconds; 0 (default) means none. Opt in with ``agent.barx_agent.max_run_s``."""
+    try:
+        return max(0.0, float((_agent_cfg().get("barx_agent") or {}).get("max_run_s") or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _command() -> list[str]:
     cmd = (_agent_cfg().get("barx_agent") or {}).get("command")
     return [str(c) for c in cmd] if isinstance(cmd, list) and cmd else list(DEFAULT_COMMAND)
@@ -112,6 +120,14 @@ class _Projector:
         self._ack_lock = threading.Lock()
         self._ack_open = False
         self._moved = False
+        # The newest status text of the main agent: relayed when it is superseded, never when it is the last (the
+        # final reply carries that one).
+        self._pending_text = ""
+
+    def _relay_pending(self) -> None:
+        text, self._pending_text = self._pending_text.strip(), ""
+        if text:
+            _call_guarded(getattr(self.agent, "interim_assistant_callback", None), text)
 
     def acknowledge(self) -> None:
         with self._ack_lock:
@@ -142,15 +158,20 @@ class _Projector:
                 if delta.get("type") == "text_delta" and delta.get("text"):
                     _call_guarded(getattr(self.agent, "_fire_stream_delta", None), delta["text"])
             elif kind in ("assistant", "user"):
+                if kind == "assistant":
+                    self._relay_pending()
                 for block in (event.get("message") or {}).get("content") or []:
                     if not isinstance(block, dict):
                         continue
+                    if kind == "assistant" and block.get("type") == "text":
+                        self._pending_text += str(block.get("text") or "")
                     if kind == "assistant" and block.get("type") == "tool_use":
                         self._tool_started(block)
                     elif kind == "user" and block.get("type") == "tool_result":
                         self._tool_finished(block)
             elif kind == "result":
                 self.result = event
+                self._pending_text = ""
                 self.final_text = str(event.get("result") or "")
                 self.settle(failed=bool(event.get("is_error")))
         with suppress(Exception):
@@ -249,6 +270,8 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
     argv = [*_command(), "run", "--key", key, "--priority", priority, *(["--new"] if new_session else [])]
     projector = _Projector(agent)
     started = time.monotonic()
+    max_run = _max_run_s()
+    capped = threading.Event()
     error: str | None = None
     interrupted = False
     try:
@@ -262,6 +285,11 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
         def watch_run() -> None:
             while not stop.wait(0.5):
                 if getattr(agent, "_interrupt_requested", False):
+                    with suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGTERM)
+                    return
+                if max_run and time.monotonic() - started >= max_run:
+                    capped.set()
                     with suppress(ProcessLookupError):
                         os.killpg(child.pid, signal.SIGTERM)
                     return
@@ -288,6 +316,8 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
         if projector.result is None or projector.result.get("is_error"):
             error = (f"barx-agent exited {code}: {stderr.strip() or (projector.result or {}).get('result', '')}"
                      if not interrupted else None)
+            if capped.is_set():
+                error = f"the run exceeded the {max_run:g}s run-time cap and was stopped; its commits and pushed work stay"
     text, files = deliverable_files(projector.final_text)
     final = "\n".join([text, *_media_lines(key, files)]).strip() if files else text
     if error and not final:
