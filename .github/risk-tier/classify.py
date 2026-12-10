@@ -58,7 +58,9 @@ risk-tiers.yml.
 
 Round 6: the config parser refuses, rather than reads, a trailing ``#`` comment, an unclosed quote and text after a
 closing quote. A comment kept in a glob matches nothing, so its exclusion would be dropped silently. Comments go on
-their own line. The token shapes also cover Stripe test-mode and restricted keys (sk_test_, rk_live_, rk_test_).
+their own line. Round 7: a ``#`` outside quotes is refused wherever it sits in a value, and a ``#`` in an allow_paths
+or allow_except entry is refused even when quoted. The token shapes also cover Stripe test-mode and restricted keys
+(sk_test_, rk_live_, rk_test_).
 
 ``merge_permitted`` says whether the tier lets an agent merge. T1: only when the allowlist passes and
 nothing holds. T2: only when size_exempt, the allowlist passes and nothing holds. L4: only when every
@@ -110,8 +112,6 @@ CONFIG_KEYS = frozenset(
 CLASS_KEYS = frozenset({"description", "paths", "content", "merge_permitted"})
 REVIEW_KEYS = CLASS_KEYS | {"holds_merge"}
 _KEY_LINE = re.compile(r"([A-Za-z_][\w-]*):(?:\s+(.*))?")
-# A '#' that starts a plain value, or follows whitespace in it, begins a comment (round 6: refused, see _scalar).
-_COMMENT_START = re.compile(r"(?:^|\s)#")
 # Matched on squashed text (whitespace removed, see _squash), so a header split across lines or padded
 # with spaces still matches. The header is matched in any case.
 _PEM_HEADER = re.compile(r"-----BEGIN[A-Z0-9]*PRIVATEKEY(?:BLOCK)?-----", re.IGNORECASE)
@@ -281,8 +281,9 @@ def _scalar(text: str, number: int) -> object:
     """Read one config value: a quoted string, a boolean, an integer or a plain string.
 
     A quoted value must end at its closing quote, and a '#' inside the quotes is part of the value. Outside
-    the quotes a comment is refused, not read: a trailing comment would stay in a glob and match nothing,
-    so the exclusion it belonged to would be dropped without a word.
+    the quotes a '#' is refused, not read, whether it starts the value, follows whitespace or is glued to a
+    character (round 7): a comment would stay in a glob and match nothing, so the exclusion it belonged to
+    would be dropped without a word. allow_paths and allow_except also refuse a quoted '#' (see _globs).
     """
     if text[:1] in ('"', "'"):
         close = text.find(text[0], 1)
@@ -299,10 +300,10 @@ def _scalar(text: str, number: int) -> object:
                 f"config line {number}: text after the closing quote is not allowed"
             )
         return text[1:close]
-    if _COMMENT_START.search(text):
+    if "#" in text:
         raise ClassifierError(
-            f"config line {number}: a trailing '#' comment is not allowed; "
-            "put comments on their own line"
+            f"config line {number}: a '#' outside quotes is not allowed; a trailing '#' comment "
+            "is refused, so put comments on their own line"
         )
     if text in ("true", "false"):
         return text == "true"
@@ -462,10 +463,19 @@ def parse_config(text: str) -> Config:
 
 
 def _globs(top: Mapping[str, object], key: str) -> tuple[re.Pattern[str], ...]:
-    """Compile a list of globs from the config. Matching is case-insensitive, as for the class paths."""
-    return tuple(
-        glob_regex(glob, ignore_case=True) for glob in _str_list(top.get(key), key)
-    )
+    """Compile a list of globs from the config. Matching is case-insensitive, as for the class paths.
+
+    Round 7: an entry with a '#' is refused, quoted or not. No allow_paths or allow_except entry needs one, and a
+    '#' in an exclusion matches a literal '#', so the rule the author meant would be dropped without a word.
+    """
+    globs = _str_list(top.get(key), key)
+    for glob in globs:
+        if "#" in glob:
+            raise ClassifierError(
+                f"config: {key} entry {glob!r} has a '#'; comments go on their own line, "
+                "and no allow_paths or allow_except entry needs a '#'"
+            )
+    return tuple(glob_regex(glob, ignore_case=True) for glob in globs)
 
 
 def _git(repo: pathlib.Path, *args: str) -> bytes:

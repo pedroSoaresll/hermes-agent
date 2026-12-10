@@ -1,7 +1,8 @@
 # Merge risk tiers for pedroSoaresll/hermes-agent. Data only.
 #
-# Comments go on their own line. A trailing comment after a value, an unclosed quote or text after a closing
-# quote refuses the whole file (round 6): classify.py exits 2 rather than read the comment as part of a glob.
+# Comments go on their own line. A '#' outside quotes (a trailing comment, or one glued to a value), an unclosed
+# quote or text after a closing quote refuses the whole file (rounds 6 and 7): classify.py exits 2 rather than
+# read the comment as part of a glob. In allow_paths and allow_except a quoted '#' is refused too (round 7).
 #
 # Read by .github/risk-tier/classify.py, a fork-specific copy (not the barx-workspace canonical one).
 # The spine's merge gate (barx-harness merge_gate.py, _classify) runs that classifier and this file
