@@ -2140,6 +2140,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         key = self._native_task_card_key(chat_id, reply_to, metadata)
         if key is None:
             return SendResult(success=False, error="No Slack thread target")
+        # extra.task_display_mode pins one look for every turn: "timeline" (task cards interleaved with
+        # text, Slack's code-channel look) or "plan" (one plan block); unset keeps the gateway's choice.
+        _forced = str(self.config.extra.get("task_display_mode") or "").strip().lower()
+        task_display_mode = _forced if _forced in {"plan", "timeline"} else task_display_mode
         mode = task_display_mode if task_display_mode in {"plan", "timeline"} else "plan"
         stream = self._native_task_card_streams.get(key)
         if stream is None or stream.stopped:

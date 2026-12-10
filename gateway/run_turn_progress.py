@@ -344,6 +344,10 @@ class GatewayTurnProgressMixin:
                 if ctx._thinking_enabled
                 else None
             )
+            if thinking_text and ctx._native_slack_task_cards:
+                # Native cards render it as a "Thinking" row (Slack thinking steps), not chat text.
+                ctx.progress_queue.put({"type": "thinking", "text": str(thinking_text)})
+                return
             if thinking_text:
                 ctx.progress_queue.put(
                     t("gateway.progress.thinking_prefix", text=thinking_text)
@@ -760,6 +764,14 @@ class GatewayTurnProgressMixin:
             event_type = raw.get("type") if isinstance(raw, dict) else None
             if event_type == "todo.updated":
                 return self._apply_todo_update(raw)
+            if event_type == "thinking":
+                if self.plan_mode or not raw.get("text"):
+                    return False
+                self.anonymous_seq += 1
+                task = self._upsert(f"thinking_{self.anonymous_seq}", "Thinking")
+                task["details"] = self._compact(raw["text"], 280)
+                task["status"] = "complete"
+                return True
             if event_type not in {"tool.started", "tool.completed"}:
                 return False
             if self.plan_mode:
