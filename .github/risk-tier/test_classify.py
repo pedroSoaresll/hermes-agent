@@ -1405,7 +1405,9 @@ class Round6ConfigSyntaxTests(unittest.TestCase):
         # Round 8 reverses the round-6 guard that a quoted '#' in a class path stays legal. A '#' is outside the
         # glob allowlist (owner ruling, round 8), so a class path with one is refused.
         text = 'version: 1\nclasses:\n  a:\n    paths:\n      - "docs/#notes/**/*.md"\n'
-        with self.assertRaisesRegex(classify.ClassifierError, "not an allowed glob character"):
+        with self.assertRaisesRegex(
+            classify.ClassifierError, "not an allowed glob character"
+        ):
             classify.parse_config(text)
 
     def test_real_config_parses_and_its_exclusions_still_hold(self) -> None:
@@ -1587,7 +1589,9 @@ class Round7HashSyntaxCliTests(RepoCaseMixin, unittest.TestCase):
 # (exit 2): '#', spaces, tabs, CR, NBSP, form feed, U+2028 and every other non-ASCII character. Each finding has a
 # red test, which failed on cf5ae27, and a green one. A guard passes on both sides.
 
-GLOB_ALLOWED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./*?[]!{},@+~"
+GLOB_ALLOWED = (
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./*?[]!{},@+~"
+)
 
 
 def _with_real_entry(anchor: str, entry: str) -> str:
@@ -1605,12 +1609,14 @@ class Round8GlobAllowlistTests(unittest.TestCase):
             'version: 1\nclasses:\n  a:\n    paths:\n      - ".env"\n'
             'review:\n  b:\n    paths:\n      - "docs/x.md # note"\n'
         )
-        with self.assertRaisesRegex(classify.ClassifierError, "not an allowed glob character"):
+        with self.assertRaisesRegex(
+            classify.ClassifierError, "not an allowed glob character"
+        ):
             classify.parse_config(text)
 
     def test_fullwidth_hash_glued_to_an_allow_except_glob_is_refused(self) -> None:
         # U+FF03 is not '#' to the comment check, so before round 8 it stayed in the glob and dropped the exclusion.
-        for entry in ('  - **/AGENTS.md\uff03note', '  - "**/AGENTS.md\uff03note"'):
+        for entry in ("  - **/AGENTS.md\uff03note", '  - "**/AGENTS.md\uff03note"'):
             with self.subTest(entry=entry):
                 with self.assertRaisesRegex(
                     classify.ClassifierError, "not an allowed glob character"
@@ -1628,21 +1634,31 @@ class Round8GlobAllowlistTests(unittest.TestCase):
             classify.parse_config(text)
 
     def test_space_inside_a_quoted_glob_is_refused(self) -> None:
-        with self.assertRaisesRegex(classify.ClassifierError, "not an allowed glob character"):
-            classify.parse_config(_with_allow_paths_entry('  - "docs/my notes/**/*.md"'))
+        with self.assertRaisesRegex(
+            classify.ClassifierError, "not an allowed glob character"
+        ):
+            classify.parse_config(
+                _with_allow_paths_entry('  - "docs/my notes/**/*.md"')
+            )
 
     def test_tab_inside_a_quoted_glob_is_refused(self) -> None:
         # Guard: _tokenize already refuses a tab on any config line, so this passes on both sides.
         with self.assertRaises(classify.ClassifierError):
-            classify.parse_config(_with_allow_paths_entry('  - "docs/my\tnotes/**/*.md"'))
+            classify.parse_config(
+                _with_allow_paths_entry('  - "docs/my\tnotes/**/*.md"')
+            )
 
-    def test_non_breaking_space_and_other_non_ascii_characters_are_refused(self) -> None:
+    def test_non_breaking_space_and_other_non_ascii_characters_are_refused(
+        self,
+    ) -> None:
         for char in ("\u00a0", "\u2028", "\x0c", "\u3000", "\u200b", "\u00e9"):
             with self.subTest(char=hex(ord(char))):
                 with self.assertRaisesRegex(
                     classify.ClassifierError, "not an allowed glob character"
                 ):
-                    classify.parse_config(_with_allow_paths_entry(f'  - "docs/x{char}y.md"'))
+                    classify.parse_config(
+                        _with_allow_paths_entry(f'  - "docs/x{char}y.md"')
+                    )
 
     def test_every_allowed_character_is_accepted(self) -> None:
         # Guard: a value built from every allowed character parses, in allow_paths and in a class path, and the
@@ -1680,19 +1696,25 @@ class Round8GlobAllowlistCliTests(RepoCaseMixin, unittest.TestCase):
         (self.repo / "docs" / name).write_text("text\n", encoding="utf-8")
         return self._commit(f"add {name}")
 
-    def _assert_refused(self, proc: subprocess.CompletedProcess[str], reason: str) -> None:
+    def _assert_refused(
+        self, proc: subprocess.CompletedProcess[str], reason: str
+    ) -> None:
         self.assertEqual(proc.returncode, 2, proc.stdout)
         self.assertEqual(proc.stdout, "")
         self.assertTrue(proc.stderr.startswith("error:"), proc.stderr)
         self.assertIn(reason, proc.stderr)
 
     def test_quoted_hash_in_a_class_path_fails_closed_through_the_cli(self) -> None:
-        text = _with_real_entry('      - ".github/risk-tiers.yml"\n', '      - "docs/x.md # note"')
+        text = _with_real_entry(
+            '      - ".github/risk-tiers.yml"\n', '      - "docs/x.md # note"'
+        )
         proc = self._run(self._add_docs_file("guide.md"), config=self._alt_config(text))
         self._assert_refused(proc, "not an allowed glob character")
 
     def test_quoted_hash_in_a_review_path_fails_closed_through_the_cli(self) -> None:
-        text = _with_real_entry('      - ".github/workflows/**"\n', '      - "docs/x.md # note"')
+        text = _with_real_entry(
+            '      - ".github/workflows/**"\n', '      - "docs/x.md # note"'
+        )
         proc = self._run(self._add_docs_file("guide.md"), config=self._alt_config(text))
         self._assert_refused(proc, "not an allowed glob character")
 
@@ -1701,14 +1723,22 @@ class Round8GlobAllowlistCliTests(RepoCaseMixin, unittest.TestCase):
     ) -> None:
         # Before round 8 this exits 0 with merge_permitted true, because docs/AGENTS.md is no longer excluded.
         text = _with_allow_except('  - "**/AGENTS.md\uff03note"')
-        proc = self._run(self._add_docs_file("AGENTS.md"), config=self._alt_config(text))
+        proc = self._run(
+            self._add_docs_file("AGENTS.md"), config=self._alt_config(text)
+        )
         self._assert_refused(proc, "not an allowed glob character")
 
-    def test_lone_carriage_return_before_a_hash_fails_closed_through_the_cli(self) -> None:
+    def test_lone_carriage_return_before_a_hash_fails_closed_through_the_cli(
+        self,
+    ) -> None:
         # Before round 8 read_text turned the CR into a line break, so the '#' line was a comment and the
         # classifier exited 0.
-        text = REAL_CONFIG_TEXT.replace('  - "**/AGENTS.md"\n', '  - "**/AGENTS.md"\r# note\n', 1)
-        proc = self._run(self._add_docs_file("AGENTS.md"), config=self._alt_config(text))
+        text = REAL_CONFIG_TEXT.replace(
+            '  - "**/AGENTS.md"\n', '  - "**/AGENTS.md"\r# note\n', 1
+        )
+        proc = self._run(
+            self._add_docs_file("AGENTS.md"), config=self._alt_config(text)
+        )
         self._assert_refused(proc, "carriage return")
 
     def test_space_inside_a_quoted_glob_fails_closed_through_the_cli(self) -> None:

@@ -62,6 +62,13 @@ their own line. Round 7: a ``#`` outside quotes is refused wherever it sits in a
 or allow_except entry is refused even when quoted. The token shapes also cover Stripe test-mode and restricted keys
 (sk_test_, rk_live_, rk_test_).
 
+Round 8 (owner ruling). Every glob, path and class value in the config (``generated``, ``allow_paths``,
+``allow_except`` and the ``paths`` of each class and review entry) may hold only the characters in GLOB_CHARACTERS
+after quote stripping: ASCII letters, digits and ``_ - . / * ? [ ] ! { } , @ + ~``. Any other character refuses the
+file with exit 2: a '#', a space, a tab, an NBSP, a form feed, U+2028 and every other non-ASCII character. A CR
+anywhere in the file also refuses it, because Python reads a lone CR as a line break and git and YAML readers do not.
+The cost: a value with another character, or a CRLF file, fails closed until it is rewritten.
+
 ``merge_permitted`` says whether the tier lets an agent merge. T1: only when the allowlist passes and
 nothing holds. T2: only when size_exempt, the allowlist passes and nothing holds. L4: only when every
 matched class sets ``merge_permitted: true`` (none does in this config), the size is within budget or
@@ -79,6 +86,7 @@ import dataclasses
 import json
 import pathlib
 import re
+import string
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -109,6 +117,9 @@ CONFIG_KEYS = frozenset(
         "allow_except",
     }
 )
+# Round 8 (owner ruling): the only characters a glob, path or class value may hold after its quotes are stripped. ASCII
+# only, so a '#', a space, a tab, a CR, an NBSP or any non-ASCII character is refused wherever it sits in such a value.
+GLOB_CHARACTERS = frozenset(string.ascii_letters + string.digits + "_-./*?[]!{},@+~")
 CLASS_KEYS = frozenset({"description", "paths", "content", "merge_permitted"})
 REVIEW_KEYS = CLASS_KEYS | {"holds_merge"}
 _KEY_LINE = re.compile(r"([A-Za-z_][\w-]*):(?:\s+(.*))?")
@@ -267,6 +278,11 @@ _Line = tuple[int, str, int]
 def _tokenize(text: str) -> list[_Line]:
     lines: list[_Line] = []
     for number, raw in enumerate(text.split("\n"), start=1):
+        if "\r" in raw:
+            # Round 8: a CR is a line break to Python's text mode and not to git or a YAML reader, so refuse it anywhere.
+            raise ClassifierError(
+                f"config line {number}: carriage returns are not allowed"
+            )
         if "\t" in raw:
             raise ClassifierError(f"config line {number}: tabs are not allowed")
         line = raw.rstrip()
@@ -283,7 +299,7 @@ def _scalar(text: str, number: int) -> object:
     A quoted value must end at its closing quote, and a '#' inside the quotes is part of the value. Outside
     the quotes a '#' is refused, not read, whether it starts the value, follows whitespace or is glued to a
     character (round 7): a comment would stay in a glob and match nothing, so the exclusion it belonged to
-    would be dropped without a word. allow_paths and allow_except also refuse a quoted '#' (see _globs).
+    would be dropped without a word. Every glob list also refuses a quoted '#' (round 8, see _glob_list).
     """
     if text[:1] in ('"', "'"):
         close = text.find(text[0], 1)
@@ -365,6 +381,26 @@ def _str_list(value: object, where: str) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _glob_list(value: object, where: str) -> tuple[str, ...]:
+    """Read a list of globs: strings that hold only the characters in GLOB_CHARACTERS (round 8, owner ruling).
+
+    Every glob list in the config is read here, so the allowlist covers ``generated``, ``allow_paths``,
+    ``allow_except`` and the ``paths`` of each class and review entry. The refusal names each bad character.
+    A '#' gets the comment hint too: a comment kept in a glob would match nothing and drop its exclusion silently.
+    """
+    globs = _str_list(value, where)
+    for glob in globs:
+        bad = sorted({char for char in glob if char not in GLOB_CHARACTERS})
+        if bad:
+            shown = ", ".join(ascii(char) for char in bad)
+            hint = "; comments go on their own line" if "#" in bad else ""
+            raise ClassifierError(
+                f"config: {where} entry {glob!a} has {shown}, which is not an allowed glob character "
+                f"(ASCII letters, digits and _ - . / * ? [ ] ! {{ }} , @ + ~){hint}"
+            )
+    return globs
+
+
 def _flag(body: Mapping[str, object], key: str, label: str, *, default: bool) -> bool:
     value = body.get(key, default)
     if not isinstance(value, bool):
@@ -386,7 +422,7 @@ def _class_specs(value: object, where: str, *, review: bool) -> dict[str, ClassS
         unknown = sorted(set(body) - allowed)
         if unknown:
             raise ClassifierError(f"config: {label} has unknown keys {unknown}")
-        paths = _str_list(body.get("paths"), f"{label}.paths")
+        paths = _glob_list(body.get("paths"), f"{label}.paths")
         content = _str_list(body.get("content"), f"{label}.content")
         if not paths and not content:
             # A class that matches nothing would silently drop out of the tier decision.
@@ -453,7 +489,7 @@ def parse_config(text: str) -> Config:
         size_budget=budget,
         size_budget_bytes=budget_bytes,
         generated=tuple(
-            glob_regex(glob) for glob in _str_list(top.get("generated"), "generated")
+            glob_regex(glob) for glob in _glob_list(top.get("generated"), "generated")
         ),
         classes=classes,
         review=review,
@@ -463,19 +499,14 @@ def parse_config(text: str) -> Config:
 
 
 def _globs(top: Mapping[str, object], key: str) -> tuple[re.Pattern[str], ...]:
-    """Compile a list of globs from the config. Matching is case-insensitive, as for the class paths.
+    """Compile an allow_paths or allow_except list. Matching is case-insensitive, as for the class paths.
 
-    Round 7: an entry with a '#' is refused, quoted or not. No allow_paths or allow_except entry needs one, and a
-    '#' in an exclusion matches a literal '#', so the rule the author meant would be dropped without a word.
+    The entries are read by _glob_list, so a '#' (round 7), a space or any other character outside GLOB_CHARACTERS
+    (round 8) refuses the file rather than sitting in a glob that matches nothing.
     """
-    globs = _str_list(top.get(key), key)
-    for glob in globs:
-        if "#" in glob:
-            raise ClassifierError(
-                f"config: {key} entry {glob!r} has a '#'; comments go on their own line, "
-                "and no allow_paths or allow_except entry needs a '#'"
-            )
-    return tuple(glob_regex(glob, ignore_case=True) for glob in globs)
+    return tuple(
+        glob_regex(glob, ignore_case=True) for glob in _glob_list(top.get(key), key)
+    )
 
 
 def _git(repo: pathlib.Path, *args: str) -> bytes:
@@ -962,7 +993,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.config
             else repo / ".github" / "risk-tiers.yml"
         )
-        config = parse_config(config_path.read_text(encoding="utf-8"))
+        # newline="" keeps a CR in the file, so _tokenize can refuse it. read_text would turn a lone CR into a line break.
+        with config_path.open(encoding="utf-8", newline="") as handle:
+            config = parse_config(handle.read())
         labels = _labels(args.labels_json)
         body = (
             pathlib.Path(args.body).read_text(encoding="utf-8", errors="replace")
