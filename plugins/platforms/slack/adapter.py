@@ -346,6 +346,7 @@ class _NativeTaskCardStream:
     # ``plan`` groups steps in one plan block (2+ steps, doc 45 §16.3); ``timeline`` renders a
     # single action as one task card. Fixed at chat.startStream; an expiry reopen reuses it.
     task_display_mode: str = "plan"
+    started_at: float = 0.0  # monotonic time of the current chat.startStream
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -1041,6 +1042,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     _STATUS_RETRY_MAX_SECONDS = 300.0  # ceiling for a server-supplied Retry-After
     _APPROVAL_RESOLVED_MAX = _CLARIFY_RESOLVED_MAX = _ACTIVE_STATUS_THREADS_MAX = 1000
     _CLARIFY_MESSAGE_MAX = 1000
+    _RETRY_EVENTS_MAX = 50
     # Tighter cap than the approval/clarify dicts: each entry holds the
     # full provider list, and a picker is only live for minutes.
     _MODEL_PICKER_STATE_MAX = 100
@@ -1093,6 +1095,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # clarify_id → (channel_id, message_ts, rendered_question) so the gateway can retire a
         # card whose clarify ended without a click (timeout, reset, superseding prose).
         self._clarify_messages: dict[str, tuple[str, str, str]] = {}
+        # Failed-turn retry buttons: message ts -> the inbound event to replay.
+        self._retry_events: dict[str, Any] = {}
         # Model picker state keyed by workspace message marker (team_id, ts) →
         # picker context (providers, session_key, on_model_selected, stage).
         # Mirrors _approval_resolved / _clarify_resolved: bounded, and the
@@ -1720,6 +1724,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             self._app.action(_action_id)(self._handle_slash_confirm_action)
         self._app.action("hermes_feedback")(self._handle_feedback_action)
         self._app.action(re.compile(r"^hermes_link_\d+$"))(self._handle_link_button_action)
+        self._app.action("hermes_retry")(self._handle_retry_action)
         # Clarify buttons (approval/clarify_gateway.py); indexed action IDs because
         # Block Kit requires unique IDs within an actions block.
         self._app.action(re.compile(r"^hermes_clarify_choice_\d+$"))(self._handle_clarify_action)
@@ -2156,6 +2161,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 return SendResult(success=False, error="Progress stream already stopped")
             try:
                 client = self._get_client(chat_id, team_id=stream.team_id)
+                if stream.stream_ts and time.monotonic() - stream.started_at > self._STREAM_ROTATE_SECONDS:
+                    # Slack ends a stream after 10 minutes (and was seen sealing near 5). Stop it
+                    # ourselves with session_status=processing, so the session stays "working",
+                    # and continue on a fresh card; every frame carries the full projection.
+                    with contextlib.suppress(Exception):
+                        await client.api_call("chat.stopStream", json={
+                            "channel": chat_id, "ts": stream.stream_ts, "session_status": "processing"})
+                    stream.stream_ts = ""
                 if not stream.stream_ts:
                     await self._start_native_task_card_stream(client, stream, metadata)
                 chunks: list[dict[str, Any]] = []
@@ -2193,6 +2206,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 logger.error("[Slack] Native task-card progress error: %s", exc, exc_info=True)
                 return SendResult(success=False, error=str(exc), retryable=True)
 
+    _STREAM_ROTATE_SECONDS = 240.0  # restart a card stream well before Slack's limit
+
     @staticmethod
     async def _start_native_task_card_stream(
         client, stream: _NativeTaskCardStream, metadata: Optional[dict[str, Any]]
@@ -2214,12 +2229,13 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             stream.stream_ts = str(result.get("ts") or result.get("message_ts") or "")
         if not stream.stream_ts:
             raise RuntimeError("Slack startStream returned no stream timestamp")
+        stream.started_at = time.monotonic()
 
     @staticmethod
     def _task_update_chunk(task: dict[str, str]) -> dict[str, Any]:
         """One ``task_update`` stream chunk; unknown statuses coerce to ``in_progress``."""
         status = str(task.get("status") or "in_progress")
-        status = status if status in {"in_progress", "complete", "error"} else "in_progress"
+        status = status if status in {"pending", "in_progress", "complete", "error"} else "in_progress"
         task_id = str(task.get("id") or task.get("task_id") or "task")
         chunk: dict[str, Any] = {
             "type": "task_update", "id": task_id, "title": str(task.get("title") or task_id)[:256],
@@ -3530,6 +3546,39 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         final = {ProcessingOutcome.SUCCESS: "white_check_mark", ProcessingOutcome.FAILURE: "x"}
         if outcome in final:
             await self._react(channel_id, ts, final[outcome], team_id, remove=False)
+        if outcome == ProcessingOutcome.FAILURE and self._extra_flag("error_next_steps"):
+            with contextlib.suppress(Exception):
+                await self._offer_retry(event, channel_id, ts, team_id)
+
+    async def _offer_retry(self, event: MessageEvent, channel_id: str, ts: str, team_id: str) -> None:
+        """Slack agent-design guide ("error handling"): after a failure offer next steps in a calm
+        tone instead of a bare ❌. Retry replays the original message; the text names the others."""
+        blocks = [
+            {"type": "section", "text": {"type": "mrkdwn", "text": t("platform.slack.error_next_steps")}},
+            {"type": "actions", "elements": [
+                self._button(t("platform.slack.error_retry")[:75], "hermes_retry", ts, style="primary")]}]
+        result = await self._post_interactive_blocks(
+            channel_id, t("platform.slack.error_next_steps"), blocks,
+            {"thread_id": getattr(event.source, "thread_id", None) or ts, "message_id": ts, "team_id": team_id})
+        msg_ts = result.get("ts", "")
+        if msg_ts:
+            self._retry_events[msg_ts] = event
+            self._trim_oldest_dict_entries(self._retry_events, self._RETRY_EVENTS_MAX)
+
+    async def _handle_retry_action(self, ack, body, action) -> None:
+        """Retry button: replay the failed message once, then retire the buttons."""
+        started = await self._begin_interaction(ack, body, action, "retry")
+        if started is None:
+            return
+        _team, _action_id, _value, message, msg_ts, channel_id, _name, _user = started
+        event = self._retry_events.pop(msg_ts, None)
+        if event is None:
+            return  # already retried, or the gateway restarted since
+        with contextlib.suppress(Exception):
+            await self._finalize_interactive_message(
+                channel_id, msg_ts, self._section_text(message), t("platform.slack.error_retrying"),
+                "retry", "retry")
+        await self.handle_message(event)
 
     # ----- User identity resolution -----
 

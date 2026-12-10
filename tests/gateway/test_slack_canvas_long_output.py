@@ -82,3 +82,56 @@ def test_task_update_chunk_carries_result_summary_and_sources():
     assert chunk["sources"] == [{"type": "url", "text": "example.com", "url": "https://example.com/x"}]
     bare = SlackAdapter._task_update_chunk({"id": "t2", "title": "x"})
     assert "output" not in bare and "sources" not in bare
+
+
+@pytest.mark.asyncio
+async def test_task_card_stream_is_rotated_before_slacks_limit():
+    a, client = _adapter()
+    calls = []
+
+    async def api(method, **kw):
+        calls.append((method, kw.get("json", {})))
+        return {"ok": True, "ts": f"9.{len(calls)}"}
+
+    client.api_call = AsyncMock(side_effect=api)
+    a._channel_team = {}
+    tasks = [{"id": "a", "title": "Step", "status": "pending"}]
+    meta = {"thread_id": THREAD}
+    await a.send_native_task_card_progress(CHAT, tasks, reply_to=THREAD, metadata=meta)
+    assert [m for m, _ in calls] == ["chat.startStream", "chat.appendStream"]
+    assert calls[1][1]["chunks"][-1]["status"] == "pending"
+    stream = next(iter(a._native_task_card_streams.values()))
+    stream.started_at -= a._STREAM_ROTATE_SECONDS + 1
+    await a.send_native_task_card_progress(CHAT, tasks, reply_to=THREAD, metadata=meta)
+    methods = [m for m, _ in calls]
+    assert methods[2:] == ["chat.stopStream", "chat.startStream", "chat.appendStream"]
+    assert calls[2][1]["session_status"] == "processing"
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_offers_retry_and_replays_the_message_once():
+    from types import SimpleNamespace
+
+    a, client = _adapter(error_next_steps=True)
+    sent = []
+
+    async def post(chat_id, text, blocks, metadata, **kw):
+        sent.append((text, blocks, metadata))
+        return {"ts": "5.5"}
+
+    a._post_interactive_blocks = post
+    a.handle_message = AsyncMock()
+    event = SimpleNamespace(source=SimpleNamespace(chat_id=CHAT, thread_id=THREAD))
+    await a._offer_retry(event, CHAT, "4.4", "T1")
+    assert sent and sent[0][1][1]["elements"][0]["action_id"] == "hermes_retry"
+    assert sent[0][2]["thread_id"] == THREAD and a._retry_events["5.5"] is event
+
+    async def begin(ack, body, action, kind, **kw):
+        return ("T1", "hermes_retry", "4.4", {"blocks": []}, "5.5", CHAT, "pedro", "U1")
+
+    a._begin_interaction = begin
+    a._finalize_interactive_message = AsyncMock()
+    await a._handle_retry_action(AsyncMock(), {}, {})
+    a.handle_message.assert_awaited_once_with(event)
+    await a._handle_retry_action(AsyncMock(), {}, {})  # second click is a no-op
+    assert a.handle_message.await_count == 1
