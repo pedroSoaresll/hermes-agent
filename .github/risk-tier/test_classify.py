@@ -1617,11 +1617,15 @@ class Round8GlobAllowlistTests(unittest.TestCase):
 
     def test_fullwidth_hash_glued_to_an_allow_except_glob_is_refused(self) -> None:
         # U+FF03 is not '#' to the comment check, so before round 8 it stayed in the glob and dropped the exclusion.
-        for entry in ("  - **/AGENTS.md\uff03note", '  - "**/AGENTS.md\uff03note"'):
+        # Round 9: an unquoted value is checked for printable ASCII before anything else, so the unquoted form gives
+        # that reason. The quoted form, which keeps its text, still gives the glob reason. Each form names its own.
+        cases = (
+            ("  - **/AGENTS.md\uff03note", "printable ASCII"),
+            ('  - "**/AGENTS.md\uff03note"', "not an allowed glob character"),
+        )
+        for entry, reason in cases:
             with self.subTest(entry=entry):
-                with self.assertRaisesRegex(
-                    classify.ClassifierError, "not an allowed glob character"
-                ):
+                with self.assertRaisesRegex(classify.ClassifierError, reason):
                     classify.parse_config(_with_allow_except(entry))
 
     def test_carriage_return_inside_a_quoted_glob_is_refused(self) -> None:

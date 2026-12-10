@@ -62,12 +62,15 @@ their own line. Round 7: a ``#`` outside quotes is refused wherever it sits in a
 or allow_except entry is refused even when quoted. The token shapes also cover Stripe test-mode and restricted keys
 (sk_test_, rk_live_, rk_test_).
 
-Round 8 (owner ruling). Every glob, path and class value in the config (``generated``, ``allow_paths``,
-``allow_except`` and the ``paths`` of each class and review entry) may hold only the characters in GLOB_CHARACTERS
-after quote stripping: ASCII letters, digits and ``_ - . / * ? [ ] ! { } , @ + ~``. Any other character refuses the
-file with exit 2: a '#', a space, a tab, an NBSP, a form feed, U+2028 and every other non-ASCII character. A CR
-anywhere in the file also refuses it, because Python reads a lone CR as a line break and git and YAML readers do not.
-The cost: a value with another character, or a CRLF file, fails closed until it is rewritten.
+Round 8 (owner ruling), narrowed in round 9. Every glob, path and class value in the config (``generated``,
+``allow_paths``, ``allow_except`` and the ``paths`` of each class and review entry) may hold only the characters in
+GLOB_CHARACTERS after quote stripping: ASCII letters, digits and ``_ - . / * ? , @ + ~``. Round 9 removed ``[ ] { } !``,
+because glob_regex escapes them as literal text, so an exclusion written with one of them matched nothing and dropped
+silently. Any other character refuses the file with exit 2: a '#', a space, a tab, an NBSP, a form feed, U+2028 and
+every other non-ASCII character. A CR anywhere in the file also refuses it, because Python reads a lone CR as a line
+break and git and YAML readers do not. Round 9 also trims only spaces from an unquoted value, so an edge NBSP or U+2028
+is refused rather than dropped. The cost: a value with another character, or a CRLF file, fails closed until it is
+rewritten.
 
 ``merge_permitted`` says whether the tier lets an agent merge. T1: only when the allowlist passes and
 nothing holds. T2: only when size_exempt, the allowlist passes and nothing holds. L4: only when every
@@ -117,12 +120,15 @@ CONFIG_KEYS = frozenset(
         "allow_except",
     }
 )
-# Round 8 (owner ruling): the only characters a glob, path or class value may hold after its quotes are stripped. ASCII
-# only, so a '#', a space, a tab, a CR, an NBSP or any non-ASCII character is refused wherever it sits in such a value.
-GLOB_CHARACTERS = frozenset(string.ascii_letters + string.digits + "_-./*?[]!{},@+~")
+# Round 8 (owner ruling), narrowed in round 9: the only characters a glob, path or class value may hold after its quotes
+# are stripped. ASCII only, so a '#', a space, a tab, a CR, an NBSP or any non-ASCII character is refused wherever it
+# sits in such a value. Round 9 removed [ ] { } !: glob_regex escapes them as literal text, so an exclusion written with
+# one of them matched nothing and dropped silently. A comma stays: glob_regex matches it literally, so it drops nothing.
+GLOB_CHARACTERS = frozenset(string.ascii_letters + string.digits + "_-./*?,@+~")
 CLASS_KEYS = frozenset({"description", "paths", "content", "merge_permitted"})
 REVIEW_KEYS = CLASS_KEYS | {"holds_merge"}
-_KEY_LINE = re.compile(r"([A-Za-z_][\w-]*):(?:\s+(.*))?")
+# Round 9: the separator after the colon is a space, not \s, so an NBSP there is refused rather than read as a separator.
+_KEY_LINE = re.compile(r"([A-Za-z_][\w-]*):(?:[ ]+(.*))?")
 # Matched on squashed text (whitespace removed, see _squash), so a header split across lines or padded
 # with spaces still matches. The header is matched in any case.
 _PEM_HEADER = re.compile(r"-----BEGIN[A-Z0-9]*PRIVATEKEY(?:BLOCK)?-----", re.IGNORECASE)
@@ -285,8 +291,10 @@ def _tokenize(text: str) -> list[_Line]:
             )
         if "\t" in raw:
             raise ClassifierError(f"config line {number}: tabs are not allowed")
-        line = raw.rstrip()
-        stripped = line.strip()
+        # Round 9: only spaces are trimmed. Python's strip() also removes NBSP, U+2028 and the other Unicode spaces, so an
+        # edge character of a value was dropped with exit 0. The line keeps it, and _scalar refuses the value.
+        line = raw.rstrip(" ")
+        stripped = line.lstrip(" ")
         if not stripped or stripped.startswith("#"):
             continue
         lines.append((len(line) - len(line.lstrip(" ")), stripped, number))
@@ -300,12 +308,14 @@ def _scalar(text: str, number: int) -> object:
     the quotes a '#' is refused, not read, whether it starts the value, follows whitespace or is glued to a
     character (round 7): a comment would stay in a glob and match nothing, so the exclusion it belonged to
     would be dropped without a word. Every glob list also refuses a quoted '#' (round 8, see _glob_list).
+    An unquoted value may hold only printable ASCII (round 9): a character outside it is refused, never trimmed.
     """
     if text[:1] in ('"', "'"):
         close = text.find(text[0], 1)
         if close == -1:
             raise ClassifierError(f"config line {number}: unclosed quote in {text!r}")
-        tail = text[close + 1 :].strip()
+        # Round 9: only spaces are trimmed, so an NBSP after the closing quote is text and is refused.
+        tail = text[close + 1 :].strip(" ")
         if tail.startswith("#"):
             raise ClassifierError(
                 f"config line {number}: a trailing '#' comment is not allowed; "
@@ -316,6 +326,12 @@ def _scalar(text: str, number: int) -> object:
                 f"config line {number}: text after the closing quote is not allowed"
             )
         return text[1:close]
+    bad = sorted({char for char in text if not " " <= char <= "~"})
+    if bad:
+        shown = ", ".join(ascii(char) for char in bad)
+        raise ClassifierError(
+            f"config line {number}: an unquoted value may hold only printable ASCII, and this one holds {shown}"
+        )
     if "#" in text:
         raise ClassifierError(
             f"config line {number}: a '#' outside quotes is not allowed; a trailing '#' comment "
@@ -337,7 +353,7 @@ def _list_block(
         text, number = lines[i][1], lines[i][2]
         if not text.startswith("- "):
             raise ClassifierError(f"config line {number}: expected a list item")
-        items.append(_scalar(text[2:].strip(), number))
+        items.append(_scalar(text[2:].strip(" "), number))
         i += 1
     return items, i
 
@@ -396,7 +412,7 @@ def _glob_list(value: object, where: str) -> tuple[str, ...]:
             hint = "; comments go on their own line" if "#" in bad else ""
             raise ClassifierError(
                 f"config: {where} entry {glob!a} has {shown}, which is not an allowed glob character "
-                f"(ASCII letters, digits and _ - . / * ? [ ] ! {{ }} , @ + ~){hint}"
+                f"(ASCII letters, digits and _ - . / * ? , @ + ~){hint}"
             )
     return globs
 
