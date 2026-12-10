@@ -666,7 +666,7 @@ class GatewayTurnProgressMixin:
         def snapshot(self) -> tuple:
             """Comparable state of the visible card: changed means a publish is owed."""
             return (self.plan_title,) + tuple(
-                (t["id"], t["title"], t["status"]) for t in self.visible_tasks()
+                (t["id"], t["title"], t["status"], t.get("output", "")) for t in self.visible_tasks()
             )
 
         def mark_published(self) -> None:
@@ -779,6 +779,10 @@ class GatewayTurnProgressMixin:
             # of guessing a same-name pending call.
             task = self.tasks.get(call_id) or self._upsert(call_id, self._step_title(tool_name))
             task["status"] = "error" if raw.get("is_error") else "complete"
+            if raw.get("output"):
+                task["output"] = self._compact(raw["output"], 300)
+            if isinstance(raw.get("sources"), list) and raw["sources"]:
+                task["sources"] = raw["sources"][:5]
             return True
 
     def _tool_progress_in_plan(self) -> bool:
@@ -1640,6 +1644,8 @@ class GatewayTurnProgressMixin:
             return
         from agent.display import _detect_tool_failure
 
+        from agent.display import claude_code_card_output
+
         name = str(tool_name or "tool")
         is_error, _ = _detect_tool_failure(name, result)
         self._ctx.progress_queue.put(
@@ -1648,6 +1654,7 @@ class GatewayTurnProgressMixin:
                 "tool_call_id": str(call_id or ""),
                 "tool_name": name,
                 "is_error": bool(is_error),
+                **({} if is_error else claude_code_card_output(name, args, result)),
             }
         )
         from gateway import local_viewer_events
