@@ -229,10 +229,11 @@ def _serialise_value(value: Any) -> Optional[dict]:
     """Convert a pending message value to a JSON-serialisable dict."""
     if hasattr(value, "text"):  # MessageEvent-like object
         result: dict[str, Any] = {"text": getattr(value, "text", "")}
-        for attr in ("session_id", "platform", "sender_id", "sender_name", "reply_to", "media",
+        for attr in ("session_id", "platform", "user_id", "sender_id", "sender_name", "reply_to", "media",
                      "raw_event"):
             val = getattr(value, attr, None)
-            if val is not None:
+            # A method is not a value: MessageEvent.sender_id is one, so its repr was stored as the sender (OPS-77).
+            if val is not None and not callable(val):
                 result[attr] = val if _json_safe(val) else str(val)
         return result
     if isinstance(value, str):  # runner-level _pending_messages
