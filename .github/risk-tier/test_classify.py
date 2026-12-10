@@ -550,7 +550,15 @@ class RepoCaseMixin:
         _git(self.repo, "commit", "-q", "--allow-empty", "-m", message)
         return _git(self.repo, "rev-parse", "HEAD")
 
-    def _run(self, head: str, *, base: str | None = None, labels=(), body: str = ""):
+    def _run(
+        self,
+        head: str,
+        *,
+        base: str | None = None,
+        labels=(),
+        body: str = "",
+        config: pathlib.Path | None = None,
+    ):
         body_file = self.tmp / "body.txt"
         body_file.write_text(body, encoding="utf-8")
         # The --flag=value form keeps an option-like ref as a value, so the classifier's own check runs.
@@ -559,7 +567,7 @@ class RepoCaseMixin:
             "-I",
             str(CLASSIFIER),
             f"--repo={self.repo}",
-            f"--config={self.repo / '.github' / 'risk-tiers.yml'}",
+            f"--config={config or self.repo / '.github' / 'risk-tiers.yml'}",
             f"--base={base or self.base}",
             f"--head={head}",
             f"--labels-json={json.dumps(list(labels))}",
@@ -1343,6 +1351,145 @@ class Round5CaseTests(unittest.TestCase):
         verdict = _verdict([_fc("docs/AGENTS.OVERRIDE.MD", 2, 1)])
         self.assertIs(verdict["merge_permitted"], False)
         self.assertIn("docs/AGENTS.OVERRIDE.MD", verdict["off_allowlist"])
+
+
+# ---- Round 6 (review of f189809). Each finding has a red test, which failed on f189809, and a green one. A guard
+# test passes on both sides: it locks in behaviour that must not change.
+
+
+def _with_allow_except(entry: str) -> str:
+    """The real config with its ``**/AGENTS.md`` allow_except line replaced by ``entry``."""
+    old = '  - "**/AGENTS.md"\n'
+    if old not in REAL_CONFIG_TEXT:
+        raise AssertionError("risk-tiers.yml no longer has the AGENTS.md exclusion")
+    return REAL_CONFIG_TEXT.replace(old, entry + "\n", 1)
+
+
+# Paths the real allowlist must hold: each one is excluded by an allow_except rule.
+ROUND6_EXCLUDED_PATHS = (
+    "docs/AGENTS.md",
+    "docs/my-secret.md",
+    "skills/notes/README.md",
+    "docs/.hidden/notes.md",
+    "tests/e2e/test_live.py",
+)
+
+
+class Round6ConfigSyntaxTests(unittest.TestCase):
+    """Round-6 finding 1: a trailing comment or an unclosed quote refuses the config, never glob text."""
+
+    def test_trailing_comment_after_a_quoted_glob_is_refused(self) -> None:
+        with self.assertRaisesRegex(classify.ClassifierError, "trailing"):
+            classify.parse_config(_with_allow_except('  - "**/AGENTS.md"  # note'))
+
+    def test_trailing_comment_after_a_plain_glob_is_refused(self) -> None:
+        text = "version: 1\nclasses:\n  a:\n    paths:\n      - .env  # note\n"
+        with self.assertRaisesRegex(classify.ClassifierError, "trailing"):
+            classify.parse_config(text)
+
+    def test_hash_glued_to_a_closing_quote_is_refused(self) -> None:
+        with self.assertRaises(classify.ClassifierError):
+            classify.parse_config(_with_allow_except('  - "**/AGENTS.md"#note'))
+
+    def test_unclosed_quote_is_refused(self) -> None:
+        for entry in ('  - "**/AGENTS.md', "  - '**/AGENTS.md"):
+            with self.subTest(entry=entry):
+                with self.assertRaisesRegex(classify.ClassifierError, "unclosed quote"):
+                    classify.parse_config(_with_allow_except(entry))
+
+    def test_text_after_a_closing_quote_is_refused(self) -> None:
+        with self.assertRaisesRegex(classify.ClassifierError, "closing quote"):
+            classify.parse_config(_with_allow_except('  - "**/AGENTS.md" extra'))
+
+    def test_hash_inside_quotes_stays_legal(self) -> None:
+        # Guard: a quoted '#' was already read as part of the value, and that stays legal.
+        text = 'version: 1\nclasses:\n  a:\n    paths:\n      - "docs/#notes/**/*.md"\n'
+        spec = classify.parse_config(text).classes["a"]
+        self.assertTrue(any(p.fullmatch("docs/#notes/x/y.md") for p in spec.paths))
+
+    def test_real_config_parses_and_its_exclusions_still_hold(self) -> None:
+        # Guard: the real risk-tiers.yml has no trailing comment, so it parses and every exclusion applies.
+        config = classify.parse_config(REAL_CONFIG_TEXT)
+        self.assertGreater(len(config.allow_except), 0)
+        for path in ROUND6_EXCLUDED_PATHS:
+            with self.subTest(path=path):
+                verdict = _verdict([_fc(path, 2, 1)])
+                self.assertIs(verdict["merge_permitted"], False)
+                self.assertIn(path, verdict["off_allowlist"])
+        self.assertIs(_verdict([_fc("docs/guide.md", 2, 1)])["merge_permitted"], True)
+
+
+class Round6ConfigCliTests(RepoCaseMixin, unittest.TestCase):
+    """Round-6 finding 1 end to end: a refused config exits 2, so a dropped exclusion cannot pass silently."""
+
+    def _alt_config(self, text: str) -> pathlib.Path:
+        path = self.tmp / "alt-risk-tiers.yml"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def _add_agents_file(self) -> str:
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs" / "AGENTS.md").write_text("rules\n", encoding="utf-8")
+        return self._commit("agent rules")
+
+    def test_trailing_comment_after_a_quoted_glob_fails_closed_through_the_cli(
+        self,
+    ) -> None:
+        config = self._alt_config(_with_allow_except('  - "**/AGENTS.md"  # note'))
+        proc = self._run(self._add_agents_file(), config=config)
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertEqual(proc.stdout, "")
+        self.assertTrue(proc.stderr.startswith("error:"), proc.stderr)
+
+    def test_unclosed_quote_fails_closed_through_the_cli(self) -> None:
+        config = self._alt_config(_with_allow_except('  - "**/AGENTS.md'))
+        proc = self._run(self._add_agents_file(), config=config)
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertEqual(proc.stdout, "")
+        self.assertTrue(proc.stderr.startswith("error:"), proc.stderr)
+
+    def test_real_config_admits_docs_markdown_and_holds_agent_instructions(
+        self,
+    ) -> None:
+        # Guard: the real config through the CLI, as the gate runs it.
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "guide.md").write_text("guide\n", encoding="utf-8")
+        guide = self._run(self._commit("guide"))
+        self.assertEqual(guide.returncode, 0, guide.stderr)
+        self.assertIs(json.loads(guide.stdout)["merge_permitted"], True)
+        agents = json.loads(self._run(self._add_agents_file()).stdout)
+        self.assertIs(agents["merge_permitted"], False)
+        self.assertEqual(agents["off_allowlist"], ["docs/AGENTS.md"])
+
+
+class Round6TokenShapeTests(unittest.TestCase):
+    """Round-6 finding 2: Stripe test-mode keys (sk_test_) and restricted keys (rk_live_, rk_test_) are token shapes."""
+
+    @staticmethod
+    def _markdown_verdict(line: str) -> dict:
+        patch = _added_patch("docs/notes.md", line)
+        return _verdict([_fc("docs/notes.md", 1, 0)], content=_hits(patch))
+
+    def _assert_held_in_markdown(self, line: str) -> None:
+        verdict = self._markdown_verdict(line)
+        self.assertIs(verdict["merge_permitted"], False, line[:24])
+        self.assertIn("token-strings: token-shape in docs/notes.md", verdict["review"])
+
+    def test_stripe_test_mode_secret_key_is_held_in_markdown(self) -> None:
+        self._assert_held_in_markdown("key=sk_test_" + "H" * 24)
+
+    def test_stripe_live_restricted_key_is_held_in_markdown(self) -> None:
+        self._assert_held_in_markdown("key=rk_live_" + "J" * 24)
+
+    def test_stripe_test_restricted_key_is_held_in_markdown(self) -> None:
+        self._assert_held_in_markdown("key=rk_test_" + "J" * 24)
+
+    def test_stripe_keys_need_24_characters_after_the_prefix(self) -> None:
+        # Guard: one length floor for every Stripe prefix, sk_live_ included.
+        for prefix in ("sk_live_", "sk_test_", "rk_live_", "rk_test_"):
+            with self.subTest(prefix=prefix):
+                patch = _added_patch("docs/notes.md", "key=" + prefix + "K" * 23)
+                self.assertEqual(_hits(patch), {})
 
 
 if __name__ == "__main__":
