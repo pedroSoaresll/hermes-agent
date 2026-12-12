@@ -67,6 +67,9 @@ def relay_only() -> bool:
 # Gateway commands that stay Hermes' own because they steer the relay itself (stop the running turn, start a fresh
 # Hermes session). Every other slash text goes to Claude Code like any message.
 RELAY_CONTROL_COMMANDS = frozenset({"stop", "new", "reset"})
+# The plan tools: Claude Code's TodoWrite and the barx-plan MCP server's todo_write, which share its input shape. Each
+# becomes the Hermes todo tool, so its input feeds the card's plan; no other tool takes that path.
+_PLAN_TOOL_NAMES = frozenset({"TodoWrite", "mcp__barx-plan__todo_write"})
 
 
 def _max_run_s() -> float:
@@ -198,9 +201,9 @@ class _Projector:
 
     def _tool_started(self, block: dict[str, Any]) -> None:
         raw = str(block.get("name") or "tool")
-        # Claude Code's own names reach every callback (a title mapper, e.g. gateway card titles, can key on them); TodoWrite alone becomes the
-        # Hermes todo tool, so that it feeds the plan.
-        name, args = "todo_list" if raw == "TodoWrite" else raw, block.get("input") or {}
+        # Claude Code's own names reach every callback (a title mapper, e.g. gateway card titles, can key on them); the
+        # plan tools alone (_PLAN_TOOL_NAMES) become the Hermes todo tool, so that their input feeds the plan.
+        name, args = "todo_list" if raw in _PLAN_TOOL_NAMES else raw, block.get("input") or {}
         call_id = str(block.get("id") or "")
         self.settle()
         self._open[call_id] = (name, args, time.monotonic())
@@ -231,7 +234,7 @@ class _Projector:
         _call_guarded(getattr(self.agent, "tool_complete_callback", None), call_id, name, args, result)
 
     def _plan_snapshot(self, args: dict[str, Any]) -> str:
-        """TodoWrite input in the shape Hermes' todo tool returns, which feeds the card's plan."""
+        """Plan-tool input in the shape Hermes' todo tool returns, which feeds the card's plan."""
         self._plan_revision += 1
         todos = [{"id": str(i), "content": str(t.get("content") or ""), "status": str(t.get("status") or "pending")}
                  for i, t in enumerate(args.get("todos") or []) if isinstance(t, dict)]
