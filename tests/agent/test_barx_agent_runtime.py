@@ -164,7 +164,7 @@ def test_tool_calls_reach_the_card_callbacks_with_raw_names(fake, monkeypatch):
 
     agent = FakeAgent()
     _run(fake, monkeypatch, agent, mode="cards")
-    # Claude Code's own names and call ids; only TodoWrite is renamed, and a subagent's inner calls stay out.
+    # Claude Code's own names and call ids; only the plan tools are renamed, and a subagent's inner calls stay out.
     assert [(c, n) for c, n, _ in _started(agent)] == [("b1", "Bash"), ("r1", "Read"), ("a1", "Agent")]
     assert [p[0][1] for p in agent.progress if p[0][0] == "tool.started"] == ["Bash", "Read", "Agent", "todo_list"]
     done = {c: (n, a, r) for c, n, a, r in _completed(agent)}
@@ -175,6 +175,45 @@ def test_tool_calls_reach_the_card_callbacks_with_raw_names(fake, monkeypatch):
     todo = local_viewer_events.todo_state(done["p1"][0], done["p1"][2])
     assert [(t["content"], t["status"]) for t in todo["todos"]] == [
         ("Read the alert", "completed"), ("Check pod logs", "in_progress")]
+
+
+PLAN_INPUT = {"todos": [{"content": "Read the alert", "status": "completed", "activeForm": "Reading"},
+                        {"content": "Check pod logs", "status": "in_progress", "activeForm": "Checking"}]}
+
+
+@pytest.mark.parametrize("name", ["TodoWrite", "mcp__barx-plan__todo_write"])
+def test_a_plan_write_becomes_the_todo_list_and_its_completion_is_the_plan(name):
+    from gateway import local_viewer_events
+
+    agent = FakeAgent()
+    projector = rt._Projector(agent)
+    projector.feed({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "p1", "name": name, "input": PLAN_INPUT}]}})
+    projector.feed({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "p1", "content": "Todos have been modified successfully."}]}})
+    assert [p[0][1] for p in agent.progress] == ["todo_list", "todo_list"]
+    assert _started(agent) == [], "the plan is not a step on the card"
+    [(call_id, reported, args, result)] = _completed(agent)
+    assert (call_id, reported, args) == ("p1", "todo_list", PLAN_INPUT)
+    snapshot = json.loads(result)
+    assert [(t["content"], t["status"]) for t in snapshot["todos"]] == [
+        ("Read the alert", "completed"), ("Check pod logs", "in_progress")]
+    card = local_viewer_events.todo_state("todo_list", result)
+    assert [(t["content"], t["status"]) for t in card["todos"]] == [
+        ("Read the alert", "completed"), ("Check pod logs", "in_progress")]
+
+
+@pytest.mark.parametrize("name", ["mcp__slack__slack_send_message", "mcp__other-server__todo_write"])
+def test_a_tool_that_is_not_a_plan_tool_keeps_its_name_and_its_card(name):
+    agent = FakeAgent()
+    projector = rt._Projector(agent)
+    projector.feed({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "m1", "name": name, "input": PLAN_INPUT}]}})
+    projector.feed({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "m1", "content": "ok"}]}})
+    assert [p[0][1] for p in agent.progress] == [name, name]
+    assert _started(agent) == [("m1", name, PLAN_INPUT)]
+    assert _completed(agent) == [("m1", name, PLAN_INPUT, "ok")]
 
 
 @pytest.mark.parametrize("name", ["Bash", "Read", "Write", "Edit", "Grep", "WebFetch", "Agent", "mcp__x__y"])
