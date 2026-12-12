@@ -531,3 +531,17 @@ def test_kanban_card_wins_over_the_code_channel(monkeypatch):
     _code_channel(monkeypatch, "AC:1:2:jira:OPS-52")
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_9")
     assert rt.conversation_key(FakeAgent()) == ("card:t_9", "batch")
+
+
+def test_an_earlier_result_of_a_run_held_open_for_background_work_is_relayed_not_dropped():
+    """The answer to the message and the later report of the background work are two results of one run. The last is
+    the final reply; the first reaches the chat as a status message instead of being replaced (2026-12-12)."""
+    agent = FakeAgent()
+    agent.interim = []
+    agent.interim_assistant_callback = lambda text, **kw: agent.interim.append(text)
+    proj = rt._Projector(agent)
+    proj.feed({"type": "result", "is_error": False, "result": "Running three checks in the background"})
+    assert agent.interim == []  # the last result stays the final reply, never duplicated
+    proj.feed({"type": "result", "is_error": False, "result": "All three checks passed"})
+    assert agent.interim == ["Running three checks in the background"]
+    assert proj.final_text == "All three checks passed"

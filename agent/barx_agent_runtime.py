@@ -192,6 +192,11 @@ class _Projector:
                     elif kind == "user" and block.get("type") == "tool_result":
                         self._tool_finished(block)
             elif kind == "result":
+                # A run that stayed open for background work yields a result per turn (the answer, then the report of
+                # the work that finished). Only the last is the final reply, so an earlier one goes out as a status
+                # message now: it must not be dropped when the next result replaces it (2026-12-12).
+                if self.result is not None and self.final_text.strip() and not self.result.get("is_error"):
+                    _call_guarded(getattr(self.agent, "interim_assistant_callback", None), self.final_text.strip())
                 self.result = event
                 self._pending_text = ""
                 self.final_text = str(event.get("result") or "")
