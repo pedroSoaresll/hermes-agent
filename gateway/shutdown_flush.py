@@ -35,6 +35,8 @@ TRANSCRIPT_CAP_DROP_REASON = "transcript_cap_drop"
 AGENT_HISTORY_REASON = "shutdown-with-unpersisted-agent-history"
 # Suffix for a spool file whose row the database rejected; no replay glob matches it.
 QUARANTINE_SUFFIX = ".bad"
+# A flush file no session has claimed after this long is set aside instead of warned about at every start.
+UNCLAIMED_SPOOL_MAX_AGE_DAYS = 7
 # Monotonic tiebreaker so same-second spool files replay in drop order.
 _TRANSCRIPT_SPOOL_SEQ = itertools.count()
 # Spool files whose row was written but which could not be deleted. Replaying one again would write
@@ -298,6 +300,14 @@ def _remove_replayed(path: Path, session_id: str) -> None:
                      "delete it by hand, or the next start writes that row again", session_id, path, exc)
 
 
+def _is_stale_spool_file(path: Path) -> bool:
+    """True when the flush file is older than UNCLAIMED_SPOOL_MAX_AGE_DAYS (by modification time)."""
+    try:
+        return time.time() - path.stat().st_mtime > UNCLAIMED_SPOOL_MAX_AGE_DAYS * 86400
+    except OSError:
+        return False
+
+
 def _quarantine_spool_file(path: Path, session_id: str, exc: BaseException) -> None:
     """Move a spool file whose row the database rejected out of every replay, so it cannot hold its
     session's later rows back on every write and every restart. It stays on disk for manual recovery."""
@@ -491,6 +501,20 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
         if resolved:
             session_id, target = resolved
     if not session_id:
+        if _is_stale_spool_file(path):
+            # No session will ever claim a file this old; leaving it warns on every start forever.
+            # Setting it aside keeps the text on disk for manual recovery and out of every replay.
+            target = path.with_name(path.name + QUARANTINE_SUFFIX)
+            try:
+                path.replace(target)
+            except OSError as exc:
+                logger.warning("Cannot recover pending message for %s and could not set it aside: %s",
+                               session_key, exc)
+            else:
+                logger.warning("Cannot recover pending message for %s: no session ever claimed it "
+                               "in %d days. Moved it to %s for manual recovery",
+                               session_key, UNCLAIMED_SPOOL_MAX_AGE_DAYS, target)
+            return False
         logger.warning("Cannot recover pending message for %s: no session_id in flush file and "
                        "session_key-to-id resolution failed. "
                        "The message text is preserved in %s", session_key, path)
