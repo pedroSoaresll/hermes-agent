@@ -2170,11 +2170,12 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 team_id=key[0], channel=chat_id, thread_ts=key[2], task_display_mode=mode)
             # No await between lookup and assignment, so racers share this lock.
             self._native_task_card_streams[key] = stream
-        elif stream.stopped:
-            # The run that stopped this card has ended; the card stays in the thread and this run edits it.
-            stream.stopped = False
-            stream.edit_mode = True
         async with stream.lock:
+            if stream.stopped and stream.stream_ts:
+                # The run that stopped this card has ended; the card stays in the thread and this run
+                # edits it. Reopened under the lock, so a stop queued earlier sees the card still stopped.
+                stream.stopped = False
+                stream.edit_mode = True
             if stream.stopped:
                 return SendResult(success=False, error="Progress stream already stopped")
             try:
@@ -2283,7 +2284,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 return
             stream.stopped = True
             try:
-                if self._app and stream.stream_ts:
+                # A reopened card's ts was sealed by the run that opened it: only chat.update reaches it now.
+                if self._app and stream.stream_ts and not stream.edit_mode:
                     await self._get_client(stream.channel, team_id=stream.team_id).api_call(
                         "chat.stopStream", json={"channel": stream.channel, "ts": stream.stream_ts})
             except Exception as exc:  # pragma: no cover - defensive logging
