@@ -354,6 +354,8 @@ class _NativeTaskCardStream:
     thread_ts: str
     stream_ts: str = ""
     stopped: bool = False
+    # A later run in the thread reopens this card and publishes with chat.update on stream_ts.
+    edit_mode: bool = False
     # ``plan`` groups steps in one plan block (2+ steps, doc 45 §16.3); ``timeline`` renders a
     # single action as one task card. Fixed at chat.startStream; an expiry reopen reuses it.
     task_display_mode: str = "plan"
@@ -1965,8 +1967,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         await self._cancel_socket_watchdog("[Slack] Watchdog task raised during disconnect")
         # Finalize native streams while workspace clients are still live —
         # shutdown safety net for cancellation/reconnect races.
-        for key, stream in list(self._native_task_card_streams.items()):
-            await self._stop_native_task_card_stream(key, stream)
+        for stream in list(self._native_task_card_streams.values()):
+            await self._stop_native_task_card_stream(stream)
+        self._native_task_card_streams.clear()
         await self._stop_socket_mode_handler()
         await self._close_workspace_clients()
         self._app = self._app_token = self._proxy_url = self._bot_user_id = None
@@ -2162,16 +2165,28 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         task_display_mode = _forced if _forced in {"plan", "timeline"} else task_display_mode
         mode = task_display_mode if task_display_mode in {"plan", "timeline"} else "plan"
         stream = self._native_task_card_streams.get(key)
-        if stream is None or stream.stopped:
+        if stream is None or (stream.stopped and not stream.stream_ts):
             stream = _NativeTaskCardStream(
                 team_id=key[0], channel=chat_id, thread_ts=key[2], task_display_mode=mode)
             # No await between lookup and assignment, so racers share this lock.
             self._native_task_card_streams[key] = stream
+        elif stream.stopped:
+            # The run that stopped this card has ended; the card stays in the thread and this run edits it.
+            stream.stopped = False
+            stream.edit_mode = True
         async with stream.lock:
             if stream.stopped:
                 return SendResult(success=False, error="Progress stream already stopped")
             try:
                 client = self._get_client(chat_id, team_id=stream.team_id)
+                if stream.edit_mode:
+                    # Same card, same ts: no startStream and no append. Falls back to the task titles
+                    # when the caller gives no fallback_text.
+                    text = fallback_text or "\n".join(
+                        [str(title), *(str(task.get("title") or task.get("id")) for task in tasks)])
+                    await client.api_call("chat.update", json={
+                        "channel": chat_id, "ts": stream.stream_ts, "text": text})
+                    return SendResult(success=True, message_id=stream.stream_ts)
                 if stream.stream_ts and time.monotonic() - stream.started_at > self._STREAM_ROTATE_SECONDS:
                     # Slack ends a stream after 10 minutes (and was seen sealing near 5). Stop it
                     # ourselves with session_status=processing, so the session stays "working",
@@ -2261,8 +2276,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 for src in task["sources"][:5] if isinstance(src, dict) and src.get("url")]
         return chunk
 
-    async def _stop_native_task_card_stream(
-        self, key: tuple[str, str, str], stream: _NativeTaskCardStream) -> None:
+    async def _stop_native_task_card_stream(self, stream: _NativeTaskCardStream) -> None:
+        # The card stays in its thread (only disconnect drops it), so the next run can reopen its ts.
         async with stream.lock:
             if stream.stopped:
                 return
@@ -2273,9 +2288,6 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                         "chat.stopStream", json={"channel": stream.channel, "ts": stream.stream_ts})
             except Exception as exc:  # pragma: no cover - defensive logging
                 logger.debug("[Slack] Native task-card stopStream failed: %s", exc)
-            finally:
-                if self._native_task_card_streams.get(key) is stream:
-                    self._native_task_card_streams.pop(key, None)
 
     async def stop_native_task_card_progress(
         self, chat_id: str, *, reply_to: Optional[str] = None,
@@ -2286,7 +2298,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return
         stream = self._native_task_card_streams.get(key)
         if stream is not None:
-            await self._stop_native_task_card_stream(key, stream)
+            await self._stop_native_task_card_stream(stream)
 
     def _suppressed_ignored(self, chat_id: str, what: str, *, level: int = logging.WARNING) -> bool:
         """True (after logging) when ``chat_id`` is a configured ignored channel."""

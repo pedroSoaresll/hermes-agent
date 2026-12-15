@@ -117,7 +117,7 @@ async def test_destination_preflight_survives_transport_recovery(
             methods = [call.args[0] for call in io.api_call.await_args_list]
             assert methods == ["chat.startStream", "chat.appendStream", "chat.appendStream",
                                "chat.appendStream", "chat.stopStream"]
-            assert not adapter._native_task_card_streams
+            assert all(stream.stopped for stream in adapter._native_task_card_streams.values())
         else:
             assert [frame["op"] for frame in io.frames] == [
                 "task_card", "send", "edit", "edit", "task_card_stop",

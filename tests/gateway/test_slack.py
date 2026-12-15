@@ -4897,7 +4897,9 @@ class TestNativeTaskCardProgress:
         await adapter.stop_native_task_card_progress("C1", metadata=metadata)
 
         assert team_client.api_call.await_args.args[0] == "chat.stopStream"
-        assert adapter._native_task_card_streams == {}
+        # The card outlives its run: the thread keeps the stopped stream and its ts.
+        (stream,) = adapter._native_task_card_streams.values()
+        assert stream.stopped is True and stream.stream_ts == "stream-1"
 
     @pytest.mark.asyncio
     async def test_same_channel_thread_isolated_between_workspaces(self, adapter):
@@ -5050,7 +5052,8 @@ class TestNativeTaskCardProgress:
         await adapter.stop_native_task_card_progress("C1", metadata=metadata)
         stop = client.api_call.await_args_list[-1]
         assert stop.args[0] == "chat.stopStream" and stop.kwargs["json"]["ts"] == "stream-2"
-        assert adapter._native_task_card_streams == {}
+        (stream,) = adapter._native_task_card_streams.values()
+        assert stream.stopped is True and stream.stream_ts == "stream-2"
 
     @pytest.mark.asyncio
     async def test_expired_stream_reopen_gives_up_after_one_retry(self, adapter):
