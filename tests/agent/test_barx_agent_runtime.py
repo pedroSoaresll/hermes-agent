@@ -545,3 +545,28 @@ def test_an_earlier_result_of_a_run_held_open_for_background_work_is_relayed_not
     proj.feed({"type": "result", "is_error": False, "result": "All three checks passed"})
     assert agent.interim == ["Running three checks in the background"]
     assert proj.final_text == "All three checks passed"
+
+
+def test_media_lines_report_files_that_were_not_attached(monkeypatch, tmp_path):
+    cache = tmp_path / "documents"
+    cache.mkdir()
+
+    def fake_run(cmd, **kw):
+        src, dst = cmd[-2], cmd[-1]
+        if src.endswith("missing.png"):
+            raise rt.subprocess.CalledProcessError(1, cmd)
+        (cache / src.rsplit("/", 1)[1]).write_text("x")
+
+    monkeypatch.setattr(rt.subprocess, "run", fake_run)
+    real_isfile = rt.os.path.isfile
+    monkeypatch.setattr(rt.os.path, "isfile", lambda p: real_isfile(str(cache / p.rsplit("/", 1)[1])))
+    out = rt._media_lines("k", ["a.png", "missing.png"])
+    assert out[0] == "MEDIA:/var/lib/hermes/cache/documents/a.png"
+    assert "Not attached" in out[-1] and "missing.png" in out[-1]
+    ok = rt._media_lines("k", ["a.png"])
+    assert ok[-1] == "Attached: a.png."
+
+
+def test_file_note_only_for_file_requests():
+    assert rt._FILE_TEXT.search("upload the mockups here")
+    assert not rt._FILE_TEXT.search("deploy the lunch change")

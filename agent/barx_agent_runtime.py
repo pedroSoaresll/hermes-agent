@@ -36,6 +36,13 @@ _CARD_NOTE = (
 _CODE_CHANNEL_NOTE = (
     "\n\n[This message comes from the Slack code channel opened for this work; your reply is posted there.]"
 )
+_FILE_NOTE = (
+    "\n\n[To send a file to this Slack thread, save it in /var/lib/barx-agent/outbox/ and put one line "
+    "\"FILE: <name>\" per file in your final reply (name only, no path). Only that line uploads it; copying "
+    "files elsewhere does nothing. The reply then ends with a line that says whether each file was attached: "
+    "never say a file was shared unless it says so.]"
+)
+_FILE_TEXT = re.compile(r"(?i)\b(upload|attach|mockups?|screenshots?|files?|images?|pdf|arquivos?|imagens?|anexa\w*)\b")
 # barx-agent intercepts an MCP sign-in command or callback only when nothing follows it, so these get no note.
 _MCP_TEXT = re.compile(r"(?i)\bmcp\b|localhost:\d+/callback")
 _OUTBOX = "/var/lib/barx-agent/outbox"
@@ -276,17 +283,26 @@ def deliverable_files(text: str) -> tuple[str, list[str]]:
 
 
 def _media_lines(key: str, files: list[str]) -> list[str]:
-    out = []
+    """MEDIA: lines for the files copied to Hermes' cache, plus one plain line per file that was not,
+    so the reply never claims a delivery that did not happen."""
+    out, failed = [], []
     cache = "/var/lib/hermes/cache/documents"
     for name in files:
-        for src in (os.path.join(_OUTBOX, name),):
-            dst = os.path.join(cache, name)
-            try:
-                subprocess.run(["sudo", "-n", "install", "-o", "hermes", "-g", "hermes", "-m", "0644", src, dst],
-                               check=True, capture_output=True, timeout=30)
-                out.append(f"MEDIA:{dst}")
-            except Exception as exc:
-                logger.warning("barx-agent file %s not delivered: %s", name, exc)
+        src, dst = os.path.join(_OUTBOX, name), os.path.join(cache, name)
+        try:
+            subprocess.run(["sudo", "-n", "install", "-o", "hermes", "-g", "hermes", "-m", "0644", src, dst],
+                           check=True, capture_output=True, timeout=30)
+            if not os.path.isfile(dst):
+                raise FileNotFoundError(dst)
+            out.append(f"MEDIA:{dst}")
+        except Exception as exc:
+            logger.warning("barx-agent file %s not delivered: %s", name, exc)
+            failed.append(name)
+    if failed:
+        out.append(f"Not attached (not found in the outbox or the copy failed): {', '.join(failed)}. "
+                   "Save each file in /var/lib/barx-agent/outbox/ and send it again.")
+    elif out:
+        out.append(f"Attached: {', '.join(os.path.basename(m[6:]) for m in out)}.")
     return out
 
 
@@ -348,6 +364,8 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
             note = _CARD_NOTE.format(card=card) if card else ""
             if not card and key == _code_channel_origin(agent) and not _MCP_TEXT.search(text):
                 note = _CODE_CHANNEL_NOTE
+            if _FILE_TEXT.search(text):
+                note += _FILE_NOTE
             child.stdin.write(text + note)
             child.stdin.close()
             for line in child.stdout:
