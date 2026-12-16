@@ -751,7 +751,7 @@ class _CardCtx(_Ctx):
         super().__init__([])
         self._native_slack_task_cards = True
         self._thinking_enabled = True
-        self._progress_metadata = {"thread_id": thread}
+        self._progress_metadata = {"thread_id": thread} if thread else {}
         self.log_queue = None
         self._live_status_adapter = None
         self._live_status_mode = "off"
@@ -800,6 +800,60 @@ def test_thinking_row_appears_once_per_card():
     frames_with_thinking = [titles for _, titles in calls if "Thinking" in titles]
     assert len(frames_with_thinking) == 1, (
         f"the Thinking row was shown in {len(frames_with_thinking)} card frame(s) of one card: {calls}"
+    )
+
+
+def test_superseded_first_step_leaves_the_card_slot_free():
+    # Run 1's working row is held as a lone step, and a follow-up supersedes it before it is shown. Nothing
+    # reached the card, so the slot stays free: run 2's first visible card carries the working row and the
+    # Thinking row.
+    async def scenario():
+        adapter = _Adapter()
+        state = {"current": True}
+        first = _CardCtx("slot-superseded-card")
+        first._run_still_current = lambda: state["current"]
+        runner = _Runner(first)
+        runner.native_tool_start_callback(_ACK_ID, _ACK_TITLE, {})
+        task = asyncio.ensure_future(runner._send_native_task_card_progress(adapter))
+        await asyncio.sleep(0.15)  # held, not shown
+        state["current"] = False  # the follow-up supersedes run 1
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        shown_by_first_run = len(adapter.calls)
+
+        follow_up = _Runner(_CardCtx("slot-superseded-card"))
+        follow_up.native_tool_start_callback(_ACK_ID, _ACK_TITLE, {})
+        follow_up.progress_callback("_thinking", "Checking the plan.")
+        await _run_on_card(follow_up, adapter)
+        return shown_by_first_run, adapter.calls
+
+    shown_by_first_run, calls = asyncio.run(scenario())
+    assert shown_by_first_run == 0, "a superseded run must not show its held step"
+    assert calls, "the follow-up run must show its card"
+    titles = calls[0][1]
+    assert _ACK_TITLE in titles and "Thinking" in titles, (
+        f"the first visible card of the next run lacks the working or Thinking row: {calls}"
+    )
+
+
+def test_flat_runs_in_one_channel_each_show_the_ack_row():
+    # A flat message has no thread, so there is no card to share: every run in the channel shows its working row.
+    async def scenario():
+        adapter = _Adapter()
+        for _ in range(2):
+            runner = _Runner(_CardCtx(None))
+            runner.native_tool_start_callback(_ACK_ID, _ACK_TITLE, {})
+            runner.native_tool_complete_callback(_ACK_ID, _ACK_TITLE, {}, '{"success": true}')
+            await _run_on_card(runner, adapter)
+        return adapter.calls
+
+    calls = asyncio.run(scenario())
+    frames_with_ack = [titles for _, titles in calls if _ACK_TITLE in titles]
+    assert len(frames_with_ack) == 2, (
+        f"flat runs in one channel showed the working row {len(frames_with_ack)} time(s): {calls}"
     )
 
 

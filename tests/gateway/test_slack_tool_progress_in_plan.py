@@ -166,6 +166,22 @@ def test_final_state_is_retried_once_after_a_failed_publish():
     assert st.has_unpublished() is False
 
 
+def test_persistent_final_publish_failure_is_tried_twice_then_gives_up():
+    # The final publish fails every time: exactly one retry, then _publish_pending returns. The card stays
+    # unpublished, and card progress is not suppressed yet (the third consecutive failure would do that).
+    adapter = _FailingCardAdapter()
+    runner = _Runner(_Ctx(slack_cards=True))
+    st = _state(runner, adapter)
+    st.apply_event(_started("a", "web_search", ARG))
+
+    asyncio.run(runner._publish_pending(st))
+
+    assert adapter.card_calls == 2
+    assert st.in_plan_failures == 2
+    assert st.has_unpublished() is True
+    assert st.publication_suppressed is False
+
+
 def test_slack_persistent_card_failure_stops_after_three_attempts_for_the_turn():
     adapter = _FailingCardAdapter()
     runner = _Runner(_Ctx(slack_cards=True))

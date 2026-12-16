@@ -227,22 +227,30 @@ def publish_worker_tool_event(authority, session_id, generation, frame) -> bool:
 
 
 # Once per card: a Slack thread keeps one card across runs, so its working row and its Thinking row are
-# each shown on that card once. The claims live for the process, as the card streams do; a restart starts
-# new cards and clears them.
+# each shown on that card once. A row counts as shown when a frame carrying it was sent. The claims live
+# for the process, as the card streams do; a restart starts new cards and clears them.
+_THINKING_ROW_ID = "thinking"
+_ONCE_PER_CARD_ROWS = frozenset({_BARX_ACK_ID, _THINKING_ROW_ID})
 _CARD_ROWS_SHOWN: dict[tuple, set[str]] = {}
 _CARD_ROWS_LOCK = threading.Lock()
 
 
-def _claim_card_row(ctx, row: str) -> bool:
-    """True the first time this card shows ``row``; a later run in the same thread gets False."""
-    thread = ctx._progress_reply_to or (ctx._progress_metadata or {}).get("thread_id") or ""
-    key = (str(getattr(ctx.source, "platform", "")), str(ctx.source.chat_id), str(thread))
+def _card_key(ctx) -> Optional[tuple]:
+    """The thread a Slack card lives in. None for a flat message: it has no thread, so no card to share."""
+    thread = ctx._progress_reply_to or (ctx._progress_metadata or {}).get("thread_id")
+    if not thread:
+        return None
+    return (str(getattr(ctx.source, "platform", "")), str(ctx.source.chat_id), str(thread))
+
+
+def _card_row_shown(key: tuple, row: str) -> bool:
     with _CARD_ROWS_LOCK:
-        shown = _CARD_ROWS_SHOWN.setdefault(key, set())
-        if row in shown:
-            return False
-        shown.add(row)
-        return True
+        return row in _CARD_ROWS_SHOWN.get(key, ())
+
+
+def _mark_card_rows_shown(key: tuple, rows) -> None:
+    with _CARD_ROWS_LOCK:
+        _CARD_ROWS_SHOWN.setdefault(key, set()).update(rows)
 
 
 def _accepts_kwarg(func, name: str) -> bool:
@@ -365,9 +373,8 @@ class GatewayTurnProgressMixin:
                 else None
             )
             if thinking_text and ctx._native_slack_task_cards:
-                # Native cards render it as a "Thinking" row (Slack thinking steps), not chat text. Once per card.
-                if _claim_card_row(ctx, "thinking"):
-                    ctx.progress_queue.put({"type": "thinking", "text": str(thinking_text)})
+                # Native cards render it as a "Thinking" row (Slack thinking steps), not chat text.
+                ctx.progress_queue.put({"type": "thinking", "text": str(thinking_text)})
                 return
             if thinking_text:
                 ctx.progress_queue.put(
@@ -661,6 +668,10 @@ class GatewayTurnProgressMixin:
         # Snapshot of a native send in flight. A cancel that lands mid-send must not re-send that state, so it
         # counts as sent until the send returns: a failed send clears it, a successful one publishes it.
         inflight_snapshot: Optional[tuple] = None
+        # The Slack thread's card (None for a flat message: no card to share) and the once-per-card rows this run
+        # has shown on it. A row enters a run only while the card has not shown it, or this run already has.
+        card_key: Optional[tuple] = None
+        own_card_rows: set = dataclasses.field(default_factory=set)
         anonymous_seq: int = 0
         # Set when a lone step is published mid-turn: more steps are expected, so open the card as a plan.
         expect_more: bool = False
@@ -699,6 +710,21 @@ class GatewayTurnProgressMixin:
 
         def mark_published(self) -> None:
             self.published_snapshot = self.snapshot()
+
+        def _row_open(self, row: str) -> bool:
+            """A once-per-card row may be created in this run only while the card has not shown it."""
+            if self.card_key is None or row not in _ONCE_PER_CARD_ROWS or row in self.own_card_rows:
+                return True
+            return not _card_row_shown(self.card_key, row)
+
+        def _share_card_rows(self, tasks) -> None:
+            """A frame the card accepted shows its once-per-card rows: later runs in the thread do not show them."""
+            if self.card_key is None:
+                return
+            rows = {task["id"] for task in tasks} & _ONCE_PER_CARD_ROWS
+            if rows:
+                self.own_card_rows |= rows
+                _mark_card_rows_shown(self.card_key, rows)
 
         def has_unpublished(self) -> bool:
             return bool(self.tasks) and self.snapshot() not in (
@@ -795,7 +821,9 @@ class GatewayTurnProgressMixin:
                 if self.plan_mode or not raw.get("text"):
                     return False
                 # One Thinking row per projection: later narration updates it in place.
-                task = self._upsert("thinking", "Thinking")
+                if not self._row_open(_THINKING_ROW_ID):
+                    return False
+                task = self._upsert(_THINKING_ROW_ID, "Thinking")
                 task["details"] = self._compact(raw["text"], 280)
                 task["status"] = "complete"
                 return True
@@ -812,6 +840,8 @@ class GatewayTurnProgressMixin:
                 call_id = f"anonymous_{self.anonymous_seq}"
             tool_name = str(raw.get("tool_name") or "tool")
             if event_type == "tool.started":
+                if call_id == _BARX_ACK_ID and not self._row_open(call_id):
+                    return False  # the working row is shown once per card
                 self._upsert(call_id, str(raw.get("title") or "") or self._step_title(tool_name))
                 return True
             # The working row's completion without its start: an earlier run on this card showed the row.
@@ -930,6 +960,7 @@ class GatewayTurnProgressMixin:
             if getattr(result, "success", False):
                 st.published_snapshot = sent_state
                 st.in_plan_failures = 0  # consecutive-failure count: a good publish resets it
+                st._share_card_rows(send_kwargs["tasks"])
                 return
             # P5(b): an AUTHORIZATION decline is not a broken card lane. The
             # fallback below sends the same task text to the same chat, which
@@ -1080,7 +1111,9 @@ class GatewayTurnProgressMixin:
         ctx = self._ctx
         todo_plan_gate = getattr(adapter, "native_task_cards_todo_plan_enabled", None)
         st = self._TaskCardState(
-            adapter, todo_plan=bool(callable(todo_plan_gate) and todo_plan_gate())
+            adapter,
+            todo_plan=bool(callable(todo_plan_gate) and todo_plan_gate()),
+            card_key=_card_key(ctx),
         )
         held_since: float | None = None
         try:
@@ -1670,8 +1703,6 @@ class GatewayTurnProgressMixin:
         """Queue an ID-correlated native progress start from the agent thread."""
         if not self._native_card_gate():
             return
-        if str(call_id or "") == _BARX_ACK_ID and not _claim_card_row(self._ctx, "ack"):
-            return  # the working row is shown once per card; its completion is dropped in apply_event
         from agent.display import build_tool_preview, claude_code_card_title
 
         name = str(tool_name or "tool")
