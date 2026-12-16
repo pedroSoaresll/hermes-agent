@@ -13,6 +13,7 @@ from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from agent.barx_agent_runtime import _ACK_ID as _BARX_ACK_ID
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import strip_stale_dangerous_confirmations
@@ -225,6 +226,25 @@ def publish_worker_tool_event(authority, session_id, generation, frame) -> bool:
     return True
 
 
+# Once per card: a Slack thread keeps one card across runs, so its working row and its Thinking row are
+# each shown on that card once. The claims live for the process, as the card streams do; a restart starts
+# new cards and clears them.
+_CARD_ROWS_SHOWN: dict[tuple, set[str]] = {}
+_CARD_ROWS_LOCK = threading.Lock()
+
+
+def _claim_card_row(ctx, row: str) -> bool:
+    """True the first time this card shows ``row``; a later run in the same thread gets False."""
+    thread = ctx._progress_reply_to or (ctx._progress_metadata or {}).get("thread_id") or ""
+    key = (str(getattr(ctx.source, "platform", "")), str(ctx.source.chat_id), str(thread))
+    with _CARD_ROWS_LOCK:
+        shown = _CARD_ROWS_SHOWN.setdefault(key, set())
+        if row in shown:
+            return False
+        shown.add(row)
+        return True
+
+
 def _accepts_kwarg(func, name: str) -> bool:
     """True when ``func`` declares keyword ``name`` (or takes ``**kwargs``). Lets the gateway pass
     an option only to adapters that understand it, instead of breaking the others."""
@@ -345,8 +365,9 @@ class GatewayTurnProgressMixin:
                 else None
             )
             if thinking_text and ctx._native_slack_task_cards:
-                # Native cards render it as a "Thinking" row (Slack thinking steps), not chat text.
-                ctx.progress_queue.put({"type": "thinking", "text": str(thinking_text)})
+                # Native cards render it as a "Thinking" row (Slack thinking steps), not chat text. Once per card.
+                if _claim_card_row(ctx, "thinking"):
+                    ctx.progress_queue.put({"type": "thinking", "text": str(thinking_text)})
                 return
             if thinking_text:
                 ctx.progress_queue.put(
@@ -637,6 +658,9 @@ class GatewayTurnProgressMixin:
         in_plan_failures: int = 0
         # Snapshot of the last published state; None until the first publish (declared, not dynamic).
         published_snapshot: Optional[tuple] = None
+        # Snapshot of a native send in flight. A cancel that lands mid-send must not re-send that state, so it
+        # counts as sent until the send returns: a failed send clears it, a successful one publishes it.
+        inflight_snapshot: Optional[tuple] = None
         anonymous_seq: int = 0
         # Set when a lone step is published mid-turn: more steps are expected, so open the card as a plan.
         expect_more: bool = False
@@ -677,7 +701,10 @@ class GatewayTurnProgressMixin:
             self.published_snapshot = self.snapshot()
 
         def has_unpublished(self) -> bool:
-            return bool(self.tasks) and self.snapshot() != self.published_snapshot
+            return bool(self.tasks) and self.snapshot() not in (
+                self.published_snapshot,
+                self.inflight_snapshot,
+            )
 
         def fallback_text(self) -> str:
             labels = {
@@ -758,7 +785,7 @@ class GatewayTurnProgressMixin:
             done = [i for i in items if i.get("status") == "completed"]
             pick = current[-1] if current else (done[-1] if done else None)
             self.plan_title = self._plan_label(pick.get("content")) if pick else None
-            return self.snapshot() != self.published_snapshot
+            return self.has_unpublished()
 
         def apply_event(self, raw: Any) -> bool:
             event_type = raw.get("type") if isinstance(raw, dict) else None
@@ -767,8 +794,8 @@ class GatewayTurnProgressMixin:
             if event_type == "thinking":
                 if self.plan_mode or not raw.get("text"):
                     return False
-                self.anonymous_seq += 1
-                task = self._upsert(f"thinking_{self.anonymous_seq}", "Thinking")
+                # One Thinking row per projection: later narration updates it in place.
+                task = self._upsert("thinking", "Thinking")
                 task["details"] = self._compact(raw["text"], 280)
                 task["status"] = "complete"
                 return True
@@ -787,6 +814,9 @@ class GatewayTurnProgressMixin:
             if event_type == "tool.started":
                 self._upsert(call_id, str(raw.get("title") or "") or self._step_title(tool_name))
                 return True
+            # The working row's completion without its start: an earlier run on this card showed the row.
+            if call_id == _BARX_ACK_ID and call_id not in self.tasks:
+                return False
             # Completion-only events are rare but valid on some runtimes; keep their real ID instead
             # of guessing a same-name pending call.
             task = self.tasks.get(call_id) or self._upsert(call_id, self._step_title(tool_name))
@@ -891,12 +921,14 @@ class GatewayTurnProgressMixin:
                     or len(getattr(st, "task_order", []) or []) >= 2
                     else "timeline"
                 )
-            # Record the state as attempted BEFORE the await. A cancel that lands while the send is
-            # in flight must not re-send this same state (the cancel branch publishes only what is still
-            # unpublished). A failed attempt is handled by the fallback below, not by this snapshot.
-            st.mark_published()
+            # The state is in flight until the send returns: a cancel that lands during it must not re-send it.
+            # It is published only by a successful send; a failed one stays unpublished for the next publication.
+            sent_state = st.snapshot()
+            st.inflight_snapshot = sent_state
             result = await st.adapter.send_native_task_card_progress(**send_kwargs)
+            st.inflight_snapshot = None
             if getattr(result, "success", False):
+                st.published_snapshot = sent_state
                 st.in_plan_failures = 0  # consecutive-failure count: a good publish resets it
                 return
             # P5(b): an AUTHORIZATION decline is not a broken card lane. The
@@ -1030,12 +1062,14 @@ class GatewayTurnProgressMixin:
         """Publish the card if it has state not yet sent (turn end or cancel).
 
         A single-step turn is held mid-turn and published here, once, as a timeline card. The
-        snapshot check makes this idempotent: a state is recorded as sent when its attempt begins, so
-        a cancel that lands during that send does not resend the same state (new state still publishes).
+        snapshot check makes this idempotent: a state counts as sent once its send succeeds, or while
+        that send is in flight, so a cancel during it does not resend the same state (new state still
+        publishes). The final state is what the card must end on, so a failed publish of it is retried once.
         """
         if st.has_unpublished() and not st.publication_suppressed:
             await self._task_card_publish(st)
-            st.mark_published()
+            if st.has_unpublished() and not st.publication_suppressed:
+                await self._task_card_publish(st)
 
     async def _send_native_task_card_progress(self, adapter) -> None:
         """Drain progress into native cards; supported destinations retain editable fallback.
@@ -1077,7 +1111,6 @@ class GatewayTurnProgressMixin:
                         continue
                     held_since = None
                     await self._task_card_publish(st)
-                    st.mark_published()
             # The loop exits only when the run is no longer current (a stop, a supersede, or a
             # finished turn). The generation only moves forward, so nothing remains to publish here:
             # the final card is sent by the cancel branch below, which checks currency itself.
@@ -1637,6 +1670,8 @@ class GatewayTurnProgressMixin:
         """Queue an ID-correlated native progress start from the agent thread."""
         if not self._native_card_gate():
             return
+        if str(call_id or "") == _BARX_ACK_ID and not _claim_card_row(self._ctx, "ack"):
+            return  # the working row is shown once per card; its completion is dropped in apply_event
         from agent.display import build_tool_preview, claude_code_card_title
 
         name = str(tool_name or "tool")

@@ -15,6 +15,7 @@ import asyncio
 from types import SimpleNamespace
 import queue
 
+from agent.barx_agent_runtime import _ACK_ID, _ACK_TITLE
 from gateway.platforms.base import SendResult
 from gateway.run_turn_progress import GatewayTurnProgressMixin
 
@@ -741,3 +742,72 @@ def test_cancel_during_an_in_flight_fallback_text_send_does_not_repost_it():
     assert repeats == 0, (
         f"an in-flight cancel re-posted the same progress text {repeats} time(s): {texts}"
     )
+
+
+class _CardCtx(_Ctx):
+    """A run on the Slack card lane: its progress reaches the card through the native callbacks."""
+
+    def __init__(self, thread):
+        super().__init__([])
+        self._native_slack_task_cards = True
+        self._thinking_enabled = True
+        self._progress_metadata = {"thread_id": thread}
+        self.log_queue = None
+        self._live_status_adapter = None
+        self._live_status_mode = "off"
+
+
+async def _run_on_card(runner, adapter, settle=0.35):
+    """Drain one run's queued progress onto the card, as production does, then cancel at turn end."""
+    task = asyncio.ensure_future(runner._send_native_task_card_progress(adapter))
+    await asyncio.sleep(settle)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+def test_ack_row_appears_once_per_card():
+    # A Slack thread keeps one card. Two runs in that thread show the working row once, on the first run.
+    async def scenario():
+        adapter = _Adapter()
+        for _ in range(2):
+            runner = _Runner(_CardCtx("ack-once-card"))
+            runner.native_tool_start_callback(_ACK_ID, _ACK_TITLE, {})
+            runner.native_tool_complete_callback(_ACK_ID, _ACK_TITLE, {}, '{"success": true}')
+            await _run_on_card(runner, adapter)
+        return adapter.calls
+
+    calls = asyncio.run(scenario())
+    frames_with_ack = [titles for _, titles in calls if _ACK_TITLE in titles]
+    assert len(frames_with_ack) == 1, (
+        f"the working row was shown in {len(frames_with_ack)} card frame(s) of one card: {calls}"
+    )
+
+
+def test_thinking_row_appears_once_per_card():
+    # The Thinking row is shown once per card: a later run in the same thread does not add it again.
+    async def scenario():
+        adapter = _Adapter()
+        for narration in ("Checking the schema first.", "Now the migration."):
+            runner = _Runner(_CardCtx("thinking-once-card"))
+            runner.progress_callback("_thinking", narration)
+            await _run_on_card(runner, adapter)
+        return adapter.calls
+
+    calls = asyncio.run(scenario())
+    frames_with_thinking = [titles for _, titles in calls if "Thinking" in titles]
+    assert len(frames_with_thinking) == 1, (
+        f"the Thinking row was shown in {len(frames_with_thinking)} card frame(s) of one card: {calls}"
+    )
+
+
+def test_thinking_rows_collapse_to_one_row_in_a_projection():
+    st = GatewayTurnProgressMixin._TaskCardState(adapter=None)
+    st.apply_event({"type": "thinking", "text": "first narration"})
+    st.apply_event({"type": "thinking", "text": "second narration"})
+
+    rows = [task for task in st.visible_tasks() if task["title"] == "Thinking"]
+    assert len(rows) == 1, f"a projection held {len(rows)} Thinking rows"
+    assert rows[0]["details"] == "second narration"

@@ -119,9 +119,11 @@ class _ScriptedCardAdapter(_FailingCardAdapter):
     def __init__(self, outcomes):
         super().__init__()
         self._outcomes = list(outcomes)
+        self.sent_rows = []
 
     async def send_native_task_card_progress(self, chat_id, tasks, **kwargs):
         self.card_calls += 1
+        self.sent_rows.append([(task["title"], task["status"]) for task in tasks])
         if self._outcomes.pop(0):
             return SendResult(success=True, message_id=f"card-{self.card_calls}")
         return SendResult(success=False, error="native stream unavailable", retryable=True)
@@ -143,6 +145,25 @@ def test_slack_card_failure_count_resets_on_success_so_only_consecutive_failures
     # The third consecutive failure stops card progress for the turn.
     assert adapter.card_calls == 6
     assert st.publication_suppressed is True
+
+
+def test_final_state_is_retried_once_after_a_failed_publish():
+    # The turn ends with its step complete. The first publish of that final state fails; the one retry
+    # carries it to the card, and only then is the card marked published.
+    adapter = _ScriptedCardAdapter([False, True])
+    runner = _Runner(_Ctx(slack_cards=True))
+    st = _state(runner, adapter)
+    st.apply_event(_started("a", "web_search", ARG))
+    st.apply_event({"type": "tool.completed", "tool_call_id": "a", "tool_name": "web_search", "is_error": False})
+
+    asyncio.run(runner._publish_pending(st))
+
+    assert adapter.card_calls == 2
+    assert adapter.sent_rows == [
+        [("Searching the web", "complete")],
+        [("Searching the web", "complete")],
+    ]
+    assert st.has_unpublished() is False
 
 
 def test_slack_persistent_card_failure_stops_after_three_attempts_for_the_turn():
