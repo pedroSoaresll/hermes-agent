@@ -643,6 +643,12 @@ class GatewayTurnProgressMixin:
         # Todo-plan mode (``native_task_cards_todo_plan``): the gate is fixed when the state is built.
         todo_plan: bool = False
         plan_mode: bool = False
+        # Fold mode (``native_task_cards_fold``): the whole turn is ONE task row; steps are lines of its
+        # ``details``. Slack task_update chunks cannot nest, so this is how progress stays inside the first item.
+        fold: bool = False
+        fold_title: str = ""
+        fold_status: str = "in_progress"
+        fold_lines: list = dataclasses.field(default_factory=list)  # [call_id, text, status]
         plan_title: Optional[str] = None
         plan_revision: int = -1
 
@@ -664,11 +670,84 @@ class GatewayTurnProgressMixin:
             text = re.sub(r"\s+", " ", str(value or "")).strip()
             return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
+        _FOLD_ID = "barx:working"
+        _FOLD_MARK = {"in_progress": "\u2026", "complete": "\u2713", "error": "\u2717"}
+
+        def _fold_task(self) -> dict[str, str]:
+            shown = self.fold_lines[-6:]
+            details = "\n".join(f"{self._FOLD_MARK.get(st, '\u2026')} {text}" for _, text, st in shown)
+            task = {
+                "id": self._FOLD_ID,
+                "title": self.fold_title or "Working on your request",
+                "status": self.fold_status,
+            }
+            if details:
+                task["details"] = details[-900:]
+            return task
+
+        def _fold_set(self, call_id: str, text: str, status: str) -> None:
+            for row in self.fold_lines:
+                if row[0] == call_id:
+                    row[1:] = [text, status]
+                    return
+            self.fold_lines.append([call_id, text, status])
+
+        def finish_fold(self, interrupted: bool = False) -> bool:
+            """Close the single row at turn end; True when a final publish is owed."""
+            if not self.fold or not self.fold_lines and not self.fold_title or self.fold_status != "in_progress":
+                return False
+            self.fold_status = "error" if interrupted else "complete"
+            for row in self.fold_lines:
+                if row[2] == "in_progress":
+                    row[2] = "complete"
+            return True
+
+        def _apply_fold_event(self, raw: Any) -> bool:
+            event_type = raw.get("type") if isinstance(raw, dict) else None
+            if event_type == "thinking":
+                if not raw.get("text"):
+                    return False
+                self.anonymous_seq += 1
+                self._fold_set(f"thinking_{self.anonymous_seq}", self._compact(raw["text"], 80), "complete")
+                return True
+            if event_type == "todo.updated":
+                todos = raw.get("todos")
+                cur = [i for i in (todos if isinstance(todos, list) else []) if isinstance(i, dict)
+                       and i.get("status") == "in_progress" and not i.get("parent")]
+                if not cur:
+                    return False
+                self._fold_set("plan", self._plan_label(cur[-1].get("content")), "in_progress")
+                return True
+            if event_type not in {"tool.started", "tool.completed"}:
+                return False
+            call_id = str(raw.get("tool_call_id") or "")
+            tool_name = str(raw.get("tool_name") or "tool")
+            if call_id == self._FOLD_ID:
+                # The runtime's "Working on your request" ack names the row; it is not a step line.
+                self.fold_title = self._compact(raw.get("title") or "Working on your request", 60)
+                return True if event_type == "tool.started" else False
+            if self.todo_plan and tool_name == "todo_list":
+                return False
+            if not call_id:
+                self.anonymous_seq += 1
+                call_id = f"anonymous_{self.anonymous_seq}"
+            if event_type == "tool.started":
+                self._fold_set(call_id, self._compact(str(raw.get("title") or "") or self._step_title(tool_name), 80),
+                               "in_progress")
+                return True
+            text = next((r[1] for r in self.fold_lines if r[0] == call_id), None) or self._step_title(tool_name)
+            self._fold_set(call_id, text, "error" if raw.get("is_error") else "complete")
+            return True
+
         def visible_tasks(self) -> list[dict[str, str]]:
+            if self.fold:
+                return [self._fold_task()] if (self.fold_lines or self.fold_title) else []
             return [self.tasks[task_id] for task_id in self.task_order[-8:]]
 
         def snapshot(self) -> tuple:
             """Comparable state of the visible card: changed means a publish is owed."""
+            if self.fold:
+                return tuple(sorted(self._fold_task().items()))
             return (self.plan_title,) + tuple(
                 (t["id"], t["title"], t["status"], t.get("output", "")) for t in self.visible_tasks()
             )
@@ -677,6 +756,8 @@ class GatewayTurnProgressMixin:
             self.published_snapshot = self.snapshot()
 
         def has_unpublished(self) -> bool:
+            if self.fold:
+                return bool(self.visible_tasks()) and self.snapshot() != self.published_snapshot
             return bool(self.tasks) and self.snapshot() != self.published_snapshot
 
         def fallback_text(self) -> str:
@@ -761,6 +842,8 @@ class GatewayTurnProgressMixin:
             return self.snapshot() != self.published_snapshot
 
         def apply_event(self, raw: Any) -> bool:
+            if self.fold:
+                return self._apply_fold_event(raw)
             event_type = raw.get("type") if isinstance(raw, dict) else None
             if event_type == "todo.updated":
                 return self._apply_todo_update(raw)
@@ -846,7 +929,7 @@ class GatewayTurnProgressMixin:
 
     async def _task_card_publish(self, st) -> None:
         ctx = self._ctx
-        if not st.tasks:
+        if not st.visible_tasks():
             return
         if st.publication_suppressed:
             # Publication was suppressed earlier in the turn (egress refusal or a chat
@@ -1045,8 +1128,11 @@ class GatewayTurnProgressMixin:
         """
         ctx = self._ctx
         todo_plan_gate = getattr(adapter, "native_task_cards_todo_plan_enabled", None)
+        fold_gate = getattr(adapter, "native_task_cards_fold_enabled", None)
         st = self._TaskCardState(
-            adapter, todo_plan=bool(callable(todo_plan_gate) and todo_plan_gate())
+            adapter,
+            todo_plan=bool(callable(todo_plan_gate) and todo_plan_gate()),
+            fold=bool(callable(fold_gate) and fold_gate() is True),
         )
         held_since: float | None = None
         try:
@@ -1070,6 +1156,7 @@ class GatewayTurnProgressMixin:
                     # immediately, so a disconnected or relay destination keeps its fallback timing.
                     if (
                         st.published_snapshot is None
+                        and not st.fold
                         and self._hold_single_step_card(st, adapter)
                         and len(st.task_order) < 2
                     ):
@@ -1088,6 +1175,14 @@ class GatewayTurnProgressMixin:
             if ctx._run_still_current() and not self._agent_interrupted():
                 await self._publish_pending(st)
         finally:
+            if st.fold and st.finish_fold(self._agent_interrupted()) and not st.publication_suppressed:
+                # The one row ends complete (or error) instead of staying "running" under a closed stream.
+                try:
+                    await self._task_card_publish(st)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.debug("task-card final status failed", exc_info=True)
             if hasattr(adapter, "stop_native_task_card_progress"):
                 # Best-effort on the turn-cleanup path: an escaping transport exception would skip
                 # final-delivery logic (cleanup awaits catch only CancelledError).
