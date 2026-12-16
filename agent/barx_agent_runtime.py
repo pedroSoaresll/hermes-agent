@@ -55,6 +55,9 @@ _ACK_TITLE = "Working on your request"
 # key's live run, as a stall and kill it (2026-12-16: 20 of 51 Slack turns interrupted, most at 600s).
 _HEARTBEAT_S = 30.0
 _MAX_SILENT_S = 7200.0
+# A run that has sent nothing yet is waiting for a host slot behind other runs; say so, so the thread is not silent.
+_QUEUE_NOTE_AFTER_S = 45.0
+_QUEUE_NOTE_EVERY_S = 120.0
 
 
 def _agent_cfg() -> dict[str, Any]:
@@ -165,6 +168,7 @@ class _Projector:
         # final reply carries that one).
         self._pending_text = ""
         self.last_event = time.monotonic()
+        self.fed = False
 
     def _relay_pending(self) -> None:
         text, self._pending_text = self._pending_text.strip(), ""
@@ -196,6 +200,7 @@ class _Projector:
     def feed(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
         self.last_event = time.monotonic()
+        self.fed = True
         # A subagent's own events carry its parent's id; its single Agent step stands for all of them.
         if not event.get("parent_tool_use_id"):
             if kind == "stream_event":
@@ -385,6 +390,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
 
         def watch_run() -> None:
             beat = time.monotonic()
+            queue_note = 0.0
             while not stop.wait(min(0.5, _HEARTBEAT_S)):
                 if getattr(agent, "_interrupt_requested", False):
                     with suppress(ProcessLookupError):
@@ -398,6 +404,12 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
                 if time.monotonic() - started >= _ACK_AFTER_S:
                     projector.acknowledge()
                 now = time.monotonic()
+                if (not projector.fed and now - started >= _QUEUE_NOTE_AFTER_S
+                        and now - queue_note >= _QUEUE_NOTE_EVERY_S):
+                    queue_note = now
+                    waited = int((now - started) // 60) or 1
+                    _call_guarded(getattr(agent, "tool_progress_callback", None), "_thinking",
+                                  f"Waiting for a free agent slot, {waited} min so far")
                 if now - beat >= _HEARTBEAT_S and child.poll() is None and now - projector.last_event < max_silent:
                     beat = now
                     with suppress(Exception):
