@@ -51,6 +51,10 @@ _OUTBOX = "/var/lib/barx-agent/outbox"
 _ACK_AFTER_S = 3.0
 _ACK_ID = "barx:working"
 _ACK_TITLE = "Working on your request"
+# A live run reports activity this often, so the turn watchdog does not read a long command, or a wait behind the
+# key's live run, as a stall and kill it (2026-12-16: 20 of 51 Slack turns interrupted, most at 600s).
+_HEARTBEAT_S = 30.0
+_MAX_SILENT_S = 7200.0
 
 
 def _agent_cfg() -> dict[str, Any]:
@@ -86,6 +90,15 @@ def _max_run_s() -> float:
         return max(0.0, float((_agent_cfg().get("barx_agent") or {}).get("max_run_s") or 0))
     except (TypeError, ValueError):
         return 0.0
+
+
+def _max_silent_s() -> float:
+    """How long a run may emit nothing and still count as alive (``agent.barx_agent.max_silent_s``). Past it the
+    heartbeat stops, so the watchdog can end a hung run."""
+    try:
+        return max(0.0, float((_agent_cfg().get("barx_agent") or {}).get("max_silent_s") or _MAX_SILENT_S))
+    except (TypeError, ValueError):
+        return _MAX_SILENT_S
 
 
 def _command() -> list[str]:
@@ -151,6 +164,7 @@ class _Projector:
         # The newest status text of the main agent: relayed when it is superseded, never when it is the last (the
         # final reply carries that one).
         self._pending_text = ""
+        self.last_event = time.monotonic()
 
     def _relay_pending(self) -> None:
         text, self._pending_text = self._pending_text.strip(), ""
@@ -181,6 +195,7 @@ class _Projector:
 
     def feed(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
+        self.last_event = time.monotonic()
         # A subagent's own events carry its parent's id; its single Agent step stands for all of them.
         if not event.get("parent_tool_use_id"):
             if kind == "stream_event":
@@ -356,6 +371,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
     started = time.monotonic()
     started_wall = time.time()
     max_run = _max_run_s()
+    max_silent = _max_silent_s()
     capped = threading.Event()
     error: str | None = None
     interrupted = False
@@ -368,7 +384,8 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
         stop = threading.Event()
 
         def watch_run() -> None:
-            while not stop.wait(0.5):
+            beat = time.monotonic()
+            while not stop.wait(min(0.5, _HEARTBEAT_S)):
                 if getattr(agent, "_interrupt_requested", False):
                     with suppress(ProcessLookupError):
                         os.killpg(child.pid, signal.SIGTERM)
@@ -380,6 +397,11 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
                     return
                 if time.monotonic() - started >= _ACK_AFTER_S:
                     projector.acknowledge()
+                now = time.monotonic()
+                if now - beat >= _HEARTBEAT_S and child.poll() is None and now - projector.last_event < max_silent:
+                    beat = now
+                    with suppress(Exception):
+                        agent._touch_activity("barx-agent run alive")
 
         # The callbacks read the turn's context (session, profile scope), which a new thread does not inherit.
         watcher = threading.Thread(target=contextvars.copy_context().run, args=(watch_run,), daemon=True)
