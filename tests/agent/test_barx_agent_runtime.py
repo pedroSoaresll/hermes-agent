@@ -625,3 +625,25 @@ def test_the_heartbeat_stops_after_the_silence_limit(fake, monkeypatch):
     # A hung run must still reach the watchdog.
     stamps = _silent_run(fake, monkeypatch, max_silent_s=0.3)
     assert 1 <= stamps.count("barx-agent run alive") <= 4
+
+
+def test_a_run_waiting_for_a_slot_says_so_on_the_card(fake, monkeypatch):
+    # 2026-12-16: a thread sat on "Working on your request" for minutes because its run was queued for a host slot.
+    monkeypatch.setattr(rt, "_QUEUE_NOTE_AFTER_S", 0.3)
+    monkeypatch.setattr(rt, "_QUEUE_NOTE_EVERY_S", 0.3)
+    agent = FakeAgent()
+    release = threading.Timer(1.5, lambda: open(str(fake.log) + ".go", "w").close())
+    release.start()
+    try:
+        _run(fake, monkeypatch, agent, mode="slow")
+    finally:
+        release.cancel()
+    notes = [a[0][1] for a in agent.progress if a[0] and a[0][0] == "_thinking"]
+    assert notes and all(n.startswith("Waiting for a free agent slot") for n in notes)
+
+
+def test_a_run_that_has_started_never_claims_to_wait(fake, monkeypatch):
+    monkeypatch.setattr(rt, "_QUEUE_NOTE_AFTER_S", 0.0)
+    agent = FakeAgent()
+    _run(fake, monkeypatch, agent)
+    assert not [a for a in agent.progress if a[0] and a[0][0] == "_thinking"]
