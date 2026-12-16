@@ -595,3 +595,33 @@ def test_new_outbox_files_are_those_saved_this_turn(monkeypatch, tmp_path):
     assert rt.new_outbox_files(since) == ["new.png"]
     monkeypatch.setattr(rt, "_OUTBOX", str(tmp_path / "missing"))
     assert rt.new_outbox_files(since) == []
+
+
+def _silent_run(fake, monkeypatch, *, max_silent_s=None):
+    """A live child that emits nothing until released; returns the activity stamps seen meanwhile."""
+    agent = FakeAgent()
+    log = fake.log
+    monkeypatch.setattr(rt, "_HEARTBEAT_S", 0.1)
+    if max_silent_s is not None:
+        monkeypatch.setattr(rt, "_max_silent_s", lambda: max_silent_s)
+    stamps: list[str] = []
+    agent._touch_activity = stamps.append
+    release = threading.Timer(2.0, lambda: open(str(log) + ".go", "w").close())
+    release.start()
+    try:
+        _run(fake, monkeypatch, agent, mode="slow")
+    finally:
+        release.cancel()
+    return stamps
+
+
+def test_a_silent_live_run_keeps_reporting_activity(fake, monkeypatch):
+    # The stall watchdog killed runs that were only quiet: a long command, or a wait behind the live run (2026-12-16).
+    stamps = _silent_run(fake, monkeypatch)
+    assert stamps.count("barx-agent run alive") >= 3
+
+
+def test_the_heartbeat_stops_after_the_silence_limit(fake, monkeypatch):
+    # A hung run must still reach the watchdog.
+    stamps = _silent_run(fake, monkeypatch, max_silent_s=0.3)
+    assert 1 <= stamps.count("barx-agent run alive") <= 4
