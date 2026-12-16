@@ -4772,7 +4772,7 @@ class TestNativeTaskCardProgress:
     @pytest.mark.asyncio
     async def test_message_not_found_reopens_task_card_once(self, adapter):
         # A stale stream ts (Slack: message_not_found on chat.appendStream, seen live
-        # 2026-12-03) reopens a fresh card once, like a sealed stream.
+        # 2026-12-03) is edited in place with chat.update: the same card, no new message.
         team_client = AsyncMock()
         first_append = [True]
 
@@ -4792,20 +4792,24 @@ class TestNativeTaskCardProgress:
             "C1", tasks, metadata={"thread_id": "thread-nf", "slack_team_id": "T1"})
 
         assert result.success
+        assert result.message_id == "stream-thread-nf"
         starts = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.startStream"]
-        assert len(starts) == 2
+        assert len(starts) == 1
         appends = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.appendStream"]
-        assert len(appends) == 2
+        assert len(appends) == 1
+        updates = [c.kwargs["json"] for c in team_client.api_call.await_args_list if c.args[0] == "chat.update"]
+        assert [u["ts"] for u in updates] == ["stream-thread-nf"]
 
     @pytest.mark.asyncio
     async def test_message_not_found_second_rejection_is_a_failure(self, adapter):
-        # One reopen per update: a second message_not_found is a real failure, not a loop.
+        # One replacement per update: the card is gone (appendStream and chat.update both say
+        # message_not_found), the replacement card is rejected too, and that is a real failure.
         team_client = AsyncMock()
 
         async def api_call(method, *, json):
             if method == "chat.startStream":
                 return {"ts": f"stream-{json['thread_ts']}"}
-            if method == "chat.appendStream":
+            if method in ("chat.appendStream", "chat.update"):
                 raise _StreamExpiredError("nf", {"ok": False, "error": "message_not_found"})
             return {"ok": True}
 
@@ -4817,12 +4821,15 @@ class TestNativeTaskCardProgress:
             "C1", tasks, metadata={"thread_id": "thread-nf2", "slack_team_id": "T1"})
 
         assert result.success is False
+        starts = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.startStream"]
+        assert len(starts) == 2
         appends = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.appendStream"]
         assert len(appends) == 2
 
     @pytest.mark.asyncio
     async def test_expiry_reopen_keeps_the_stream_mode(self, adapter):
-        # A sealed stream reopens in the mode it started with, so a timeline card stays one card.
+        # A sealed stream is edited in place. Only a card Slack no longer has is replaced, and the
+        # replacement starts in the mode the card started with, so a timeline card stays one card.
         team_client = AsyncMock()
 
         async def api_call(method, *, json):
@@ -4832,6 +4839,8 @@ class TestNativeTaskCardProgress:
                 api_call.first_append = False
                 raise _StreamExpiredError(
                     "expired", {"ok": False, "error": "message_not_in_streaming_state"})
+            if method == "chat.update":
+                raise _StreamExpiredError("nf", {"ok": False, "error": "message_not_found"})
             return {"ok": True}
 
         api_call.first_append = True
@@ -4999,23 +5008,20 @@ class TestNativeTaskCardProgress:
         )
 
     @pytest.mark.asyncio
-    async def test_expired_stream_reopens_a_fresh_card_with_the_full_projection(
+    async def test_expired_stream_is_edited_in_place_with_the_full_projection(
         self, adapter
     ):
         """Slack seals a native stream server-side after a few minutes of a long
         turn; the next chat.appendStream fails with message_not_in_streaming_state.
-        The lane must not degrade to text: seal the dead stream, start a fresh
-        card in the same thread carrying the whole current task projection, and
-        report success so later updates continue on the new card."""
+        The lane must not degrade to text and must not start a new card: the same
+        card is edited with chat.update, carrying the whole current task projection,
+        and later updates keep editing it."""
         client = adapter._app.client
-        starts = 0
 
         async def api_call(method, *, json):
-            nonlocal starts
             if method == "chat.startStream":
-                starts += 1
-                return {"ts": f"stream-{starts}"}
-            if method == "chat.appendStream" and json["ts"] == "stream-1" and starts == 1 and json["chunks"][1]["status"] == "complete":
+                return {"ts": "stream-1"}
+            if method == "chat.appendStream" and json["ts"] == "stream-1" and json["chunks"][1]["status"] == "complete":
                 raise _StreamExpiredError("expired", {"ok": False, "error": "message_not_in_streaming_state"})
             return {"ok": True}
 
@@ -5031,34 +5037,126 @@ class TestNativeTaskCardProgress:
         second = await adapter.send_native_task_card_progress("C1", done, metadata=metadata)
 
         assert first.success is True and first.message_id == "stream-1"
-        assert second.success is True and second.message_id == "stream-2"
-        methods = [(c.args[0], c.kwargs["json"]["ts"] if "ts" in c.kwargs["json"] else None) for c in client.api_call.await_args_list]
+        assert second.success is True and second.message_id == "stream-1"
+        methods = [(c.args[0], c.kwargs["json"].get("ts")) for c in client.api_call.await_args_list]
         assert methods == [
             ("chat.startStream", None),
             ("chat.appendStream", "stream-1"),
             ("chat.appendStream", "stream-1"),  # rejected: expired
-            ("chat.startStream", None),
-            ("chat.appendStream", "stream-2"),
+            ("chat.update", "stream-1"),
         ]
-        reopened = client.api_call.await_args_list[-1].kwargs["json"]["chunks"]
-        assert [(c["id"], c["status"]) for c in reopened if c["type"] == "task_update"] == [
-            ("call-1", "complete"), ("call-2", "in_progress"),
-        ]
-        # No stopStream on the dead ts (Slack already sealed it) and the cache now points at the new card.
+        projection = client.api_call.await_args_list[-1].kwargs["json"]["text"]
+        assert "terminal" in projection and "web_search" in projection
+        # No stopStream on the sealed ts, and the card stays in edit mode under the same ts.
         assert all(c.args[0] != "chat.stopStream" for c in client.api_call.await_args_list)
         (stream,) = adapter._native_task_card_streams.values()
-        assert stream.stream_ts == "stream-2" and stream.stopped is False
+        assert stream.stream_ts == "stream-1" and stream.edit_mode is True and stream.stopped is False
 
         await adapter.stop_native_task_card_progress("C1", metadata=metadata)
-        stop = client.api_call.await_args_list[-1]
-        assert stop.args[0] == "chat.stopStream" and stop.kwargs["json"]["ts"] == "stream-2"
+        assert stream.stopped is True
+        assert client.api_call.await_args_list[-1].args[0] == "chat.update"
+
+    @pytest.mark.asyncio
+    async def test_stale_stream_falls_back_to_update_then_stops_after_one_retry(self, adapter):
+        """appendStream says the stream is not streaming; chat.update is rate-limited once and then
+        succeeds. Exactly two chat.update calls, on the same card, and no new message."""
+        team_client = AsyncMock()
+        update_failures = [True]
+
+        async def api_call(method, *, json):
+            if method == "chat.startStream":
+                return {"ts": "stream-rl"}
+            if method == "chat.appendStream":
+                raise _StreamExpiredError("expired", {"ok": False, "error": "message_not_in_streaming_state"})
+            if method == "chat.update" and update_failures[0]:
+                update_failures[0] = False
+                raise _StreamExpiredError("rl", {"ok": False, "error": "ratelimited"})
+            return {"ok": True}
+
+        team_client.api_call.side_effect = api_call
+        adapter._team_clients["T1"] = team_client
+        tasks = [{"id": "a", "title": "Searching the web", "status": "in_progress"}]
+
+        result = await adapter.send_native_task_card_progress(
+            "C1", tasks, metadata={"thread_id": "thread-rl", "slack_team_id": "T1"}, fallback_text="Plan")
+
+        assert result.success and result.message_id == "stream-rl"
+        methods = [c.args[0] for c in team_client.api_call.await_args_list]
+        assert methods == ["chat.startStream", "chat.appendStream", "chat.update", "chat.update"]
+        updates = [c.kwargs["json"] for c in team_client.api_call.await_args_list if c.args[0] == "chat.update"]
+        assert [(u["ts"], u["text"]) for u in updates] == [("stream-rl", "Plan"), ("stream-rl", "Plan")]
+
+    @pytest.mark.asyncio
+    async def test_failed_card_update_twice_keeps_the_card_and_starts_no_new_one(self, adapter):
+        """chat.update fails twice (not a card-gone error): the failure surfaces, the card and its ts
+        are kept, and no replacement card is started."""
+        team_client = AsyncMock()
+
+        async def api_call(method, *, json):
+            if method == "chat.startStream":
+                return {"ts": "stream-keep"}
+            if method == "chat.appendStream":
+                raise _StreamExpiredError("expired", {"ok": False, "error": "message_not_in_streaming_state"})
+            if method == "chat.update":
+                raise _StreamExpiredError("rl", {"ok": False, "error": "ratelimited"})
+            return {"ok": True}
+
+        team_client.api_call.side_effect = api_call
+        adapter._team_clients["T1"] = team_client
+        tasks = [{"id": "a", "title": "Searching the web", "status": "in_progress"}]
+
+        result = await adapter.send_native_task_card_progress(
+            "C1", tasks, metadata={"thread_id": "thread-keep", "slack_team_id": "T1"})
+
+        assert result.success is False
+        methods = [c.args[0] for c in team_client.api_call.await_args_list]
+        assert methods == ["chat.startStream", "chat.appendStream", "chat.update", "chat.update"]
         (stream,) = adapter._native_task_card_streams.values()
-        assert stream.stopped is True and stream.stream_ts == "stream-2"
+        assert stream.stream_ts == "stream-keep" and stream.edit_mode is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("gone", ["message_not_found", "cant_update_message"])
+    async def test_chat_update_on_a_gone_card_starts_one_new_card(self, adapter, gone):
+        """R6: when Slack no longer has the stored card, the next run drops it and starts a new card
+        in the same thread, instead of failing every later run."""
+        team_client = AsyncMock()
+        starts = [0]
+
+        async def api_call(method, *, json):
+            if method == "chat.startStream":
+                starts[0] += 1
+                return {"ts": f"card-{starts[0]}"}
+            if method == "chat.update":
+                raise _StreamExpiredError("gone", {"ok": False, "error": gone})
+            return {"ok": True}
+
+        team_client.api_call.side_effect = api_call
+        adapter._team_clients["T1"] = team_client
+        metadata = {"thread_id": "thread-gone", "slack_team_id": "T1"}
+        tasks = [{"id": "a", "title": "Searching the web", "status": "in_progress"}]
+
+        await adapter.send_native_task_card_progress("C1", tasks, metadata=metadata)
+        await adapter.stop_native_task_card_progress("C1", metadata=metadata)
+        result = await adapter.send_native_task_card_progress(
+            "C1", tasks, metadata=metadata, fallback_text="Plan")
+
+        assert result.success and result.message_id == "card-2"
+        methods = [(c.args[0], c.kwargs["json"].get("ts")) for c in team_client.api_call.await_args_list]
+        assert methods == [
+            ("chat.startStream", None),
+            ("chat.appendStream", "card-1"),
+            ("chat.stopStream", "card-1"),
+            ("chat.update", "card-1"),  # one attempt: a gone card is not retried
+            ("chat.startStream", None),
+            ("chat.appendStream", "card-2"),
+        ]
+        (stream,) = adapter._native_task_card_streams.values()
+        assert stream.stream_ts == "card-2" and stream.edit_mode is False
 
     @pytest.mark.asyncio
     async def test_expired_stream_reopen_gives_up_after_one_retry(self, adapter):
-        """A reopened card that is itself rejected as not-streaming is a real
-        failure, not a loop: one reopen per update, then the failure surfaces."""
+        """A card rejected as not-streaming, and then again by its one chat.update
+        retry, is a real failure, not a loop: no replacement card, the failure surfaces."""
         client = adapter._app.client
 
         async def api_call(method, *, json):
@@ -5073,7 +5171,7 @@ class TestNativeTaskCardProgress:
 
         assert result.success is False
         assert [c.args[0] for c in client.api_call.await_args_list] == [
-            "chat.startStream", "chat.appendStream", "chat.startStream", "chat.appendStream",
+            "chat.startStream", "chat.appendStream", "chat.update", "chat.update",
         ]
 
 

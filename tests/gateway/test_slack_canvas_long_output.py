@@ -85,7 +85,7 @@ def test_task_update_chunk_carries_result_summary_and_sources():
 
 
 @pytest.mark.asyncio
-async def test_task_card_stream_is_rotated_before_slacks_limit():
+async def test_task_card_rotation_edits_in_place_without_new_stream():
     a, client = _adapter()
     calls = []
 
@@ -103,9 +103,10 @@ async def test_task_card_stream_is_rotated_before_slacks_limit():
     stream = next(iter(a._native_task_card_streams.values()))
     stream.started_at -= a._STREAM_ROTATE_SECONDS + 1
     await a.send_native_task_card_progress(CHAT, tasks, reply_to=THREAD, metadata=meta)
-    methods = [m for m, _ in calls]
-    assert methods[2:] == ["chat.stopStream", "chat.startStream", "chat.appendStream"]
-    assert calls[2][1]["session_status"] == "processing"
+    # Rotation edits the same card: one chat.update on its ts, no stopStream and no second startStream.
+    assert [m for m, _ in calls] == ["chat.startStream", "chat.appendStream", "chat.update"]
+    assert calls[2][1]["ts"] == "9.1"
+    assert stream.edit_mode is True
 
 
 @pytest.mark.asyncio
