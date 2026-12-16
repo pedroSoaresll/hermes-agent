@@ -726,7 +726,7 @@ def test_a_run_waiting_for_a_slot_says_so_on_the_card(fake, monkeypatch):
     finally:
         release.cancel()
     notes = [a[0][1] for a in agent.progress if a[0] and a[0][0] == "_thinking"]
-    assert notes and all(n.startswith("Waiting for a free agent slot") for n in notes)
+    assert notes and all(n.startswith("Waiting for the previous run or a free agent slot") for n in notes)
 
 
 def test_a_run_that_has_started_never_claims_to_wait(fake, monkeypatch):

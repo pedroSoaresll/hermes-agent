@@ -56,7 +56,7 @@ _ACK_TITLE = "Working on your request"
 # key's live run, as a stall and kill it (2026-12-16: 20 of 51 Slack turns interrupted, most at 600s).
 _HEARTBEAT_S = 30.0
 _MAX_SILENT_S = 7200.0
-# A run that has sent nothing yet is waiting for a host slot behind other runs; say so, so the thread is not silent.
+# A run that has sent nothing yet is queued behind this key's live run or for a host slot; say so.
 _QUEUE_NOTE_AFTER_S = 45.0
 _QUEUE_NOTE_EVERY_S = 120.0
 
@@ -421,7 +421,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
                     queue_note = now
                     waited = int((now - started) // 60) or 1
                     _call_guarded(getattr(agent, "tool_progress_callback", None), "_thinking",
-                                  f"Waiting for a free agent slot, {waited} min so far")
+                                  f"Waiting for the previous run or a free agent slot, {waited} min so far")
                 if now - beat >= _HEARTBEAT_S and child.poll() is None and now - projector.last_event < max_silent:
                     beat = now
                     with suppress(Exception):
