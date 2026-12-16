@@ -570,3 +570,14 @@ def test_media_lines_report_files_that_were_not_attached(monkeypatch, tmp_path):
 def test_file_note_only_for_file_requests():
     assert rt._FILE_TEXT.search("upload the mockups here")
     assert not rt._FILE_TEXT.search("deploy the lunch change")
+
+
+def test_media_copy_does_not_name_a_removed_account(monkeypatch):
+    import types
+    seen = []
+    monkeypatch.setattr(rt, "subprocess", types.SimpleNamespace(run=lambda cmd, **kw: seen.append(cmd)))
+    monkeypatch.setattr(rt.os.path, "isfile", lambda p: True)
+    out = rt._media_lines("k", ["a.png"])
+    assert out == ["MEDIA:/var/lib/hermes/cache/documents/a.png", "Attached: a.png."]
+    assert seen == [["sudo", "-n", "install", "-m", "0644",
+                     "/var/lib/barx-agent/outbox/a.png", "/var/lib/hermes/cache/documents/a.png"]]

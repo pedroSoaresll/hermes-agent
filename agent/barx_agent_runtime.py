@@ -290,7 +290,9 @@ def _media_lines(key: str, files: list[str]) -> list[str]:
     for name in files:
         src, dst = os.path.join(_OUTBOX, name), os.path.join(cache, name)
         try:
-            subprocess.run(["sudo", "-n", "install", "-o", "hermes", "-g", "hermes", "-m", "0644", src, dst],
+            # No owner or group: the hermes account was removed (2026-12-08), so `install -o hermes` failed on
+            # every upload and the file never reached the cache. The copy is owned by root, mode 0644.
+            subprocess.run(["sudo", "-n", "install", "-m", "0644", src, dst],
                            check=True, capture_output=True, timeout=30)
             if not os.path.isfile(dst):
                 raise FileNotFoundError(dst)
