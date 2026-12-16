@@ -359,6 +359,10 @@ class _NativeTaskCardStream:
     task_display_mode: str = "plan"
     started_at: float = 0.0  # monotonic time of the current chat.startStream
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # task id -> complete/error chunk Slack accepted. ``carried`` is the part of it that sits on
+    # earlier cards of this turn: they stay in the thread, so a replacement card never repeats it.
+    finished: dict[str, dict[str, Any]] = field(default_factory=dict)
+    carried: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def check_slack_requirements() -> bool:
@@ -2172,20 +2176,28 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 return SendResult(success=False, error="Progress stream already stopped")
             try:
                 client = self._get_client(chat_id, team_id=stream.team_id)
-                if stream.stream_ts and time.monotonic() - stream.started_at > self._STREAM_ROTATE_SECONDS:
+                frame = [self._task_update_chunk(task) for task in tasks]
+                unsent = [row for row in frame if stream.finished.get(row["id"]) != row]
+                rotate = bool(stream.stream_ts) and time.monotonic() - stream.started_at > self._STREAM_ROTATE_SECONDS
+                if not unsent and (rotate or not stream.stream_ts):  # never open a card with no news
+                    return SendResult(success=True, message_id=stream.stream_ts or None)
+                if rotate:
                     # Slack ends a stream after 10 minutes (and was seen sealing near 5). Stop it
                     # ourselves with session_status=processing, so the session stays "working",
-                    # and continue on a fresh card; every frame carries the full projection.
+                    # and continue on a fresh card with the rows not yet shown finished.
                     with contextlib.suppress(Exception):
                         await client.api_call("chat.stopStream", json={
                             "channel": chat_id, "ts": stream.stream_ts, "session_status": "processing"})
                     stream.stream_ts = ""
                 if not stream.stream_ts:
                     await self._start_native_task_card_stream(client, stream, metadata)
+                rows = [row for row in frame if stream.carried.get(row["id"]) != row]
+                if not rows:
+                    return SendResult(success=True, message_id=stream.stream_ts)
                 chunks: list[dict[str, Any]] = []
                 if stream.task_display_mode == "plan":
                     chunks.append({"type": "plan_update", "title": str(title)[:256]})
-                chunks.extend(self._task_update_chunk(task) for task in tasks)
+                chunks.extend(rows)
                 # chunks-only: Slack rejects markdown_text alongside chunks
                 # (cannot_provide_both_markdown_text_and_chunks, #87743); the gateway owns
                 # the editable-text fallback rail that fallback_text feeds when this call fails.
@@ -2201,17 +2213,27 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     # Slack seals a native stream server-side after a few minutes of a long
                     # turn (live-observed at ~5m20s, 2026-09-16; the lifetime is not
                     # documented). The sealed message is a regular message now, so reopen a
-                    # fresh card in the same thread. Every frame already carries the FULL
-                    # visible projection, so nothing is lost; the user sees the card
-                    # continue instead of degrading to text bubbles. One reopen per update:
-                    # a second rejection is a real failure.
+                    # fresh card in the same thread. The rows already shown finished stay on
+                    # the sealed message and this update's rows move on, so nothing is lost;
+                    # the user sees the card continue instead of degrading to text bubbles.
+                    # One reopen per update: a second rejection is a real failure.
                     logger.info(
                         "[Slack] Native task-card stream %s sealed or unresolved (stale ts); "
                         "reopening a fresh card in thread %s", stream.stream_ts, stream.thread_ts)
                     stream.stream_ts = ""
+                    if not unsent:
+                        return SendResult(success=True)
                     await self._start_native_task_card_stream(client, stream, metadata)
+                    chunks = [c for c in chunks if c["type"] != "task_update" or c in unsent]
+                    rows = unsent
                     await client.api_call(
                         "chat.appendStream", json={"channel": chat_id, "ts": stream.stream_ts, "chunks": chunks})
+                for row in rows:
+                    stream.carried.pop(row["id"], None)  # a changed row now lives on this card too
+                    if row["status"] in {"complete", "error"}:
+                        stream.finished[row["id"]] = row
+                    else:
+                        stream.finished.pop(row["id"], None)
                 return SendResult(success=True, message_id=stream.stream_ts)
             except Exception as exc:  # pragma: no cover - defensive logging
                 logger.error("[Slack] Native task-card progress error: %s", exc, exc_info=True)
@@ -2241,6 +2263,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if not stream.stream_ts:
             raise RuntimeError("Slack startStream returned no stream timestamp")
         stream.started_at = time.monotonic()
+        stream.carried = dict(stream.finished)
 
     @staticmethod
     def _task_update_chunk(task: dict[str, str]) -> dict[str, Any]:

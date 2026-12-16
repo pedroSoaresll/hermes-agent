@@ -5053,6 +5053,64 @@ class TestNativeTaskCardProgress:
         assert adapter._native_task_card_streams == {}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("cause", ["rotated", "sealed"])
+    async def test_replacement_card_skips_rows_already_shown_finished(self, adapter, cause):
+        """The old message stays in the thread, so a replacement card carries only unsent,
+        unfinished or changed rows, and none is started when there are none."""
+        client = adapter._app.client
+        starts, sealed, frames = 0, set(), []
+
+        async def api_call(method, *, json):
+            nonlocal starts
+            if method == "chat.startStream":
+                starts += 1
+                return {"ts": f"stream-{starts}"}
+            if method == "chat.appendStream":
+                if json["ts"] in sealed:
+                    raise _StreamExpiredError("expired", {"ok": False, "error": "message_not_in_streaming_state"})
+                frames.append((json["ts"], [(c["id"], c["status"], c["title"]) for c in json["chunks"]
+                                            if c["type"] == "task_update"]))
+            return {"ok": True}
+
+        client.api_call.side_effect = api_call
+        metadata = {"thread_id": "thread-1"}
+
+        async def send(*tasks):
+            result = await adapter.send_native_task_card_progress("C1", list(tasks), metadata=metadata)
+            assert result.success is True
+
+        def expire():
+            (stream,) = adapter._native_task_card_streams.values()
+            if cause == "sealed":
+                sealed.add(stream.stream_ts)
+            else:
+                stream.started_at -= adapter._STREAM_ROTATE_SECONDS + 1
+
+        one = {"id": "1", "title": "read", "status": "complete"}
+        two = {"id": "2", "title": "test", "status": "in_progress"}
+        await send(one, two)
+        expire()
+        await send(one, two)
+        assert starts == 2 and frames[-1] == ("stream-2", [("2", "in_progress", "test")])
+        done = {**two, "status": "error"}
+        await send(one, done)
+        assert frames[-1] == (f"stream-{starts}", [("2", "error", "test")])
+
+        expire()
+        before = client.api_call.await_count
+        await send(one, done)  # nothing new: no replacement card for it
+        assert not any(c.args[0] == "chat.startStream" for c in client.api_call.await_args_list[before:])
+
+        shown = starts
+        three = {"id": "3", "title": "ship", "status": "in_progress"}
+        await send(one, done, three)
+        assert starts == shown + 1
+        assert frames[-1] == (f"stream-{starts}", [("3", "in_progress", "ship")])
+        changed = {**one, "title": "read again"}
+        await send(changed, done, three)
+        assert frames[-1][1] == [("1", "complete", "read again"), ("3", "in_progress", "ship")]
+
+    @pytest.mark.asyncio
     async def test_expired_stream_reopen_gives_up_after_one_retry(self, adapter):
         """A reopened card that is itself rejected as not-streaming is a real
         failure, not a loop: one reopen per update, then the failure surfaces."""
