@@ -39,7 +39,7 @@ _CODE_CHANNEL_NOTE = (
 )
 _FILE_NOTE = (
     "\n\n[To send a file to this Slack thread, save it in /var/lib/barx-agent/outbox/ and put one line "
-    "\"FILE: <name>\" per file in your final reply (name only, no path). Only that line uploads it; copying "
+    "\"FILE: <name>\" per file in your final reply (name only, no path). A file saved there during the turn is also sent; copying "
     "files elsewhere does nothing. The reply then ends with a line that says whether each file was attached: "
     "never say a file was shared unless it says so.]"
 )
@@ -283,6 +283,19 @@ def deliverable_files(text: str) -> tuple[str, list[str]]:
     return "\n".join(lines).strip(), files
 
 
+def new_outbox_files(since: float, limit: int = 8) -> list[str]:
+    """Files the agent saved in its outbox during this turn. The outbox is the delivery folder, so a file put
+    there is sent even when the model forgets the `FILE:` line (a Haiku turn ended with the mockups staged and
+    nothing said, 2026-12-15). Newest last, capped so a scratch dump cannot flood the thread."""
+    try:
+        with os.scandir(_OUTBOX) as it:
+            found = sorted((e.stat().st_mtime, e.name) for e in it
+                           if e.is_file(follow_symlinks=False) and e.stat().st_mtime >= since - 1)
+    except OSError:
+        return []
+    return [name for _, name in found[-limit:]]
+
+
 def _cache_owner_args() -> list[str]:
     """`-o hermes -g hermes` only while that account exists. Agents run as root now (the hermes and barx-agent users
     were removed 2026-12-08), and `install -o hermes` then fails, so no file ever reached the thread."""
@@ -341,6 +354,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
     argv = [*_command(), "run", "--key", key, "--priority", priority, *(["--new"] if new_session else [])]
     projector = _Projector(agent)
     started = time.monotonic()
+    started_wall = time.time()
     max_run = _max_run_s()
     capped = threading.Event()
     error: str | None = None
@@ -396,6 +410,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
             if capped.is_set():
                 error = f"the run exceeded the {max_run:g}s run-time cap and was stopped; its commits and pushed work stay"
     text, files = deliverable_files(projector.final_text)
+    files = [*files, *(n for n in new_outbox_files(started_wall) if n not in files)]
     final = "\n".join([text, *_media_lines(key, files)]).strip() if files else text
     if error and not final:
         final = f"The Barx agent run failed: {error}"

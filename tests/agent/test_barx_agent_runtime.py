@@ -581,3 +581,17 @@ def test_cache_owner_args_follow_the_hermes_account(monkeypatch):
 
     monkeypatch.setattr(rt.pwd, "getpwnam", missing)
     assert rt._cache_owner_args() == []
+
+
+def test_new_outbox_files_are_those_saved_this_turn(monkeypatch, tmp_path):
+    import os, time
+    monkeypatch.setattr(rt, "_OUTBOX", str(tmp_path))
+    old = tmp_path / "old.png"
+    old.write_text("x")
+    os.utime(old, (time.time() - 3600, time.time() - 3600))
+    since = time.time()
+    (tmp_path / "new.png").write_text("x")
+    (tmp_path / "sub").mkdir()
+    assert rt.new_outbox_files(since) == ["new.png"]
+    monkeypatch.setattr(rt, "_OUTBOX", str(tmp_path / "missing"))
+    assert rt.new_outbox_files(since) == []
