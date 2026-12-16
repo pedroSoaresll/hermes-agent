@@ -355,8 +355,11 @@ class _NativeTaskCardStream:
     stream_ts: str = ""
     stopped: bool = False
     # Set once the card is edited in place with chat.update on stream_ts: a later run in the thread,
-    # a rotation, or a stream Slack sealed. Such a card is never stopped with chat.stopStream.
+    # a rotation, or a stream Slack sealed.
     edit_mode: bool = False
+    # Set once Slack has sealed this stream: a chat.stopStream that succeeded, or an appendStream reply
+    # that the stream is no longer streaming. A sealed card is not stopped again.
+    sealed: bool = False
     # ``plan`` groups steps in one plan block (2+ steps, doc 45 §16.3); ``timeline`` renders a
     # single action as one task card. Fixed at chat.startStream; an expiry reopen reuses it.
     task_display_mode: str = "plan"
@@ -2194,8 +2197,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     # (cannot_provide_both_markdown_text_and_chunks, #87743); the gateway owns
                     # the editable-text fallback rail that fallback_text feeds when this call fails.
                     try:
-                        await client.api_call(
-                            "chat.appendStream", json={"channel": chat_id, "ts": stream.stream_ts, "chunks": chunks})
+                        await self._append_native_task_card(client, stream, chat_id, chunks)
                         return SendResult(success=True, message_id=stream.stream_ts)
                     except Exception as exc:
                         if not (_slack_error_is(exc, "message_not_in_streaming_state")
@@ -2224,9 +2226,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 stream.stream_ts = ""
                 stream.edit_mode = False
                 await self._start_native_task_card_stream(client, stream, metadata)
-                await client.api_call("chat.appendStream", json={
-                    "channel": chat_id, "ts": stream.stream_ts,
-                    "chunks": self._native_task_card_chunks(stream.task_display_mode, title, tasks)})
+                await self._append_native_task_card(
+                    client, stream, chat_id, self._native_task_card_chunks(stream.task_display_mode, title, tasks))
                 return SendResult(success=True, message_id=stream.stream_ts)
             except Exception as exc:  # pragma: no cover - defensive logging
                 logger.error("[Slack] Native task-card progress error: %s", exc, exc_info=True)
@@ -2256,6 +2257,19 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if not stream.stream_ts:
             raise RuntimeError("Slack startStream returned no stream timestamp")
         stream.started_at = time.monotonic()
+        stream.sealed = False
+
+    async def _append_native_task_card(
+        self, client, stream: _NativeTaskCardStream, chat_id: str, chunks: list[dict[str, Any]],
+    ) -> None:
+        """chat.appendStream one frame's chunks. A reply that the stream is no longer streaming seals it."""
+        try:
+            await client.api_call(
+                "chat.appendStream", json={"channel": chat_id, "ts": stream.stream_ts, "chunks": chunks})
+        except Exception as exc:
+            if _slack_error_is(exc, "message_not_in_streaming_state") or _slack_error_is(exc, "message_not_found"):
+                stream.sealed = True
+            raise
 
     async def _edit_native_task_card(
         self, client, stream: _NativeTaskCardStream, chat_id: str, text: str,
@@ -2315,10 +2329,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 return
             stream.stopped = True
             try:
-                # An edit-mode card is only ever edited with chat.update, never stopped here.
-                if self._app and stream.stream_ts and not stream.edit_mode:
+                # A sealed card is not stopped again. Any other card is stopped on its ts, rotated or not.
+                if self._app and stream.stream_ts and not stream.sealed:
                     await self._get_client(stream.channel, team_id=stream.team_id).api_call(
                         "chat.stopStream", json={"channel": stream.channel, "ts": stream.stream_ts})
+                    stream.sealed = True
             except Exception as exc:  # pragma: no cover - defensive logging
                 logger.debug("[Slack] Native task-card stopStream failed: %s", exc)
 

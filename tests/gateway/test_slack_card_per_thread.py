@@ -138,3 +138,26 @@ async def test_stop_queued_behind_a_publish_does_not_seal_the_next_runs_card():
 
     assert result.success and result.message_id == "card-1"
     assert [method for method, _ in client.calls[before:]] == ["chat.update"]
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_is_retried_by_the_next_runs_stop():
+    # A chat.stopStream that fails leaves the card unsealed, so the next run's stop sends it again.
+    adapter, client = _adapter()
+    await adapter.send_native_task_card_progress("C1", RUNNING, metadata=META)
+    inner = client.api_call
+    failures = [1]
+
+    async def flaky(method, *, json=None, **kwargs):
+        if method == "chat.stopStream" and failures[0]:
+            failures[0] -= 1
+            raise RuntimeError("network")
+        return await inner(method, json=json, **kwargs)
+
+    client.api_call = flaky
+    await adapter.stop_native_task_card_progress("C1", metadata=META)
+    await adapter.send_native_task_card_progress("C1", READING, metadata=META)
+    await adapter.stop_native_task_card_progress("C1", metadata=META)
+
+    assert client.methods() == ["chat.startStream", "chat.appendStream", "chat.update", "chat.stopStream"]
+    assert client.calls[-1] == ("chat.stopStream", {"channel": "C1", "ts": "card-1"})

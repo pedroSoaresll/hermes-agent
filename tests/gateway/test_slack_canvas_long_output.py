@@ -110,6 +110,32 @@ async def test_task_card_rotation_edits_in_place_without_new_stream():
 
 
 @pytest.mark.asyncio
+async def test_rotated_task_card_is_stopped_on_its_ts_when_the_run_ends():
+    # Rotation edits the card in place but does not seal it: the run's stop must still stop that stream.
+    a, client = _adapter()
+    calls = []
+
+    async def api(method, **kw):
+        calls.append((method, kw.get("json", {})))
+        return {"ok": True, "ts": f"9.{len(calls)}"}
+
+    client.api_call = AsyncMock(side_effect=api)
+    a._channel_team = {}
+    tasks = [{"id": "a", "title": "Step", "status": "pending"}]
+    meta = {"thread_id": THREAD}
+    await a.send_native_task_card_progress(CHAT, tasks, reply_to=THREAD, metadata=meta)
+    stream = next(iter(a._native_task_card_streams.values()))
+    stream.started_at -= a._STREAM_ROTATE_SECONDS + 1
+    await a.send_native_task_card_progress(CHAT, tasks, reply_to=THREAD, metadata=meta)
+    await a.stop_native_task_card_progress(CHAT, reply_to=THREAD, metadata=meta)
+
+    assert [m for m, _ in calls] == [
+        "chat.startStream", "chat.appendStream", "chat.update", "chat.stopStream"]
+    assert calls[3][1]["ts"] == "9.1"
+    assert stream.sealed is True
+
+
+@pytest.mark.asyncio
 async def test_failed_turn_offers_retry_and_replays_the_message_once():
     from types import SimpleNamespace
 

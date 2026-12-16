@@ -4821,14 +4821,46 @@ class TestNativeTaskCardProgress:
             "C1", tasks, metadata={"thread_id": "thread-nf2", "slack_team_id": "T1"})
 
         assert result.success is False
-        starts = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.startStream"]
-        assert len(starts) == 2
-        appends = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.appendStream"]
-        assert len(appends) == 2
+        # The same ts is tried with chat.update before the replacement card is started.
+        assert [c.args[0] for c in team_client.api_call.await_args_list] == [
+            "chat.startStream", "chat.appendStream", "chat.update", "chat.startStream", "chat.appendStream",
+        ]
 
     @pytest.mark.asyncio
     async def test_expiry_reopen_keeps_the_stream_mode(self, adapter):
-        # A sealed stream is edited in place. Only a card Slack no longer has is replaced, and the
+        # A sealed stream is edited in place with chat.update: no second startStream, so the timeline
+        # card stays one card.
+        team_client = AsyncMock()
+
+        async def api_call(method, *, json):
+            if method == "chat.startStream":
+                return {"ts": f"stream-{json['thread_ts']}"}
+            if method == "chat.appendStream" and api_call.first_append:
+                api_call.first_append = False
+                raise _StreamExpiredError(
+                    "expired", {"ok": False, "error": "message_not_in_streaming_state"})
+            return {"ok": True}
+
+        api_call.first_append = True
+        team_client.api_call.side_effect = api_call
+        adapter._team_clients["T1"] = team_client
+        tasks = [{"id": "a", "title": "Searching the web", "status": "in_progress"}]
+
+        result = await adapter.send_native_task_card_progress(
+            "C1", tasks, metadata={"thread_id": "thread-ex", "slack_team_id": "T1"},
+            task_display_mode="timeline")
+
+        assert result.success and result.message_id == "stream-thread-ex"
+        starts = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.startStream"]
+        assert len(starts) == 1
+        assert starts[0].kwargs["json"]["task_display_mode"] == "timeline"
+        assert [c.args[0] for c in team_client.api_call.await_args_list] == [
+            "chat.startStream", "chat.appendStream", "chat.update",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_r6_replacement_card_keeps_the_timeline_mode(self, adapter):
+        # R6: a card Slack no longer has (chat.update says message_not_found) is dropped, and the
         # replacement starts in the mode the card started with, so a timeline card stays one card.
         team_client = AsyncMock()
 
@@ -4849,10 +4881,10 @@ class TestNativeTaskCardProgress:
         tasks = [{"id": "a", "title": "Searching the web", "status": "in_progress"}]
 
         result = await adapter.send_native_task_card_progress(
-            "C1", tasks, metadata={"thread_id": "thread-ex", "slack_team_id": "T1"},
+            "C1", tasks, metadata={"thread_id": "thread-r6", "slack_team_id": "T1"},
             task_display_mode="timeline")
 
-        assert result.success
+        assert result.success and result.message_id == "stream-thread-r6"
         starts = [c for c in team_client.api_call.await_args_list if c.args[0] == "chat.startStream"]
         assert len(starts) == 2
         assert all(c.kwargs["json"]["task_display_mode"] == "timeline" for c in starts)
