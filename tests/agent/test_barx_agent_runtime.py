@@ -570,3 +570,14 @@ def test_media_lines_report_files_that_were_not_attached(monkeypatch, tmp_path):
 def test_file_note_only_for_file_requests():
     assert rt._FILE_TEXT.search("upload the mockups here")
     assert not rt._FILE_TEXT.search("deploy the lunch change")
+
+
+def test_cache_owner_args_follow_the_hermes_account(monkeypatch):
+    monkeypatch.setattr(rt.pwd, "getpwnam", lambda name: object())
+    assert rt._cache_owner_args() == ["-o", "hermes", "-g", "hermes"]
+
+    def missing(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr(rt.pwd, "getpwnam", missing)
+    assert rt._cache_owner_args() == []

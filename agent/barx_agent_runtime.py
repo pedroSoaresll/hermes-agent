@@ -14,6 +14,7 @@ import contextvars
 import json
 import logging
 import os
+import pwd
 import re
 import signal
 import subprocess
@@ -282,6 +283,16 @@ def deliverable_files(text: str) -> tuple[str, list[str]]:
     return "\n".join(lines).strip(), files
 
 
+def _cache_owner_args() -> list[str]:
+    """`-o hermes -g hermes` only while that account exists. Agents run as root now (the hermes and barx-agent users
+    were removed 2026-12-08), and `install -o hermes` then fails, so no file ever reached the thread."""
+    try:
+        pwd.getpwnam("hermes")
+    except KeyError:
+        return []
+    return ["-o", "hermes", "-g", "hermes"]
+
+
 def _media_lines(key: str, files: list[str]) -> list[str]:
     """MEDIA: lines for the files copied to Hermes' cache, plus one plain line per file that was not,
     so the reply never claims a delivery that did not happen."""
@@ -290,7 +301,7 @@ def _media_lines(key: str, files: list[str]) -> list[str]:
     for name in files:
         src, dst = os.path.join(_OUTBOX, name), os.path.join(cache, name)
         try:
-            subprocess.run(["sudo", "-n", "install", "-o", "hermes", "-g", "hermes", "-m", "0644", src, dst],
+            subprocess.run(["sudo", "-n", "install", *_cache_owner_args(), "-m", "0644", src, dst],
                            check=True, capture_output=True, timeout=30)
             if not os.path.isfile(dst):
                 raise FileNotFoundError(dst)
