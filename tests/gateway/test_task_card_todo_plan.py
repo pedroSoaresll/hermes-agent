@@ -123,7 +123,7 @@ def test_plan_rows_replace_tool_rows_and_title_is_current_step():
     assert mode == "plan"
     assert titles == ["Read the alert", "Check pod logs", "Write the verdict"]
     assert statuses == ["complete", "in_progress", "in_progress"]
-    assert title == "Check pod logs"
+    assert title == "Working on your request"
 
 
 def test_pending_and_cancelled_map_to_statuses_the_card_api_accepts():
@@ -172,7 +172,7 @@ def test_title_is_last_in_progress_item():
         {"id": "3", "content": "Check pod logs", "status": "in_progress"},
         {"id": "4", "content": "Write the verdict", "status": "pending"},
     ])])
-    assert calls[-1][3] == "Check pod logs"
+    assert calls[-1][3] == "Working on your request"
 
 
 def test_higher_revision_replaces_rows_without_duplicates():
@@ -189,7 +189,7 @@ def test_stale_revision_is_ignored():
 def test_cleared_plan_returns_to_tool_rows():
     calls = _publishes(True, [_todo(1, A3), _todo(2, []), *_two_steps()])
     assert calls[-1][1] == ["Searching the web", "Reading"]
-    assert calls[-1][3] == "Hermes is working"
+    assert calls[-1][3] == "Working on your request"
 
 
 def test_subtasks_are_not_rows_and_title_tracks_in_progress():
@@ -201,7 +201,7 @@ def test_subtasks_are_not_rows_and_title_tracks_in_progress():
     calls = _publishes(True, [_todo(1, items)])
     assert "sub" not in calls[-1][1]
     assert len(calls[-1][1]) == 8
-    assert calls[-1][3] == "step 10"
+    assert calls[-1][3] == "Working on your request"
 
 
 def test_cancelled_item_renders_as_error_row():

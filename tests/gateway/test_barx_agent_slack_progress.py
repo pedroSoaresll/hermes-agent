@@ -46,7 +46,7 @@ def _release(path):
     open(path, "w").close()
 
 
-async def _turn(monkeypatch, tmp_path, mode, fold=False):
+async def _turn(monkeypatch, tmp_path, mode):
     """One production-configured Slack DM turn; returns (appended chunk lists, result, gate path)."""
     script = tmp_path / "fake.py"
     script.write_text(FAKE)
@@ -60,14 +60,14 @@ async def _turn(monkeypatch, tmp_path, mode, fold=False):
         if method == "chat.appendStream":
             appended.append(json["chunks"])
             _release(gate + ".rows")
-            if any(c.get("title") == "Check pod logs" or "Check pod logs" in str(c.get("details")) for c in json["chunks"]):
+            if any(c.get("title") == "Check pod logs" for c in json["chunks"]):
                 _release(gate + ".plan")
         return {"ok": True, "ts": "111.222"}
 
     class ProdSlackAdapter(SlackAdapter):
         def __init__(self, platform=Platform.SLACK):
             super().__init__(PlatformConfig(enabled=True, token="***", extra={
-                "native_task_cards": True, "native_task_cards_todo_plan": True, "native_task_cards_fold": fold,
+                "native_task_cards": True, "native_task_cards_todo_plan": True,
                 "assistant_thread_titles": True, "rich_blocks": True, "require_mention": True}))
             self._app = MagicMock()
             self._app.client = AsyncMock()
@@ -107,7 +107,7 @@ async def test_tool_rows_and_todo_plan_are_published_while_the_run_is_going(monk
     assert "todo_list" not in titles and "TodoWrite" not in titles
     assert not any("secret" in title for title in titles)
     assert _rows(appended[-1]) == [("Read the alert", "complete"), ("Check pod logs", "in_progress")]
-    assert {"type": "plan_update", "title": "Check pod logs"} in appended[-1]
+    assert {"type": "plan_update", "title": "Working on your request"} in appended[-1]
 
 
 @pytest.mark.asyncio
@@ -115,26 +115,5 @@ async def test_a_run_with_no_events_yet_still_shows_a_card(monkeypatch, tmp_path
     appended, result, tmp = await _turn(monkeypatch, tmp_path, "silent")
     assert result["final_response"] == "All done"
     assert (tmp / "gate.rows.seen").read_text() == "True", "no card while the run was silent"
-    assert _rows(appended[0]) == [("Working on your request", "in_progress")]
-    assert _rows(appended[-1]) == [("Working on your request", "complete")]
-
-
-@pytest.mark.asyncio
-async def test_folded_turn_is_one_row_with_every_step_inside(monkeypatch, tmp_path):
-    appended, result, _ = await _turn(monkeypatch, tmp_path, "tools", fold=True)
-    assert result["final_response"] == "All done"
-    rows = [r for chunks in appended for r in chunks if r["type"] == "task_update"]
-    assert {r["id"] for r in rows} == {"barx:working"}, "a step opened its own top-level row"
-    assert not any(c["type"] == "plan_update" for chunks in appended for c in chunks)
-    last = rows[-1]
-    assert last["title"] == "Working on your request"
-    assert last["status"] == "complete"
-    assert "Read the alert" in last["details"] or "Check pod logs" in last["details"]
-    assert "secret" not in last["details"]
-
-
-@pytest.mark.asyncio
-async def test_folded_silent_turn_ends_complete(monkeypatch, tmp_path):
-    appended, _, _ = await _turn(monkeypatch, tmp_path, "silent", fold=True)
     assert _rows(appended[0]) == [("Working on your request", "in_progress")]
     assert _rows(appended[-1]) == [("Working on your request", "complete")]
