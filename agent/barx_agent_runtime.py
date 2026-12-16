@@ -382,7 +382,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
     """Run one turn through barx-agent; returns the chat_completions result shape."""
     key, priority = conversation_key(agent)
     card = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
-    outbox = outbox_dir(key)  # once, before the run: the scan looks where the note pointed
+    outbox = outbox_dir(key)  # for the note; the scan re-resolves after the run (barx-agent makes the dir in it)
     argv = [*_command(), "run", "--key", key, "--priority", priority, *(["--new"] if new_session else [])]
     projector = _Projector(agent)
     started = time.monotonic()
@@ -456,7 +456,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
             if capped.is_set():
                 error = f"the run exceeded the {max_run:g}s run-time cap and was stopped; its commits and pushed work stay"
     text, files = deliverable_files(projector.final_text)
-    files = [*files, *(n for n in new_outbox_files(started_wall, directory=outbox) if n not in files)]
+    files = [*files, *(n for n in new_outbox_files(started_wall, directory=outbox_dir(key)) if n not in files)]
     final = "\n".join([text, *_media_lines(key, files)]).strip() if files else text
     if error and not final:
         final = f"The Barx agent run failed: {error}"

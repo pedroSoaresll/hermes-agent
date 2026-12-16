@@ -662,22 +662,26 @@ def test_turn_names_and_scans_the_outbox_of_its_key(fake, monkeypatch, tmp_path,
 
 
 def test_outbox_created_by_the_run_itself_is_the_one_scanned(fake, monkeypatch, tmp_path):
-    """An upgraded barx-agent makes the key's directory during its first run; the note sent before it named the
-    shared root, so that is where the model saved."""
+    """An upgraded barx-agent makes the key's directory during its first run. The note sent before it named the
+    shared root, but the scan after it looks only in the key's directory: the root holds other threads' files.
+    A file the model names (`FILE:`) still resolves in the root (see _media_lines)."""
     monkeypatch.setattr(rt, "_OUTBOX", str(tmp_path))
     monkeypatch.setattr(rt, "conversation_key", lambda agent: ("k", "interactive"))
-    (tmp_path / "mine.png").write_text("x")
+    (tmp_path / "other-thread.png").write_text("x")
     monkeypatch.setattr(rt.time, "time", lambda: 0.0)
+    own = tmp_path / hashlib.sha256(b"k").hexdigest()[:24]
     close = rt._Projector.close
 
     def close_after_mkdir(self):
-        (tmp_path / hashlib.sha256(b"k").hexdigest()[:24]).mkdir()
+        own.mkdir()
+        (own / "mine.png").write_text("x")
         close(self)
 
     monkeypatch.setattr(rt._Projector, "close", close_after_mkdir)
     result, _ = _run(fake, monkeypatch, FakeAgent(), text="upload the mockups")
     assert f"save it in {tmp_path}/ and put one line" in json.loads(fake.log.read_text())["stdin"]
-    assert "mine.png" in result["final_response"]
+    assert "other-thread.png" not in result["final_response"]
+    assert "mine.png" in result["final_response"] and "report.md" in result["final_response"]
 
 
 def _silent_run(fake, monkeypatch, *, max_silent_s=None):
