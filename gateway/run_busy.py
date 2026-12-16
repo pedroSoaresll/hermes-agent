@@ -1398,6 +1398,10 @@ class GatewayBusySessionMixin:
             return await _queue_fallback(t("gateway.steer.queued_starting"))
         if not running_agent or not hasattr(running_agent, "steer"):
             return await _queue_fallback(t("gateway.steer.queued_no_agent"))
+        from agent import barx_agent_runtime
+        if barx_agent_runtime.runtime_enabled():
+            # A running ``claude -p`` cannot take a steer (its input is closed), so it is a turn of its own.
+            return await _queue_fallback(t("gateway.queue.queued"))
         try:
             accepted = self._steer_running_agent(running_agent, self._steer_text_with_origin(steer_text, event))
         except Exception as exc:

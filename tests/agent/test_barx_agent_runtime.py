@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sys
 import textwrap
 import threading
@@ -597,6 +599,91 @@ def test_new_outbox_files_are_those_saved_this_turn(monkeypatch, tmp_path):
     assert rt.new_outbox_files(since) == []
 
 
+def test_outbox_dir_is_per_key_once_barx_agent_creates_it(monkeypatch, tmp_path):
+    import time
+    monkeypatch.setattr(rt, "_OUTBOX", str(tmp_path))
+    assert rt.outbox_dir("slack:C1:1.0") == str(tmp_path)
+    own = tmp_path / "0fd53ffac2e29b2d0a1f7c91"  # barx-agent's key_hash("slack:C1:1.0")
+    own.mkdir()
+    assert rt.outbox_dir("slack:C1:1.0") == str(own)
+    since = time.time()
+    (tmp_path / "other-thread.png").write_text("x")
+    (own / "mine.png").write_text("x")
+    assert rt.new_outbox_files(since, directory=rt.outbox_dir("slack:C1:1.0")) == ["mine.png"]
+
+
+@pytest.mark.parametrize("per_key", [True, False])
+def test_named_files_resolve_in_the_key_outbox_then_the_shared_one(monkeypatch, tmp_path, per_key):
+    shared, cache = tmp_path / "outbox", tmp_path / "cache"
+    shared.mkdir()
+    cache.mkdir()
+    monkeypatch.setattr(rt, "_OUTBOX", str(shared))
+    own = shared / hashlib.sha256(b"k").hexdigest()[:24]
+    if per_key:
+        own.mkdir()
+        (own / "both.png").write_text("own")
+    (shared / "both.png").write_text("shared")
+    (shared / "old.png").write_text("shared")
+    sources = []
+
+    def fake_run(cmd, **kwargs):
+        src, dst = cmd[-2], cmd[-1]
+        sources.append(src)
+        with open(src) as f, open(cache / os.path.basename(dst), "w") as out:
+            out.write(f.read())
+
+    monkeypatch.setattr(rt.subprocess, "run", fake_run)
+    real_isfile = os.path.isfile
+    monkeypatch.setattr(rt.os.path, "isfile", lambda p: real_isfile(
+        str(cache / os.path.basename(p)) if p.startswith("/var/lib/hermes/") else p))
+    out = rt._media_lines("k", ["both.png", "old.png", "missing.png"])
+    first = own if per_key else shared
+    assert sources[:2] == [str(first / "both.png"), str(shared / "old.png")]
+    assert f"Save each file in {own if per_key else shared}/ and send" in out[-1]
+
+
+@pytest.mark.parametrize("per_key", [True, False])
+def test_turn_names_and_scans_the_outbox_of_its_key(fake, monkeypatch, tmp_path, per_key):
+    shared = tmp_path / "outbox"
+    shared.mkdir()
+    monkeypatch.setattr(rt, "_OUTBOX", str(shared))
+    monkeypatch.setattr(rt, "conversation_key", lambda agent: ("k", "interactive"))
+    own = shared / hashlib.sha256(b"k").hexdigest()[:24]
+    if per_key:
+        own.mkdir()
+        (own / "mine.png").write_text("x")
+    (shared / "other-thread.png").write_text("x")
+    monkeypatch.setattr(rt.time, "time", lambda: 0.0)  # both files count as saved during the turn
+    result, _ = _run(fake, monkeypatch, FakeAgent(), text="upload the mockups")
+    note = json.loads(fake.log.read_text())["stdin"]
+    assert f"save it in {own if per_key else shared}/ and put one line" in note
+    assert ("mine.png" in result["final_response"]) is per_key
+    assert ("other-thread.png" in result["final_response"]) is not per_key
+
+
+def test_outbox_created_by_the_run_itself_is_the_one_scanned(fake, monkeypatch, tmp_path):
+    """An upgraded barx-agent makes the key's directory during its first run. The note sent before it named the
+    shared root, but the scan after it looks only in the key's directory: the root holds other threads' files.
+    A file the model names (`FILE:`) still resolves in the root (see _media_lines)."""
+    monkeypatch.setattr(rt, "_OUTBOX", str(tmp_path))
+    monkeypatch.setattr(rt, "conversation_key", lambda agent: ("k", "interactive"))
+    (tmp_path / "other-thread.png").write_text("x")
+    monkeypatch.setattr(rt.time, "time", lambda: 0.0)
+    own = tmp_path / hashlib.sha256(b"k").hexdigest()[:24]
+    close = rt._Projector.close
+
+    def close_after_mkdir(self):
+        own.mkdir()
+        (own / "mine.png").write_text("x")
+        close(self)
+
+    monkeypatch.setattr(rt._Projector, "close", close_after_mkdir)
+    result, _ = _run(fake, monkeypatch, FakeAgent(), text="upload the mockups")
+    assert f"save it in {tmp_path}/ and put one line" in json.loads(fake.log.read_text())["stdin"]
+    assert "other-thread.png" not in result["final_response"]
+    assert "mine.png" in result["final_response"] and "report.md" in result["final_response"]
+
+
 def _silent_run(fake, monkeypatch, *, max_silent_s=None):
     """A live child that emits nothing until released; returns the activity stamps seen meanwhile."""
     agent = FakeAgent()
@@ -639,7 +726,7 @@ def test_a_run_waiting_for_a_slot_says_so_on_the_card(fake, monkeypatch):
     finally:
         release.cancel()
     notes = [a[0][1] for a in agent.progress if a[0] and a[0][0] == "_thinking"]
-    assert notes and all(n.startswith("Waiting for a free agent slot") for n in notes)
+    assert notes and all(n.startswith("Waiting for the previous run or a free agent slot") for n in notes)
 
 
 def test_a_run_that_has_started_never_claims_to_wait(fake, monkeypatch):

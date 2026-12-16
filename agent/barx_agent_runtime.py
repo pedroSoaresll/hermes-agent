@@ -11,6 +11,7 @@ resumed on every later message. No fallback: a failed run is reported, never ret
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -38,7 +39,7 @@ _CODE_CHANNEL_NOTE = (
     "\n\n[This message comes from the Slack code channel opened for this work; your reply is posted there.]"
 )
 _FILE_NOTE = (
-    "\n\n[To send a file to this Slack thread, save it in /var/lib/barx-agent/outbox/ and put one line "
+    "\n\n[To send a file to this Slack thread, save it in {outbox}/ and put one line "
     "\"FILE: <name>\" per file in your final reply (name only, no path). A file saved there during the turn is also sent; copying "
     "files elsewhere does nothing. The reply then ends with a line that says whether each file was attached: "
     "never say a file was shared unless it says so.]"
@@ -55,7 +56,7 @@ _ACK_TITLE = "Working on your request"
 # key's live run, as a stall and kill it (2026-12-16: 20 of 51 Slack turns interrupted, most at 600s).
 _HEARTBEAT_S = 30.0
 _MAX_SILENT_S = 7200.0
-# A run that has sent nothing yet is waiting for a host slot behind other runs; say so, so the thread is not silent.
+# A run that has sent nothing yet is queued behind this key's live run or for a host slot; say so.
 _QUEUE_NOTE_AFTER_S = 45.0
 _QUEUE_NOTE_EVERY_S = 120.0
 
@@ -303,12 +304,19 @@ def deliverable_files(text: str) -> tuple[str, list[str]]:
     return "\n".join(lines).strip(), files
 
 
-def new_outbox_files(since: float, limit: int = 8) -> list[str]:
+def outbox_dir(key: str) -> str:
+    """The key's own outbox once barx-agent has made it, else the shared one. The shared one holds every
+    thread's files, so a scan of it attaches other threads' work. The name is barx-agent's ``key_hash``."""
+    own = os.path.join(_OUTBOX, hashlib.sha256(key.encode()).hexdigest()[:24])
+    return own if os.path.isdir(own) else _OUTBOX
+
+
+def new_outbox_files(since: float, limit: int = 8, *, directory: str | None = None) -> list[str]:
     """Files the agent saved in its outbox during this turn. The outbox is the delivery folder, so a file put
     there is sent even when the model forgets the `FILE:` line (a Haiku turn ended with the mockups staged and
     nothing said, 2026-12-15). Newest last, capped so a scratch dump cannot flood the thread."""
     try:
-        with os.scandir(_OUTBOX) as it:
+        with os.scandir(directory or _OUTBOX) as it:
             found = sorted((e.stat().st_mtime, e.name) for e in it
                            if e.is_file(follow_symlinks=False) and e.stat().st_mtime >= since - 1)
     except OSError:
@@ -331,8 +339,11 @@ def _media_lines(key: str, files: list[str]) -> list[str]:
     so the reply never claims a delivery that did not happen."""
     out, failed = [], []
     cache = "/var/lib/hermes/cache/documents"
+    outbox = outbox_dir(key)
     for name in files:
-        src, dst = os.path.join(_OUTBOX, name), os.path.join(cache, name)
+        src, dst = os.path.join(outbox, name), os.path.join(cache, name)
+        if outbox != _OUTBOX and not os.path.isfile(src):
+            src = os.path.join(_OUTBOX, name)
         try:
             subprocess.run(["sudo", "-n", "install", *_cache_owner_args(), "-m", "0644", src, dst],
                            check=True, capture_output=True, timeout=30)
@@ -344,7 +355,7 @@ def _media_lines(key: str, files: list[str]) -> list[str]:
             failed.append(name)
     if failed:
         out.append(f"Not attached (not found in the outbox or the copy failed): {', '.join(failed)}. "
-                   "Save each file in /var/lib/barx-agent/outbox/ and send it again.")
+                   f"Save each file in {outbox}/ and send it again.")
     elif out:
         out.append(f"Attached: {', '.join(os.path.basename(m[6:]) for m in out)}.")
     return out
@@ -371,6 +382,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
     """Run one turn through barx-agent; returns the chat_completions result shape."""
     key, priority = conversation_key(agent)
     card = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    outbox = outbox_dir(key)  # for the note; the scan re-resolves after the run (barx-agent makes the dir in it)
     argv = [*_command(), "run", "--key", key, "--priority", priority, *(["--new"] if new_session else [])]
     projector = _Projector(agent)
     started = time.monotonic()
@@ -409,7 +421,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
                     queue_note = now
                     waited = int((now - started) // 60) or 1
                     _call_guarded(getattr(agent, "tool_progress_callback", None), "_thinking",
-                                  f"Waiting for a free agent slot, {waited} min so far")
+                                  f"Waiting for the previous run or a free agent slot, {waited} min so far")
                 if now - beat >= _HEARTBEAT_S and child.poll() is None and now - projector.last_event < max_silent:
                     beat = now
                     with suppress(Exception):
@@ -424,7 +436,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
             if not card and key == _code_channel_origin(agent) and not _MCP_TEXT.search(text):
                 note = _CODE_CHANNEL_NOTE
             if _FILE_TEXT.search(text):
-                note += _FILE_NOTE
+                note += _FILE_NOTE.format(outbox=outbox)
             child.stdin.write(text + note)
             child.stdin.close()
             for line in child.stdout:
@@ -444,7 +456,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
             if capped.is_set():
                 error = f"the run exceeded the {max_run:g}s run-time cap and was stopped; its commits and pushed work stay"
     text, files = deliverable_files(projector.final_text)
-    files = [*files, *(n for n in new_outbox_files(started_wall) if n not in files)]
+    files = [*files, *(n for n in new_outbox_files(started_wall, directory=outbox_dir(key)) if n not in files)]
     final = "\n".join([text, *_media_lines(key, files)]).strip() if files else text
     if error and not final:
         final = f"The Barx agent run failed: {error}"
