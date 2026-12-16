@@ -2110,17 +2110,6 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 return self._truthy_config(value)
         return False
 
-    def native_task_cards_fold_enabled(self) -> bool:
-        """Whether one turn is one task row whose ``details`` carry every step (default on).
-
-        Slack's ``task_update`` chunk has no sub-tasks or children, so folding is the only way to keep
-        a turn's progress inside its first item; set ``native_task_cards_fold: false`` for one row per step."""
-        if not self.native_task_cards_enabled():
-            return False
-        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
-        value = extra.get("native_task_cards_fold", extra.get("nativeTaskCardsFold"))
-        return True if value is None else self._truthy_config(value)
-
     def native_task_cards_todo_plan_enabled(self) -> bool:
         """Return whether the task card renders the agent's todo plan (needs native task cards)."""
         if not self.native_task_cards_enabled():
