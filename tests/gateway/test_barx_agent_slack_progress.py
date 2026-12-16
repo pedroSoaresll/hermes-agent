@@ -107,7 +107,7 @@ async def test_tool_rows_and_todo_plan_are_published_while_the_run_is_going(monk
     assert "todo_list" not in titles and "TodoWrite" not in titles
     assert not any("secret" in title for title in titles)
     assert _rows(appended[-1]) == [("Read the alert", "complete"), ("Check pod logs", "in_progress")]
-    assert {"type": "plan_update", "title": "Check pod logs"} in appended[-1]
+    assert {"type": "plan_update", "title": "Working on your request"} in appended[-1]
 
 
 @pytest.mark.asyncio

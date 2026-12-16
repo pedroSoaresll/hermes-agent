@@ -78,6 +78,8 @@ def _in_flood_window(st) -> bool:
 _OWED_SEND_ATTEMPTS = 5
 # How long a Slack card with a single step waits for a second one before it is posted anyway.
 _SINGLE_STEP_HOLD_S = 4.0
+# The plan block's title for the whole turn; steps live inside it (never the current step).
+_PLAN_TITLE = "Working on your request"
 
 
 def _owed_send_failed(st) -> bool:
@@ -769,7 +771,7 @@ class GatewayTurnProgressMixin:
                     return False
                 self.anonymous_seq += 1
                 task = self._upsert(f"thinking_{self.anonymous_seq}", "Thinking")
-                task["details"] = self._compact(raw["text"], 280)
+                task["details"] = self._compact(raw["text"], 120)
                 task["status"] = "complete"
                 return True
             if event_type not in {"tool.started", "tool.completed"}:
@@ -875,7 +877,7 @@ class GatewayTurnProgressMixin:
             send_kwargs = dict(
                 chat_id=ctx.source.chat_id,
                 tasks=st.visible_tasks(),
-                title=st.plan_title or t("gateway.progress.task_card_title"),
+                title=_PLAN_TITLE,
                 reply_to=ctx._progress_reply_to,
                 metadata=ctx._progress_metadata,
                 fallback_text=st.fallback_text(),
@@ -885,12 +887,10 @@ class GatewayTurnProgressMixin:
             if _accepts_kwarg(
                 st.adapter.send_native_task_card_progress, "task_display_mode"
             ):
-                send_kwargs["task_display_mode"] = (
-                    "plan"
-                    if getattr(st, "expect_more", False)
-                    or len(getattr(st, "task_order", []) or []) >= 2
-                    else "timeline"
-                )
+                # Slack agent-design guidance: multi-step work is one collapsible plan block with short
+                # steps inside. Always a plan, so the turn's first step never opens a stand-alone
+                # timeline card that later steps cannot join (a stream's mode is fixed at its start).
+                send_kwargs["task_display_mode"] = "plan"
             # Record the state as attempted BEFORE the await. A cancel that lands while the send is
             # in flight must not re-send this same state (the cancel branch publishes only what is still
             # unpublished). A failed attempt is handled by the fallback below, not by this snapshot.
@@ -1070,6 +1070,7 @@ class GatewayTurnProgressMixin:
                     # immediately, so a disconnected or relay destination keeps its fallback timing.
                     if (
                         st.published_snapshot is None
+                        and False  # plan block from the first step: nothing to hold for
                         and self._hold_single_step_card(st, adapter)
                         and len(st.task_order) < 2
                     ):
