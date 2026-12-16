@@ -87,3 +87,39 @@ def test_origin_is_lossless_data_not_new_prompt_lines_or_a_guessed_target():
     assert rendered.endswith("\n\nrequest")
     assert runner._steer_text_with_origin("", event) == ""
     assert runner._steer_text_with_origin("  ", event) == "  "
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime", [True, False])
+async def test_steer_under_barx_agent_is_queued_as_the_next_turn(runtime, tmp_path, monkeypatch):
+    """A running ``claude -p`` cannot take a steer, so /steer queues a turn and says so."""
+    from agent import barx_agent_runtime
+
+    monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+    monkeypatch.setattr(barx_agent_runtime, "runtime_enabled", lambda: runtime)
+    runner = GatewayRunner(config=GatewayConfig())
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="c1", user_id="u1", chat_type="dm")
+    event = MessageEvent(text="/steer also check auth.log", source=source, message_id="m1")
+    queued, steered = [], []
+
+    async def queue_turn(key, command, turn, adapter, ack=None):
+        queued.append((turn.text, ack))
+        return False
+
+    class Receiver:
+        def steer(self, text):
+            steered.append(text)
+            return True
+
+    runner._session_state("key").turn.agent = Receiver()
+    runner._delivery_adapter_for = lambda _source: object()
+    runner._queue_command_turn = queue_turn
+    reply = await runner._busy_steer_command(event, "key", source)
+
+    if runtime:
+        assert steered == []
+        assert queued == [("also check auth.log", reply)]
+        assert reply == "Queued for the next turn."
+    else:
+        assert len(steered) == 1 and queued == []
+        assert "after the next tool call" in reply
