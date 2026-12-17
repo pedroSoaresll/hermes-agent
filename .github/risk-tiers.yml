@@ -1,0 +1,175 @@
+# Merge risk tiers for pedroSoaresll/hermes-agent. Data only.
+#
+# Comments go on their own line. A '#' outside quotes (a trailing comment, or one glued to a value), an unclosed
+# quote or text after a closing quote refuses the whole file (rounds 6 and 7): classify.py exits 2 rather than
+# read the comment as part of a glob. In allow_paths and allow_except a quoted '#' is refused too (round 7).
+#
+# Read by .github/risk-tier/classify.py, a fork-specific copy (not the barx-workspace canonical one).
+# The spine's merge gate (barx-harness merge_gate.py, _classify) runs that classifier and this file
+# from origin/main. This file on main is therefore the policy that judges every fork PR.
+#
+# Tiers. A class below that matches at any size makes the PR L4. With no class matched, more than
+# size_budget changed lines, or more than size_budget_bytes changed bytes, is T2, and so is any added
+# line longer than 4096 bytes (a fixed rule in the classifier). Otherwise T1. Size counts the added
+# and deleted lines and bytes of every changed file. There is no `generated` list, so lock files
+# count toward size.
+#
+# Holds. A review class matches by path (case-insensitively) or by a content rule. With holds_merge
+# true (the default) a match sets merge_permitted to false. The tier is still reported as above.
+# So does an added line longer than 4096 bytes. A hold is not lifted by the size:exempt label: a
+# human merges that PR. Any symlink, any submodule pointer (gitlink), and any path under a symlink or
+# submodule parent directory in the head tree also holds.
+#
+# Default-deny (owner ruling, 2026-12-09). A PR merges without a person only when EVERY changed path
+# matches allow_paths and none matches allow_except, and nothing else holds. Every other path is held.
+version: 1
+repo: hermes-agent
+size_budget: 800
+size_budget_bytes: 131072
+
+# Allowlist. Keep it short: a path merges without a person only if it matches allow_paths and no
+# allow_except glob. An empty or missing allow_paths holds every PR. Round 4 (owner ruling 2026-12-09):
+# Markdown under docs/, README files at any depth, and test modules. Nothing else: docs/ admits
+# Markdown only, not scripts or images. Exclusions: .github/ (workflows and actions run in CI),
+# skills/ and optional-skills/ (loaded as agent instructions), the agent-instruction files AGENTS.md,
+# SOUL.md, CLAUDE.md, .hermes.md, .cursorrules, HERMES.md, AGENTS.override.md and *.override.md at any
+# depth, and any credential or secret name, whether it is a file or a directory on the path (a
+# credential-code hit must not ride the allowlist). Matching is case-insensitive.
+# Round 5 (review of 9f22243): any path with a component that begins with a dot is held, as a file or a
+# directory at any depth, for every allow_paths entry. .claude/ and .hermes/ hold agent commands and agents
+# that the agent tooling loads, so a README there is not documentation. The rule is global because
+# allow_except applies to every allow_paths entry; a README-only exclusion cannot be written in this config.
+# Round 5 ruling (recorded in the PR body): tests/e2e/** and any live directory under tests/ are held,
+# because an e2e test runs with live provider keys on v* tags. Unit-test modules elsewhere under tests/
+# stay admitted.
+allow_paths:
+  - "docs/**/*.md"
+  - "**/README*.md"
+  - "tests/**/test_*.py"
+allow_except:
+  - "**/.github/**"
+  - "**/skills/**"
+  - "**/optional-skills/**"
+  - "**/AGENTS.md"
+  - "**/SOUL.md"
+  - "**/CLAUDE.md"
+  - "**/.hermes.md"
+  - "**/.cursorrules"
+  - "**/HERMES.md"
+  - "**/AGENTS.override.md"
+  - "**/*.override.md"
+  - "**/.*"
+  - "**/.*/**"
+  - "tests/e2e/**"
+  - "tests/**/live/**"
+  - "**/*credential*"
+  - "**/*secret*"
+  - "**/*credential*/**"
+  - "**/*secret*/**"
+
+# L4 classes. None sets merge_permitted, so an agent never merges a PR that touches one.
+#
+# governance: the merge gate itself. A PR that edits this file or the classifier would be judged by the
+# policy it is about to replace, so it is L4 by its own rule. Without this class, a small PR could weaken
+# the gate and still come out T1.
+#
+# secrets: credential files, .env files and key material. Path globs match in any case. `.env.*` also
+# matches `.env.example`, a template. That is L4 on purpose: a change there is rare and worth a human
+# look. `*credential*` and `*secret*` match data files only (the extensions listed); a code module
+# such as credentials.py is a review class below, not L4.
+classes:
+  governance:
+    description: "the merge gate itself: this file, the classifier and CODEOWNERS; a PR that edits them is never agent-merged"
+    paths:
+      - ".github/risk-tiers.yml"
+      - ".github/risk-tier/**"
+      - ".github/CODEOWNERS"
+  secrets:
+    description: "credential files, .env files and key files; a change to one is never agent-merged"
+    content:
+      - private-key
+    paths:
+      - ".env"
+      - ".env.*"
+      - "**/.env"
+      - "**/.env.*"
+      - "**/*.env"
+      - ".envrc"
+      - "**/.envrc"
+      - ".npmrc"
+      - "**/.npmrc"
+      - "**/.pypirc"
+      - "**/.netrc"
+      - "**/credentials"
+      - "**/*credential*.json"
+      - "**/*credential*.yaml"
+      - "**/*credential*.yml"
+      - "**/*credential*.toml"
+      - "**/*credential*.ini"
+      - "**/*credential*.cfg"
+      - "**/*credential*.conf"
+      - "**/*credential*.txt"
+      - "**/*credential*.xml"
+      - "**/*credential*.csv"
+      - "**/*secret*.json"
+      - "**/*secret*.yaml"
+      - "**/*secret*.yml"
+      - "**/*secret*.toml"
+      - "**/*secret*.ini"
+      - "**/*secret*.cfg"
+      - "**/*secret*.conf"
+      - "**/*secret*.txt"
+      - "**/*secret*.xml"
+      - "**/*secret*.csv"
+      - "**/*.pem"
+      - "**/*.key"
+      - "**/*.p12"
+      - "**/*.pfx"
+      - "**/*.jks"
+      - "**/*.keystore"
+      - "**/*.kdbx"
+      - "**/id_rsa*"
+      - "**/id_dsa*"
+      - "**/id_ecdsa*"
+      - "**/id_ed25519*"
+      - "**/.git-credentials"
+      - "**/kubeconfig"
+      - "**/kubeconfig.*"
+      - "**/.kube/config"
+      - "**/.docker/config.json"
+      - "**/.htpasswd"
+      - "**/service-account.json"
+      - "**/terraform.tfstate*"
+      - "**/*.tfvars"
+      - "**/*.tfvars.json"
+      - "**/.pgpass"
+      - "**/secrets/**"
+
+# Review classes. Each entry lists its changed paths in the verdict's `review` key. holds_merge (the
+# default) also sets merge_permitted to false when a path or content rule matches; see the header.
+review:
+  workflows:
+    description: "GitHub Actions workflows and composite actions; they run with repository tokens in CI"
+    holds_merge: true
+    paths:
+      - ".github/workflows/**"
+      - ".github/actions/**"
+  dependency-locks:
+    description: "dependency lock and requirement files; one edit changes the code every install runs"
+    holds_merge: true
+    paths:
+      - "**/*.lock"
+      - "**/pnpm-lock.yaml"
+      - "**/package-lock.json"
+      - "**/go.sum"
+      - "**/requirements*.txt"
+  credential-code:
+    description: "modules that read or write credentials; this is code, not a credential file, so it does not hold the merge"
+    holds_merge: false
+    paths:
+      - "**/*credential*.py"
+  token-strings:
+    description: "a token-shaped string (AWS key id, GitHub or Slack token) on an added or removed line; it holds the merge"
+    holds_merge: true
+    content:
+      - token-shape
