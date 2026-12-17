@@ -651,6 +651,69 @@ def test_no_bound_worker_is_probed_not_reported_empty(board, tmp_path):
         _cleanup(leader)
 
 
+@pytest.mark.live_system_guard_bypass  # member reparented out of the test subtree once its leader dies
+def test_dead_spawn_wrapper_with_a_live_member_is_not_reported_empty(board, tmp_path):
+    """The spawn wrapper dies while its group keeps a live member, and no worker_bound exists. The group
+    is occupied, so the stop must not report it empty (that would release the run's worker_pid beside a
+    live member), and it must signal nothing."""
+    conn = board
+    leader, member_pid = _spawn_group_with_member(tmp_path)
+    member_fp = kbd._process_fingerprint(member_pid)
+    assert member_fp is not None, "fingerprint must be readable for a live member"
+    try:
+        tid = kb.create_task(conn, title="dead wrapper", assignee="coder")
+        kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        run_id = kb._current_run_id(conn, tid)
+        kbd._set_worker_pid(conn, tid, leader.pid)  # spawn pid recorded while the wrapper is alive
+        os.kill(leader.pid, 9)  # the wrapper pid only: its group member is left running
+        leader.wait(timeout=10)
+        assert kbd._group_has_members(leader.pid) is True, "setup: the group keeps a live member"
+
+        sent = []
+        report = kbd.stop_run_process_group(
+            conn, tid, run_id, reason="timeout", group_signal_fn=lambda g, s: sent.append((g, s))
+        )
+        assert sent == [], "a dead wrapper's group is probed, never signalled"
+        assert report["group_empty"] is False
+        assert report["pids"] == [leader.pid]
+        assert report["survivors"] == [leader.pid]
+        assert report["refused"] == "no_bound_worker_survivor"
+        assert kbd._pid_alive(member_pid) is True
+    finally:
+        _cleanup_pid(member_pid, member_fp)
+
+
+def test_dead_spawn_wrapper_with_an_empty_group_stays_empty(board):
+    """A dead spawn wrapper whose group is empty keeps the existing result: group_empty stays True and
+    nothing is signalled."""
+    conn = board
+    leader = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        tid = kb.create_task(conn, title="dead wrapper, empty group", assignee="coder")
+        kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        run_id = kb._current_run_id(conn, tid)
+        kbd._set_worker_pid(conn, tid, leader.pid)  # spawn pid recorded while the wrapper is alive
+        os.kill(leader.pid, 9)  # the wrapper leads a group with no other member
+        leader.wait(timeout=10)
+        assert kbd._group_has_members(leader.pid) is False, "setup: the group is empty"
+
+        sent = []
+        report = kbd.stop_run_process_group(
+            conn, tid, run_id, reason="timeout", group_signal_fn=lambda g, s: sent.append((g, s))
+        )
+        assert sent == []
+        assert report["group_empty"] is True
+        assert report["survivors"] == []
+    finally:
+        _cleanup(leader)
+
+
 def test_a_failing_group_stop_does_not_abort_the_timeout_sweep(board, monkeypatch):
     """Review F5: one task's group stop raising must not stop the sweep for the other timed-out tasks.
     The failing task keeps its pid for the next sweep; the other task still times out."""
