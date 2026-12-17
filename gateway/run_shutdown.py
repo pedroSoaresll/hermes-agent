@@ -1037,6 +1037,14 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         kw["metadata"] = _interim_metadata(kw.get("metadata"))
         try:
             result = await adapter.send(chat_id, msg, **kw)
+        except asyncio.CancelledError:
+            # A send cancelled from below (the adapter closing its connection at the same instant as the stop) is
+            # not a cancellation of this task: the notice is best-effort and must not abort the stop (OPS-80).
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+            logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, "send cancelled")
+            return False
         except Exception as e:
             logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, e)
             return False

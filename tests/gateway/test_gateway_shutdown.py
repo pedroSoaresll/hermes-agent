@@ -509,6 +509,30 @@ def test_stop_that_does_not_complete_is_still_ended_by_the_watchdog(tmp_path, en
         assert "RuntimeError: settle failed" in proc.stderr, output
 
 
+@pytest.mark.asyncio
+async def test_a_notice_cancelled_from_below_does_not_abort_the_stop():
+    """OPS-80: the Slack adapter closing its connection cancels an in-flight notice send. That CancelledError is not
+    a cancellation of the stop, so the notice is dropped and the stop goes on. A cancellation of the task that sends
+    the notice still propagates."""
+    from gateway.run_shutdown import GatewayShutdownMixin
+
+    class ClosedUnderneath:
+        async def send(self, *args, **kwargs):
+            raise asyncio.CancelledError()
+
+    class Blocking:
+        async def send(self, *args, **kwargs):
+            await asyncio.Event().wait()
+
+    fmt = "Failed to send shutdown notification to %s:%s: %s"
+    assert await GatewayShutdownMixin._send_notice_logged(ClosedUnderneath(), "chat", "bye", "slack", fmt) is False
+    task = asyncio.create_task(GatewayShutdownMixin._send_notice_logged(Blocking(), "chat", "bye", "slack", fmt))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
 def test_stop_that_completes_disarms_the_watchdog(tmp_path):
     """The exit after a completed stop keeps its own exit code: the watchdog stands down."""
     proc = _run_stop_child(tmp_path, "completes")
