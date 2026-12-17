@@ -87,6 +87,7 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
     that profile's home: every per-session read and write runs in the session's own profile scope (as the heartbeat
     restore does), never the launch scope, where ``GoalManager(sid)`` sees no goal at all."""
     from agent.estop import check_paused, is_engaged
+    from gateway.profile_routing import ProfileRouteRejected
     from hermes_constants import get_hermes_home
 
     now = time.time() if now is None else now
@@ -96,6 +97,8 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
     kicked = runner.__dict__.setdefault("_goal_rekicked", {})
     futile = runner.__dict__.setdefault("_goal_rekick_futile", {})  # sid -> (kicks, turns_used at last kick)
     refused = runner.__dict__.setdefault("_goal_rekick_refused", {})  # sid -> retryable refusals since last admit
+    # sids on a profile this gateway does not serve: warned once, then skipped for the rest of the boot
+    retired_sids = runner.__dict__.setdefault("_goal_rekick_retired", set())
 
     def busy(entry, source):
         spacing = max(STALE_AFTER_SECONDS, rekick_backoff(futile.get(entry.session_id, (0, None))[0]))
@@ -143,11 +146,18 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
             # One scope entry per profile, not per session (an entry hydrates the profile's secret scope).
             by_scope: dict = {}
             for entry in store.list_sessions():
-                if entry.origin is None or not entry.session_id or getattr(entry, "suspended", False):
+                if (entry.origin is None or not entry.session_id or getattr(entry, "suspended", False)
+                        or entry.session_id in retired_sids):
                     continue
                 try:
                     source = runner._restored_source(entry)
                     by_scope.setdefault(runner._profile_scope_key_for_source(source), []).append((entry, source))
+                except ProfileRouteRejected as exc:
+                    # Bound to a profile this gateway does not serve (a retired home): no scan can drive it, and the
+                    # same refusal repeats every tick. Its goal stays as it is; warn once, then skip it this boot.
+                    retired_sids.add(entry.session_id)
+                    logger.warning("goal re-kick: skipping session %s: profile %s is not served by this gateway",
+                                   entry.session_id, exc.profile or exc)
                 except Exception:
                     logger.warning("goal re-kick: resolving the profile of session %s failed; retrying on the "
                                    "next scan", entry.session_id, exc_info=True)
