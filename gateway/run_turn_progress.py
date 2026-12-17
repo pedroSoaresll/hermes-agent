@@ -769,9 +769,14 @@ class GatewayTurnProgressMixin:
             if event_type == "thinking":
                 if self.plan_mode or not raw.get("text"):
                     return False
+                details = self._compact(raw["text"], 120)
+                # The same scratch text arrives once per round of a restarted or resumed run; Slack
+                # joins adjacent thinking rows, so repeats read as one sentence said five times.
+                if any(t.get("details") == details for t in self.tasks.values() if t["title"] == "Thinking"):
+                    return False
                 self.anonymous_seq += 1
                 task = self._upsert(f"thinking_{self.anonymous_seq}", "Thinking")
-                task["details"] = self._compact(raw["text"], 120)
+                task["details"] = details
                 task["status"] = "complete"
                 return True
             if event_type not in {"tool.started", "tool.completed"}:

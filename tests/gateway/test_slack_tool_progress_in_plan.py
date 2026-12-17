@@ -271,3 +271,15 @@ def test_thinking_and_result_rows_carry_details_and_output():
     row = st.tasks["g"]
     assert row["status"] == "complete" and row["output"] == "3 results found"
     assert st.snapshot() != (st.plan_title,)
+
+
+def test_repeated_thinking_text_is_one_row():
+    runner = _Runner(_Ctx(slack_cards=True))
+    st = runner._TaskCardState(_FailingCardAdapter())
+    text = "**Status: neither PR is merged. Both fixes are unfinished after a session restart, and the release is blocked on your answers.**"
+    assert st.apply_event({"type": "thinking", "text": text})
+    for _ in range(4):
+        assert not st.apply_event({"type": "thinking", "text": text})
+    assert [t["title"] for t in st.visible_tasks()] == ["Thinking"]
+    assert st.apply_event({"type": "thinking", "text": "Now checking the backend gate."})
+    assert len(st.visible_tasks()) == 2
