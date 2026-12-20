@@ -64,6 +64,24 @@ def test_flush_writes_message_event_to_file(tmp_path, monkeypatch):
     assert payload["data"]["session_id"] == "20260728_120000_abc"
 
 
+def test_serialised_event_stores_the_user_id_and_never_a_method_repr():
+    """OPS-77: MessageEvent.sender_id is a method, so the old writer stored its repr as the sender."""
+    from gateway.shutdown_flush import _serialise_value
+
+    class Event:
+        text = "hi"
+        user_id = "456"
+        platform = "slack"
+
+        def sender_id(self):
+            return "456"
+
+    stored = _serialise_value(Event())
+    assert stored["user_id"] == "456"
+    assert "sender_id" not in stored
+    assert not any("bound method" in str(v) for v in stored.values())
+
+
 def test_recover_inserts_via_append_message_and_deletes_file(tmp_path, monkeypatch):
     flush_dir = _make_flush_dir(tmp_path)
     monkeypatch.setattr(
