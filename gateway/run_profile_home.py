@@ -1,9 +1,24 @@
 """Which profile's HERMES_HOME serves an inbound source (``GatewayRunner._resolve_profile_home_for_source``)."""
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 logger = logging.getLogger("gateway.run")
+
+_refusal_level: ContextVar[int] = ContextVar("profile_refusal_level", default=logging.WARNING)
+
+
+@contextmanager
+def background_profile_refusals():
+    """Refusals inside this block log at DEBUG. A background scan (goal re-kick, heartbeat restore) meets a
+    retired profile on every tick and reports it itself; the raise is unchanged, and live traffic keeps WARNING."""
+    token = _refusal_level.set(logging.DEBUG)
+    try:
+        yield
+    finally:
+        _refusal_level.reset(token)
 
 
 def _served_names(config) -> set:
@@ -39,8 +54,8 @@ def resolve_profile_home_for_source(runner, source) -> Path:
         profile_dir = get_profile_dir(name)
         if explicit_profile and multiplexed and (
                 not profile_exists(name) or normalize_profile_name(name) not in _served_names(config)):
-            logger.warning("Refusing source %s/%s: profile %r is not served by this gateway",
-                           *where, explicit_profile)
+            logger.log(_refusal_level.get(), "Refusing source %s/%s: profile %r is not served by this gateway",
+                       *where, explicit_profile)
             raise ProfileRouteRejected(explicit_profile, explicit_profile)
         if explicit_profile and not profile_exists(name):
             logger.warning(
@@ -53,8 +68,8 @@ def resolve_profile_home_for_source(runner, source) -> Path:
         raise
     except Exception as exc:
         if multiplexed and explicit_profile:
-            logger.warning("Refusing source %s/%s: profile %r could not be resolved",
-                           *where, explicit_profile, exc_info=True)
+            logger.log(_refusal_level.get(), "Refusing source %s/%s: profile %r could not be resolved",
+                       *where, explicit_profile, exc_info=True)
             raise ProfileRouteRejected(explicit_profile, explicit_profile) from exc
         logger.warning(
             "Failed to resolve profile directory for source %s/%s (guild_id=%s), "
