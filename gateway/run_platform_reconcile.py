@@ -168,6 +168,10 @@ class PlatformPlan:
         return bool(self.start or self.restart or self.stop)
 
 
+class PlatformReconcileHeld(RuntimeError):
+    """A primary-platform reconcile planned while a gateway stop is under way (OPS-80)."""
+
+
 def plan_platform_changes(wanted: dict, built: dict, live) -> PlatformPlan:
     """``wanted``: platform -> :class:`BuildPrint` the config asks for; ``built``: platform -> the print
     its last build attempt read; ``live``: platforms with an adapter or a queued reconnect. Only platforms
@@ -479,6 +483,11 @@ class GatewayPlatformReconcileMixin:
                                            dict(getattr(self, "_primary_blocked_platforms", None) or {}), []))
         try:
             plan, installed, own_write = await self._apply_primary_platform_plan(reason)
+        except PlatformReconcileHeld:
+            # OPS-80: held during a stop. Nothing applied and the signature is not advanced, so the next gateway
+            # start reconciles from config.
+            return self._recorded(_receipt(primary, [], [], [], self._primary_platform_states(),
+                                           dict(getattr(self, "_primary_blocked_platforms", None) or {}), []))
         except PlatformConfigUnreadable as exc:
             # Not acknowledged: the edit that makes it readable again is applied as usual.
             self._note_unreadable_platform_config(primary, signature, exc)
@@ -701,12 +710,12 @@ class GatewayPlatformReconcileMixin:
 
     async def _apply_primary_platform_plan(self, reason: str) -> tuple:
         """``(plan applied, plugins installed first, config signature after their install marker or None)``."""
-        if getattr(self, "_draining", False) or getattr(self, "_restart_requested", False) \
-                or getattr(self, "_stop_task", None) is not None:
+        if getattr(self, "_stop_task", None) is not None:
             # OPS-80: a platform restart planned while a stop runs races that stop's notices and teardown. Hold it;
-            # the next gateway start reconciles from config.
+            # the next gateway start reconciles from config. Only a stop under way holds it: a restart waiting for
+            # idle is still serving, and its config edits must apply.
             logger.info("Platform reconcile (%s) held: a gateway stop is under way", reason)
-            return plan_platform_changes({}, {}, set()), [], None
+            raise PlatformReconcileHeld(reason)
         fresh, wanted, self._primary_blocked_platforms, installed, own_write = (
             await self._run_housekeeping_in_executor(self._load_primary_platforms_now))
         built = getattr(self, "_primary_build_prints", None)

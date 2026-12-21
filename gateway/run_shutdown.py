@@ -45,6 +45,19 @@ logger = logging.getLogger("gateway.run")
 _NOTICE_SEND_TIMEOUT_S = 5.0
 
 
+async def _survive_cancel_from_below(phase: str, awaitable):
+    """Await one stop phase (OPS-80). A CancelledError the stop did not ask for (this task was not cancelled) is
+    logged with its traceback and the stop goes on to the next phase. A cancel of the stop task itself propagates."""
+    try:
+        return await awaitable
+    except asyncio.CancelledError:
+        task = asyncio.current_task()
+        if task is None or task.cancelling():
+            raise
+        logger.warning("Gateway stop phase %s was cancelled from below; the stop continues", phase, exc_info=True)
+        return None
+
+
 def _exit_with_failure_verdict(runner) -> bool:
     """True (after logging the reason) when the runner asked for a failure exit."""
     if not runner.should_exit_with_failure:
@@ -204,6 +217,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # API-server runs still live when the adapters were released; the adapter map is empty by the
         # time the SessionDB close gate runs, so the count has to be taken before ``adapters.clear()``.
         api_live: int = 0
+        # Sessions marked resume_pending by the first step of the stop, before any notice (OPS-80).
+        pre_teardown_keys: list = dataclasses.field(default_factory=list)
 
         def elapsed(self) -> float:
             return 0.0 if self.started_at is None else time.monotonic() - self.started_at
@@ -1049,7 +1064,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, "send cancelled")
             return False
         except Exception as e:
-            logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, e)
+            logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, repr(e))
             return False
         if _send_failed(result):
             logger.debug(fail_fmt, platform_str, chat_id, _send_error(result))
@@ -1740,20 +1755,21 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # The durable resume_pending mark goes first (OPS-80). A step below can fail, and the forced exit that
         # follows skips every step after it, so the mark must already be stored before any of them runs.
         try:
-            await GatewayRunner._mark_running_sessions_resume_pending(self, "pre-teardown mark_resume_pending")
+            ctx.pre_teardown_keys = await GatewayRunner._mark_running_sessions_resume_pending(
+                self, "pre-teardown mark_resume_pending")
         except Exception:
             logger.warning("pre-teardown resume_pending mark failed; the drain mark retries", exc_info=True)
         self._running = False
         self._clear_plugin_message_injector()
         self._draining = True
         from gateway.run_runtime import drain_gateway_runtime
-        await drain_gateway_runtime(self)
+        await _survive_cancel_from_below("drain_gateway_runtime", drain_gateway_runtime(self))
         self._mark_api_runs_shutdown_requested()
         # getattr-guards: shutdown-path test doubles may lack the room worker / systemd watchdog.
         stop_room_worker = getattr(self, "_stop_hosted_room_worker", None)
         if callable(stop_room_worker):
             try:
-                if not await stop_room_worker(timeout=5.0):
+                if not await _survive_cancel_from_below("room_worker", stop_room_worker(timeout=5.0)):
                     logger.warning(
                         "Group Chat worker is still settling durable work; the next gateway start will recover it"
                     )
@@ -1764,10 +1780,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 )
         stop_watchdog = getattr(self, "_stop_systemd_watchdog", None)
         if callable(stop_watchdog):
-            await stop_watchdog()
-        await self._cancel_secondary_profile_reconnect_tasks()
+            await _survive_cancel_from_below("systemd_watchdog", stop_watchdog())
+        await _survive_cancel_from_below("secondary_reconnect", self._cancel_secondary_profile_reconnect_tasks())
         # Notify all chats with active agents BEFORE draining — adapters are still connected here.
-        await self._notify_active_sessions_of_shutdown()
+        await _survive_cancel_from_below("notify_sessions", self._notify_active_sessions_of_shutdown())
         # Settle now, not only at exit: a process killed mid-drain (supervisor deadline) has already
         # sent its goodbye, so it must spend its loop slot and owe the "online" before the drain starts.
         settle_home_online_notice_debt(self)
@@ -1780,6 +1796,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         _pre_drain_keys = await GatewayRunner._mark_running_sessions_resume_pending(
             self, "pre-drain mark_resume_pending"
         )
+        # The graceful-drain clear covers the sessions the first step marked too (OPS-80).
+        _pre_drain_keys = list(dict.fromkeys([*ctx.pre_teardown_keys, *(_pre_drain_keys or [])]))
         _cron_at_start = self._active_cron_job_count()
         _api_at_start = self._active_api_run_count()
         _deferred_at_start = ctx.deferred_count()
@@ -2124,7 +2142,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
             )
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
-            await GatewayRunner._stop_begin_teardown(self, ctx)
+            await _survive_cancel_from_below("begin_teardown", GatewayRunner._stop_begin_teardown(self, ctx))
             timeout = effective_stop_drain_timeout(self)
             if timeout < self._restart_drain_timeout:
                 logger.warning(
@@ -2132,15 +2150,24 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     "timeout of %.0fs — launchd SIGKILLs past it",
                     timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
                 )
-            await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
+            await _survive_cancel_from_below("drain_active_work", GatewayRunner._stop_drain_active_work(self, timeout, ctx))
             if ctx.timed_out:
-                await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
+                await _survive_cancel_from_below(
+                    "interrupt_remaining_work", GatewayRunner._stop_interrupt_remaining_work(self, ctx))
             from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left
-            await settle_gateway_runtime(self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
-            await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
-            await GatewayRunner._stop_release_runtime_state(self, ctx)
-            GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
-            await GatewayRunner._stop_persist_exit_state(self, ctx)
+            await _survive_cancel_from_below("settle_gateway_runtime", settle_gateway_runtime(
+                self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self)))
+            await _survive_cancel_from_below("finalize_agents_and_adapters",
+                                             GatewayRunner._stop_finalize_agents_and_adapters(self, ctx))
+            await _survive_cancel_from_below("release_runtime_state", GatewayRunner._stop_release_runtime_state(self, ctx))
+            try:
+                GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                logger.warning("Gateway stop phase quiesce_and_close_session_dbs was cancelled from below; "
+                               "the stop continues", exc_info=True)
+            await _survive_cancel_from_below("persist_exit_state", GatewayRunner._stop_persist_exit_state(self, ctx))
 
     async def stop(
         self, *, restart: bool = False, detached_restart: bool = False, service_restart: bool = False

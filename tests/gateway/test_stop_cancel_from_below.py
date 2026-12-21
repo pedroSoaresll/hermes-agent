@@ -125,7 +125,7 @@ async def test_pre_drain_resume_pending_mark_is_written_before_the_first_notice(
 
 
 @pytest.mark.asyncio
-async def test_hung_notice_send_is_bounded_and_the_drain_still_runs(monkeypatch):
+async def test_hung_notice_send_is_bounded(monkeypatch):
     monkeypatch.setattr(run_shutdown, "_NOTICE_SEND_TIMEOUT_S", 0.05, raising=True)
 
     class Hung:
@@ -140,15 +140,29 @@ async def test_hung_notice_send_is_bounded_and_the_drain_still_runs(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_platform_reconcile_does_not_retire_adapters_while_a_stop_is_under_way():
+async def test_platform_reconcile_is_held_while_a_stop_is_under_way():
+    from gateway.run_platform_reconcile import PlatformReconcileHeld
+
     runner, _adapter = make_restart_runner()
-    runner._draining = True
+    runner._stop_task = MagicMock()  # stop() sets this when a stop begins
     housekeeping = AsyncMock(side_effect=AssertionError("the reconcile planned while the stop was under way"))
     runner._run_housekeeping_in_executor = housekeeping
 
-    await runner._apply_primary_platform_plan("watcher")
-
+    with pytest.raises(PlatformReconcileHeld):
+        await runner._apply_primary_platform_plan("watcher")
     housekeeping.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_platform_reconcile_is_not_held_for_a_restart_that_is_still_waiting_for_idle():
+    runner, _adapter = make_restart_runner()
+    runner._restart_requested = True  # a restart waiting for idle: the gateway is still serving
+    housekeeping = AsyncMock(side_effect=RuntimeError("reached housekeeping"))
+    runner._run_housekeeping_in_executor = housekeeping
+
+    with pytest.raises(RuntimeError, match="reached housekeeping"):
+        await runner._apply_primary_platform_plan("watcher")
+    housekeeping.assert_awaited()
 
 
 def test_interrupted_stop_warning_carries_a_traceback(caplog):
