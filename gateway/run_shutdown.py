@@ -41,6 +41,9 @@ from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardo
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
+# Bound on one best-effort shutdown notice (OPS-80): a send that hangs must not hold the stop until the watchdog.
+_NOTICE_SEND_TIMEOUT_S = 5.0
+
 
 def _exit_with_failure_verdict(runner) -> bool:
     """True (after logging the reason) when the runner asked for a failure exit."""
@@ -1036,7 +1039,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         from gateway.run import _interim_metadata
         kw["metadata"] = _interim_metadata(kw.get("metadata"))
         try:
-            result = await adapter.send(chat_id, msg, **kw)
+            result = await asyncio.wait_for(adapter.send(chat_id, msg, **kw), timeout=_NOTICE_SEND_TIMEOUT_S)
         except asyncio.CancelledError:
             # A send cancelled from below (the adapter closing its connection at the same instant as the stop) is
             # not a cancellation of this task: the notice is best-effort and must not abort the stop (OPS-80).
@@ -1731,8 +1734,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     async def _stop_begin_teardown(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Flag teardown, stop room worker/watchdog, notify sessions."""
+        from gateway.run import GatewayRunner
         logger.info("Stopping gateway%s...", " for restart" if self._restart_requested else "")
         ctx.started_at = time.monotonic()
+        # The durable resume_pending mark goes first (OPS-80). A step below can fail, and the forced exit that
+        # follows skips every step after it, so the mark must already be stored before any of them runs.
+        try:
+            await GatewayRunner._mark_running_sessions_resume_pending(self, "pre-teardown mark_resume_pending")
+        except Exception:
+            logger.warning("pre-teardown resume_pending mark failed; the drain mark retries", exc_info=True)
         self._running = False
         self._clear_plugin_message_injector()
         self._draining = True

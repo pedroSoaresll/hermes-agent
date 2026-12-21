@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import sys
 import time
 
 from gateway.run_watchers_idle import any_buffered_input
@@ -264,6 +265,9 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
     """Schedule the restart-when-idle task (idempotent). Admission stays open until ``stop()``."""
     if runner._restart_task_started:
         return False
+    # OPS-80: name the caller, so a restart that cuts turns can be traced to what asked for it.
+    logger.info("Restart requested by %s (detached=%s, via_service=%s)",
+                sys._getframe(1).f_code.co_name, detached, via_service)
     runner._restart_requested = True
     runner._restart_detached = detached
     runner._restart_via_service = via_service

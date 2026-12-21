@@ -701,6 +701,12 @@ class GatewayPlatformReconcileMixin:
 
     async def _apply_primary_platform_plan(self, reason: str) -> tuple:
         """``(plan applied, plugins installed first, config signature after their install marker or None)``."""
+        if getattr(self, "_draining", False) or getattr(self, "_restart_requested", False) \
+                or getattr(self, "_stop_task", None) is not None:
+            # OPS-80: a platform restart planned while a stop runs races that stop's notices and teardown. Hold it;
+            # the next gateway start reconciles from config.
+            logger.info("Platform reconcile (%s) held: a gateway stop is under way", reason)
+            return plan_platform_changes({}, {}, set()), [], None
         fresh, wanted, self._primary_blocked_platforms, installed, own_write = (
             await self._run_housekeeping_in_executor(self._load_primary_platforms_now))
         built = getattr(self, "_primary_build_prints", None)
