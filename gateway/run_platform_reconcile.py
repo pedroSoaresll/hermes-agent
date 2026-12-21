@@ -201,6 +201,15 @@ def _receipt(profile: str, started, restarted, stopped, states: dict, reasons: d
             "installed": list(installed)}
 
 
+def _held_receipt(profile: str, states: dict) -> dict:
+    """The ``reconcile-platforms`` answer for a reconcile held because a gateway stop is under way (OPS-80): nothing
+    applied, every platform keeps its state, and the next start reconciles from config."""
+    return {"applied": False, "profile": profile, "changed": False, "started": [], "restarted": [],
+            "stopped": [], "platforms": states, "reasons": {}, "installed": [],
+            "reason": "stop_under_way",
+            "error": "a gateway stop is under way; this reconcile is held and the next start reconciles from config"}
+
+
 def _unserved_receipt(profile: str, stopped) -> dict:
     """The answer for a profile its own apply parked (a config the multiplexer refuses) or dropped:
     nothing of it runs any more; ``stopped`` is what ran before."""
@@ -486,8 +495,7 @@ class GatewayPlatformReconcileMixin:
         except PlatformReconcileHeld:
             # OPS-80: held during a stop. Nothing applied and the signature is not advanced, so the next gateway
             # start reconciles from config.
-            return self._recorded(_receipt(primary, [], [], [], self._primary_platform_states(),
-                                           dict(getattr(self, "_primary_blocked_platforms", None) or {}), []))
+            return self._recorded(_held_receipt(primary, self._primary_platform_states()))
         except PlatformConfigUnreadable as exc:
             # Not acknowledged: the edit that makes it readable again is applied as usual.
             self._note_unreadable_platform_config(primary, signature, exc)

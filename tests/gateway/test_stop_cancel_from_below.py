@@ -165,6 +165,50 @@ async def test_platform_reconcile_is_not_held_for_a_restart_that_is_still_waitin
     housekeeping.assert_awaited()
 
 
+@pytest.mark.asyncio
+async def test_a_cancel_from_below_while_marking_one_session_still_marks_the_others_and_completes():
+    runner, _adapter = make_restart_runner()
+    runner._restart_drain_timeout = 0.0
+    marked: list[str] = []
+
+    async def mark(session_key, reason):
+        if session_key == "first":
+            raise asyncio.CancelledError()
+        marked.append(session_key)
+
+    runner.async_session_store = MagicMock()
+    runner.async_session_store.mark_resume_pending = mark
+    agents = {"first": MagicMock(), "second": MagicMock()}
+    runner._running_agents = agents
+    for agent in agents.values():
+        agent.interrupt.side_effect = lambda *a, **k: runner._running_agents.clear()
+    persist = AsyncMock()
+    with _stop_env(runner, persist):
+        try:
+            await runner.stop()
+        except asyncio.CancelledError:
+            pytest.fail("a cancel from below while marking one session aborted the stop")
+
+    assert "second" in marked, "the other session was left unmarked"
+    assert persist.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_held_reconcile_answers_not_applied_and_leaves_the_signature_alone():
+    runner, _adapter = make_restart_runner()
+    runner._stop_task = MagicMock()
+    runner._primary_config_is_file_backed = MagicMock(return_value=True)
+    runner._primary_platform_states = MagicMock(return_value={})
+    runner.platform_change_ledger = MagicMock()
+    runner._primary_platform_signature = ("before",)
+
+    receipt = await runner._reconcile_primary_locked("default", ("after",), "watcher")
+
+    assert receipt["applied"] is False
+    assert receipt["reason"] == "stop_under_way"
+    assert runner._primary_platform_signature == ("before",)
+
+
 def test_interrupted_stop_warning_carries_a_traceback(caplog):
     done = threading.Event()
     with caplog.at_level(logging.WARNING, logger="gateway.shutdown_watchdog"):

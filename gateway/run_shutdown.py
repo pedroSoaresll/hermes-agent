@@ -45,9 +45,10 @@ logger = logging.getLogger("gateway.run")
 _NOTICE_SEND_TIMEOUT_S = 5.0
 
 
-async def _survive_cancel_from_below(phase: str, awaitable):
+async def _survive_cancel_from_below(phase: str, awaitable, on_cancel=None):
     """Await one stop phase (OPS-80). A CancelledError the stop did not ask for (this task was not cancelled) is
-    logged with its traceback and the stop goes on to the next phase. A cancel of the stop task itself propagates."""
+    logged with its traceback and the stop goes on to the next phase; ``on_cancel`` records it for the caller. A
+    cancel of the stop task itself propagates."""
     try:
         return await awaitable
     except asyncio.CancelledError:
@@ -55,6 +56,8 @@ async def _survive_cancel_from_below(phase: str, awaitable):
         if task is None or task.cancelling():
             raise
         logger.warning("Gateway stop phase %s was cancelled from below; the stop continues", phase, exc_info=True)
+        if on_cancel is not None:
+            on_cancel()
         return None
 
 
@@ -923,9 +926,17 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         for _sk, _agent in list(self._running_agents.items()):
             if _agent is _AGENT_PENDING_SENTINEL:
                 continue
-            with _log_suppressed(logging.DEBUG, "%s failed for %s: %s", log_prefix, _sk):
-                await self.async_session_store.mark_resume_pending(_sk, reason)
-                marked.append(_sk)
+            try:
+                with _log_suppressed(logging.DEBUG, "%s failed for %s: %s", log_prefix, _sk):
+                    await self.async_session_store.mark_resume_pending(_sk, reason)
+                    marked.append(_sk)
+            except asyncio.CancelledError:
+                # OPS-80: a cancel from below while one session is marked must not leave the others unmarked.
+                task = asyncio.current_task()
+                if task is None or task.cancelling():
+                    raise
+                logger.warning("%s cancelled from below for %s; marking the other sessions",
+                               log_prefix, _sk, exc_info=True)
         return marked
 
     def _restart_notification_allowed(self, platform: Platform) -> bool:
@@ -1752,16 +1763,19 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         from gateway.run import GatewayRunner
         logger.info("Stopping gateway%s...", " for restart" if self._restart_requested else "")
         ctx.started_at = time.monotonic()
-        # The durable resume_pending mark goes first (OPS-80). A step below can fail, and the forced exit that
-        # follows skips every step after it, so the mark must already be stored before any of them runs.
-        try:
-            ctx.pre_teardown_keys = await GatewayRunner._mark_running_sessions_resume_pending(
-                self, "pre-teardown mark_resume_pending")
-        except Exception:
-            logger.warning("pre-teardown resume_pending mark failed; the drain mark retries", exc_info=True)
+        # Withdraw admission before any await (run_runtime.drain_gateway_runtime): the flags are set first.
         self._running = False
         self._clear_plugin_message_injector()
         self._draining = True
+        # The durable resume_pending mark is the first await (OPS-80). A step below can fail, and the forced exit
+        # that follows skips every step after it, so the mark must already be stored before any of them runs.
+        try:
+            ctx.pre_teardown_keys = await _survive_cancel_from_below(
+                "pre_teardown_mark",
+                GatewayRunner._mark_running_sessions_resume_pending(self, "pre-teardown mark_resume_pending"),
+            ) or []
+        except Exception:
+            logger.warning("pre-teardown resume_pending mark failed; the drain mark retries", exc_info=True)
         from gateway.run_runtime import drain_gateway_runtime
         await _survive_cancel_from_below("drain_gateway_runtime", drain_gateway_runtime(self))
         self._mark_api_runs_shutdown_requested()
@@ -2150,7 +2164,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     "timeout of %.0fs — launchd SIGKILLs past it",
                     timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
                 )
-            await _survive_cancel_from_below("drain_active_work", GatewayRunner._stop_drain_active_work(self, timeout, ctx))
+            await _survive_cancel_from_below(
+                "drain_active_work", GatewayRunner._stop_drain_active_work(self, timeout, ctx),
+                on_cancel=lambda: setattr(ctx, "timed_out", True))
             if ctx.timed_out:
                 await _survive_cancel_from_below(
                     "interrupt_remaining_work", GatewayRunner._stop_interrupt_remaining_work(self, ctx))
