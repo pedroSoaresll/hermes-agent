@@ -812,8 +812,8 @@ class GatewayInboundMixin(
     async def _hm_busy_preempt(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> bool:
         """busy_input_mode for a follow-up the durable FIFO is about to admit, through main's own busy
         resolution (voice transcribed into steer/interrupt, steer folded into the turn, busy ack).
-        Returns True when the text already landed inside the running turn (steer / redirect), so it
-        must NOT also be admitted as its own turn; False when the caller should admit it (queue mode,
+        Returns True when the text already landed inside the running turn (steer / redirect) or a fork of a Barx
+        agent session answers it, so it must NOT also be admitted as its own turn; False when the caller should admit it (queue mode,
         a demotion, or an interrupt — the ended turn lets the FIFO run the follow-up next)."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         superseded = self._clarify_takeover(event, _quick_key)
@@ -825,6 +825,8 @@ class GatewayInboundMixin(
         state = self._peek_session_state(_quick_key)
         running_agent = state.turn.agent if state else None
         adapter = self._delivery_adapter_for(source)
+        if not self._draining and adapter is not None and await self._barx_side_answers(event, _quick_key, mode, running_agent):
+            return True  # a fork of the running session answers it; the turn goes on
         if (self._draining or adapter is None or running_agent is None or running_agent is _AGENT_PENDING_SENTINEL
                 or (event.message_type == MessageType.TEXT and mode != "steer" and not superseded
                     and self._effective_busy_text_mode(source) == "queue")):
