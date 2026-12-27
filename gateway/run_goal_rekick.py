@@ -80,6 +80,22 @@ def rekick_candidates(entries: Iterable[Any], load_state: Callable[[str], Any], 
     return out
 
 
+def _note_unserved_profiles(runner: Any, unserved: dict) -> None:
+    """One WARNING the first time a scan skips sessions of a profile this gateway does not serve; DEBUG after.
+    A profile with no skipped session in a scan is forgotten, so it warns again if it is retired again."""
+    warned = runner.__dict__.setdefault("_goal_rekick_unserved_warned", set())
+    for profile in list(warned):
+        if profile not in unserved:
+            warned.discard(profile)
+    for profile, sids in unserved.items():
+        if profile in warned:
+            logger.debug("goal re-kick: %d session(s) still skipped: profile %r is not served", len(sids), profile)
+            continue
+        warned.add(profile)
+        logger.warning("goal re-kick: skipping %d session(s) bound to profile %r, which this gateway does not serve "
+                       "(retired or parked); their goals are not read", len(sids), profile)
+
+
 async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
     """Enqueue one continuation per stalled goal; returns how many were kicked. Never raises.
 
@@ -137,20 +153,28 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
                                entry.session_id, exc_info=True)
 
     def scan():
+        from gateway.profile_routing import ProfileRouteRejected
         from gateway.run import _profile_runtime_scope
+        from gateway.run_profile_home import background_profile_refusals
         found = []
         with _profile_runtime_scope(home):  # the gateway home: a default-profile origin resolves to it
             # One scope entry per profile, not per session (an entry hydrates the profile's secret scope).
             by_scope: dict = {}
+            unserved: dict = {}  # profile name -> session ids skipped this scan
             for entry in store.list_sessions():
                 if entry.origin is None or not entry.session_id or getattr(entry, "suspended", False):
                     continue
                 try:
                     source = runner._restored_source(entry)
-                    by_scope.setdefault(runner._profile_scope_key_for_source(source), []).append((entry, source))
+                    with background_profile_refusals():
+                        scope = runner._profile_scope_key_for_source(source)
+                    by_scope.setdefault(scope, []).append((entry, source))
+                except ProfileRouteRejected as exc:
+                    unserved.setdefault(exc.profile, []).append(entry.session_id)
                 except Exception:
                     logger.warning("goal re-kick: resolving the profile of session %s failed; retrying on the "
                                    "next scan", entry.session_id, exc_info=True)
+            _note_unserved_profiles(runner, unserved)
             for scope_key, group in by_scope.items():
                 try:
                     with runner._profile_scope_for_source(group[0][1]):

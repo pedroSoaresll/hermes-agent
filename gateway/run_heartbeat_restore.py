@@ -28,6 +28,7 @@ async def restore_heartbeat_watches(runner) -> None:
     """
     from gateway.run import _profile_runtime_scope
     from gateway.run_idle_gates import profile_has_active_heartbeat
+    from gateway.run_profile_home import background_profile_refusals
     from hermes_cli.heartbeat import HeartbeatManager
     from hermes_constants import get_hermes_home
 
@@ -53,7 +54,9 @@ async def restore_heartbeat_watches(runner) -> None:
                     continue
                 try:
                     source = runner._restored_source(entry)
-                    by_scope.setdefault(runner._profile_scope_key_for_source(source), []).append((entry, source))
+                    with background_profile_refusals():
+                        scope = runner._profile_scope_key_for_source(source)
+                    by_scope.setdefault(scope, []).append((entry, source))
                 except Exception:
                     logger.debug("heartbeat restore for %s failed", entry.session_key, exc_info=True)
             for group in by_scope.values():

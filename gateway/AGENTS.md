@@ -221,6 +221,8 @@ gateway under the backend, and do NOT "fix" update locks by widening the tree-ki
   `get_process_hermes_home()` unchanged. Do not add another routing decision that compares
   against `get_process_hermes_home()` directly; that resolver is for process-level assets.
 
+Background scans that resolve every routed session each tick (the goal re-kick, heartbeat restore) run under `background_profile_refusals()` (`gateway/run_profile_home.py`), so a refused profile's refusal logs at DEBUG there. The goal re-kick reports each unserved profile once (`_note_unserved_profiles`) and warns again only after that profile has no skipped session for a scan. Live traffic refusals stay WARNING; any other error in a scan keeps its WARNING traceback.
+
 ## Tests
 
 `tests/gateway/`. Adapter tests exercise the real delivery path with a fake transport; never
