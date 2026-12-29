@@ -100,7 +100,7 @@ def test_injected_db_error_in_the_finder_is_a_lookup_error_not_a_miss(tmp_path):
 
 def test_webhook_miss_whose_newest_row_cannot_be_read_is_a_lookup_error(tmp_path):
     """T11: the webhook check reads the key's newest row. When that read fails the answer is unknown, so the
-    flush file is kept; a miss would let the boot set it aside as already processed."""
+    result is a lookup error and the file is kept; a miss would age it out after seven days instead."""
     from gateway.session_recovery import SessionLookup
 
     class _FailingSessions:
