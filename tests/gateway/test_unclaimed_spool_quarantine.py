@@ -76,6 +76,20 @@ def test_other_miss_is_kept_under_seven_days_and_set_aside_after(tmp_path):
     assert old.with_name("old.json" + QUARANTINE_SUFFIX).exists()
 
 
+def test_boot_lookup_error_warning_names_the_exception_class(tmp_path, caplog):
+    """F2 (OPS-77): a boot LOOKUP_ERROR keeps the file, and its WARNING names the exception class the store raised.
+    The warning never carries the payload text."""
+    path, payload = _spool(tmp_path, 1)
+
+    def failing_resolver(session_key, not_after=None):
+        raise RuntimeError("database is locked")
+
+    assert _recover_one_payload(None, path, payload, session_resolver=failing_resolver, blocked_sessions={}) is False
+    assert path.exists()
+    assert "RuntimeError" in caplog.text
+    assert "alert text" not in caplog.text
+
+
 def test_found_session_replays_the_text_into_that_session(tmp_path):
     """T10: a FOUND resolution replays the flush text into the resolved session, through the resolved store."""
     from gateway.session_recovery import SessionLookup, SessionResolution

@@ -1,6 +1,9 @@
 """Tests for SessionRecoveryMixin.resolve_session_id_for_key — flush-recovery
 session_key → session_id resolution (profile aware), as a three-way outcome."""
 
+import json
+import os
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -8,6 +11,7 @@ import pytest
 
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
+from gateway.shutdown_flush import QUARANTINE_SUFFIX, UNCLAIMED_SPOOL_MAX_AGE_DAYS, _recover_one_payload
 from persistence import ProfileScope
 from persistence.sqlite import SQLiteBackend
 from persistence.sqlite.conversation._store.sessions import create_session, end_session
@@ -168,3 +172,58 @@ def test_webhook_row_started_after_the_flush_does_not_mark_the_message_processed
     assert (late.outcome, late.webhook_completed) == (SessionLookup.MISS, False)
     # The same row, flushed after it started, did process the message.
     assert store.resolve_session_id_for_key(key, not_after=4102444800).webhook_completed is True
+
+
+def test_webhook_with_unparseable_flush_time_is_kept_then_set_aside_after_seven_days(tmp_path, real_db):
+    """T-F1a (OPS-77 F1): a webhook whose session ended webhook_complete cannot be fenced when the flush time does
+    not parse, so the boot does not set its file aside at once; it keeps the ordinary seven-day rule."""
+    key = "agent:main:webhook:alert:5"
+    holder = real_db.holder()
+    create_session(holder, "hook-5", "webhook", session_key=key)
+    end_session(holder, "hook-5", "webhook_complete")
+    store = _store(tmp_path, real_db)
+    path = tmp_path / "pending-unparseable.json"
+    payload = {"session_key": key, "reason": "adapter_shutdown", "ts": "not-a-number",
+               "data": {"text": "alert text"}}
+    path.write_text(json.dumps(payload))
+
+    def boot(age_days):
+        old = time.time() - age_days * 86400
+        os.utime(path, (old, old))
+        return _recover_one_payload(
+            None, path, payload, blocked_sessions={},
+            session_resolver=lambda session_key, not_after=None: store.resolve_session_id_for_key(
+                session_key, not_after=not_after))
+
+    assert boot(0) is False
+    assert path.exists()
+    assert boot(UNCLAIMED_SPOOL_MAX_AGE_DAYS + 1) is False
+    assert not path.exists()
+    assert path.with_name(path.name + QUARANTINE_SUFFIX).exists()
+
+
+def test_non_numeric_flush_time_is_a_miss_not_a_lookup_error(tmp_path, real_db):
+    """T-F1b (OPS-77 F1): a flush time that does not parse is a MISS, not a LOOKUP_ERROR: the store answered, and
+    the fence simply cannot be read, so no row is adopted and the file is not parked as unanswerable."""
+    from gateway.session_recovery import SessionLookup
+    ended = "agent:main:webhook:alert:7"
+    holder = real_db.holder()
+    create_session(holder, "hook-7", "webhook", session_key=ended)
+    end_session(holder, "hook-7", "webhook_complete")
+    webhook = _store(tmp_path, real_db).resolve_session_id_for_key(ended, not_after="not-a-number")
+    assert (webhook.outcome, webhook.webhook_completed) == (SessionLookup.MISS, False)
+    key = "agent:main:telegram:dm:42"
+    db = _FakeGatewayDB({key: {"id": "open-row", "started_at": 1700000000.0}})
+    open_row = _store(tmp_path / "b", db).resolve_session_id_for_key(key, not_after="not-a-number")
+    assert open_row.outcome is SessionLookup.MISS
+
+
+def test_lookup_error_names_the_store_exception_for_the_boot_warning(tmp_path):
+    """F2 (OPS-77): a LOOKUP_ERROR carries the store's exception as ``ClassName: message`` so the boot WARNING can
+    name the cause. The payload text never travels with it."""
+    from gateway.session_recovery import SessionLookup
+    key = "agent:main:telegram:dm:42"
+    db = _FakeGatewayDB({key: {"id": "open-row"}}, error=RuntimeError("database is locked"))
+    resolution = _store(tmp_path, db).resolve_session_id_for_key(key)
+    assert resolution.outcome is SessionLookup.LOOKUP_ERROR
+    assert "RuntimeError" in resolution.error and "database is locked" in resolution.error
