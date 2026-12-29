@@ -1083,7 +1083,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             task = asyncio.current_task()
             if task is None or task.cancelling():
                 raise
-            logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, "send cancelled")
+            logger.warning(raise_fmt or fail_fmt, platform_str, chat_id, "send cancelled", exc_info=True)
             return False
         except Exception as e:
             logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, repr(e))
