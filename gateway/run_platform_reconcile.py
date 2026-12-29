@@ -716,16 +716,21 @@ class GatewayPlatformReconcileMixin:
             self._primary_dotenv = previous
         return _undo
 
-    async def _apply_primary_platform_plan(self, reason: str) -> tuple:
-        """``(plan applied, plugins installed first, config signature after their install marker or None)``."""
+    def _hold_while_stop_under_way(self, reason: str) -> None:
+        """OPS-80: a platform restart planned while a stop runs races that stop's notices and teardown. Hold it;
+        the next gateway start reconciles from config. Only a stop under way holds it: a restart waiting for
+        idle is still serving, and its config edits must apply. The apply calls this again after each await."""
         if getattr(self, "_stop_task", None) is not None:
-            # OPS-80: a platform restart planned while a stop runs races that stop's notices and teardown. Hold it;
-            # the next gateway start reconciles from config. Only a stop under way holds it: a restart waiting for
-            # idle is still serving, and its config edits must apply.
             logger.info("Platform reconcile (%s) held: a gateway stop is under way", reason)
             raise PlatformReconcileHeld(reason)
-        fresh, wanted, self._primary_blocked_platforms, installed, own_write = (
-            await self._run_housekeeping_in_executor(self._load_primary_platforms_now))
+
+    async def _apply_primary_platform_plan(self, reason: str) -> tuple:
+        """``(plan applied, plugins installed first, config signature after their install marker or None)``."""
+        self._hold_while_stop_under_way(reason)
+        loaded = await self._run_housekeeping_in_executor(self._load_primary_platforms_now)
+        # A stop that began during the housekeeping await holds this apply before it touches any state.
+        self._hold_while_stop_under_way(reason)
+        fresh, wanted, self._primary_blocked_platforms, installed, own_write = loaded
         built = getattr(self, "_primary_build_prints", None)
         if built is None:
             built = self._primary_build_prints = {}
@@ -741,6 +746,7 @@ class GatewayPlatformReconcileMixin:
         logger.info("Platform reconcile (%s): start=%s restart=%s stop=%s", reason,
                     [p.value for p in plan.start], [p.value for p in plan.restart], [p.value for p in plan.stop])
         for platform in (*plan.stop, *plan.restart):
+            self._hold_while_stop_under_way(reason)
             await self._retire_primary_platform(platform)
         for platform in plan.stop:
             built.pop(platform, None)
@@ -748,6 +754,7 @@ class GatewayPlatformReconcileMixin:
                 self.config.platforms[platform] = fresh.platforms[platform]
             else:
                 self.config.platforms.pop(platform, None)
+        self._hold_while_stop_under_way(reason)
         await self._hot_start_primary_platforms([(p, *wanted[p]) for p in (*plan.restart, *plan.start)])
         return plan, installed, own_write
 
