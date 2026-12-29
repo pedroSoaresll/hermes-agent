@@ -350,6 +350,40 @@ class TestSweepStaleResumePending:
         assert DEFAULT_CONFIG["agent"]["resume_pending_sweep_enabled"] is True
 
 
+class TestSweepWiring:
+    """The runner's sweep helper reads the kill switch and hands the store the running-agent check. Added after the
+    implementation, so it was not red first; it pins the call site's contract with the store."""
+
+    @staticmethod
+    def _runner(store, running=None):
+        from gateway.run_watchers import GatewaySessionWatchersMixin
+        runner = object.__new__(GatewaySessionWatchersMixin)
+        runner.async_session_store = store
+        runner._running_agents = {} if running is None else running
+        return runner
+
+    def test_kill_switch_reads_the_agent_config_key(self):
+        runner = self._runner(MagicMock())
+        with patch("hermes_cli.config.load_config", return_value={"agent": {"resume_pending_sweep_enabled": False}}):
+            assert runner._resume_pending_sweep_enabled() is False
+        with patch("hermes_cli.config.load_config", return_value={}):
+            assert runner._resume_pending_sweep_enabled() is True
+
+    def test_sweep_helper_passes_the_switch_and_the_running_check_to_the_store(self):
+        from gateway.session_lifecycle import auto_continue_freshness_window
+        store = MagicMock()
+        store.sweep_stale_resume_pending = AsyncMock(return_value=0)
+        runner = self._runner(store, running={"dm-live": object()})
+        with patch("hermes_cli.config.load_config", return_value={"agent": {"resume_pending_sweep_enabled": False}}):
+            assert asyncio.run(runner._sweep_stale_resume_pending()) == 0
+
+        args, kwargs = store.sweep_stale_resume_pending.await_args
+        assert args[1] == auto_continue_freshness_window()
+        assert kwargs["enabled"] is False
+        assert kwargs["is_running"]("dm-live") is True
+        assert kwargs["is_running"]("dm-idle") is False
+
+
 # ---------------------------------------------------------------------------
 # SessionStore.get_or_create_session resume_pending behaviour
 # ---------------------------------------------------------------------------
