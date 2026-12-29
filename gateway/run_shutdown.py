@@ -1944,31 +1944,34 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # The restart task awaits _stop_task: cancelling it skips _shutdown_event.set() / _exit_code = 75 (#12875).
         self._background_tasks.clear()
         from gateway.run_watchers import drain_pending_cache_releases
-        drain_pending_cache_releases(self)  # cache-edge jobs just cancelled (or never scheduled) owe a release
-        ctx.api_live = self._active_api_run_count()
-        self.adapters.clear()
-        for _session_key in list(self._running_agents):
-            self._release_running_agent_state(_session_key)
-        # Flush pending messages before clearing: under FTS5 corruption they are the only surviving copy.
-        with suppress(Exception):
-            from gateway.shutdown_flush import flush_pending_to_file
-            flush_pending_to_file(dict(self._pending_messages), reason="shutdown")
-        # The overflow FIFO tail lives in SessionState.conversation.queued_events — flush it too.
-        with suppress(Exception):
-            from gateway.shutdown_flush import flush_overflow_to_file
-            flush_overflow_to_file(
-                {_k: list(_st.conversation.queued_events)
-                 for _k, _st in dict(self.__dict__.get("_sessions") or {}).items() if _st.conversation.queued_events},
-                reason="shutdown",
-            )
-        # Live SessionState views: clear() resets one field per session (never a wholesale dict swap).
-        self._running_agents.clear()
-        self._pending_messages.clear()
-        for _state in list((self.__dict__.get("_sessions") or {}).values()):
-            _state.turn.lease = None
-            _state.turn.started_ts = _state.turn.busy_ack_ts = 0.0
-            _state.persistent.approvals = None
-        self._shutdown_event.set()
+        try:
+            drain_pending_cache_releases(self)  # cache-edge jobs just cancelled (or never scheduled) owe a release
+            ctx.api_live = self._active_api_run_count()
+            self.adapters.clear()
+            for _session_key in list(self._running_agents):
+                self._release_running_agent_state(_session_key)
+            # Flush pending messages before clearing: under FTS5 corruption they are the only surviving copy.
+            with suppress(Exception):
+                from gateway.shutdown_flush import flush_pending_to_file
+                flush_pending_to_file(dict(self._pending_messages), reason="shutdown")
+            # The overflow FIFO tail lives in SessionState.conversation.queued_events — flush it too.
+            with suppress(Exception):
+                from gateway.shutdown_flush import flush_overflow_to_file
+                flush_overflow_to_file(
+                    {_k: list(_st.conversation.queued_events)
+                     for _k, _st in dict(self.__dict__.get("_sessions") or {}).items() if _st.conversation.queued_events},
+                    reason="shutdown",
+                )
+            # Live SessionState views: clear() resets one field per session (never a wholesale dict swap).
+            self._running_agents.clear()
+            self._pending_messages.clear()
+            for _state in list((self.__dict__.get("_sessions") or {}).values()):
+                _state.turn.lease = None
+                _state.turn.started_ts = _state.turn.busy_ack_ts = 0.0
+                _state.persistent.approvals = None
+        finally:
+            # Set even when a cancel from below cut the clearing short: wait_for_shutdown() must still be released (OPS-80).
+            self._shutdown_event.set()
         # Global catch-all subprocess kill (safe to repeat) for the graceful path and late respawns.
         # Off-loop: same blocking sweep as the post-interrupt kill (#116327).
         await GatewayRunner._stop_kill_tool_subprocesses_off_loop("final-cleanup")
