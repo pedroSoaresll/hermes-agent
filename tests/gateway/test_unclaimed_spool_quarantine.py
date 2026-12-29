@@ -1,21 +1,28 @@
-"""A flush file no session claims is set aside after a week, not warned about at every start."""
+"""A flush file no session claims is set aside after a week, not warned about at every start. A file the
+store could not answer for is kept whatever its age, and a webhook already processed is set aside at once."""
 
 import json
 import os
 import time
+from types import SimpleNamespace
 
 from gateway import shutdown_flush
 from gateway.shutdown_flush import QUARANTINE_SUFFIX, UNCLAIMED_SPOOL_MAX_AGE_DAYS, _recover_one_payload
 
 
-def _spool(tmp_path, age_days):
-    path = tmp_path / "pending-abc.json"
+def _spool(tmp_path, age_days, name="pending-abc.json"):
+    path = tmp_path / name
     payload = {"session_key": "agent:main:webhook:alert:1", "reason": "adapter_shutdown",
                "ts": 1, "data": {"text": "alert text"}}
     path.write_text(json.dumps(payload))
     old = time.time() - age_days * 86400
     os.utime(path, (old, old))
     return path, payload
+
+
+def _resolver(resolution):
+    """A session resolver that answers the same resolution for every key."""
+    return lambda session_key, not_after=None: resolution
 
 
 def test_old_unresolvable_file_is_moved_aside_with_its_text(tmp_path):
@@ -30,3 +37,52 @@ def test_recent_unresolvable_file_stays_for_the_next_start(tmp_path):
     assert _recover_one_payload(None, path, payload, blocked_sessions={}) is False
     assert path.exists()
     assert not path.with_name(path.name + QUARANTINE_SUFFIX).exists()
+
+
+def test_lookup_error_keeps_the_file_past_seven_days(tmp_path, caplog):
+    """T7: a failed lookup says nothing about the session, so the file is never set aside, however old."""
+    from gateway.session_recovery import SessionLookup, SessionResolution
+    path, payload = _spool(tmp_path, UNCLAIMED_SPOOL_MAX_AGE_DAYS + 1)
+    resolver = _resolver(SessionResolution(SessionLookup.LOOKUP_ERROR))
+    assert _recover_one_payload(None, path, payload, session_resolver=resolver, blocked_sessions={}) is False
+    assert path.exists()
+    assert not path.with_name(path.name + QUARANTINE_SUFFIX).exists()
+    assert "session lookup failed" in caplog.text
+
+
+def test_webhook_already_processed_is_set_aside_at_once_with_its_bytes(tmp_path, caplog):
+    """T8: a webhook whose session ended webhook_complete was processed; it is moved aside now, unchanged."""
+    from gateway.session_recovery import SessionLookup, SessionResolution
+    path, payload = _spool(tmp_path, 1)
+    before = path.read_bytes()
+    resolver = _resolver(SessionResolution(SessionLookup.MISS, webhook_completed=True))
+    assert _recover_one_payload(None, path, payload, session_resolver=resolver, blocked_sessions={}) is False
+    target = path.with_name(path.name + QUARANTINE_SUFFIX)
+    assert not path.exists()
+    assert target.read_bytes() == before
+    assert "already processed; not replayed" in caplog.text
+
+
+def test_other_miss_is_kept_under_seven_days_and_set_aside_after(tmp_path):
+    """T9: an unclaimed file keeps its age-based life; only a week-old one is set aside."""
+    from gateway.session_recovery import SessionLookup, SessionResolution
+    resolver = _resolver(SessionResolution(SessionLookup.MISS))
+    recent, recent_payload = _spool(tmp_path, 1, name="recent.json")
+    assert _recover_one_payload(None, recent, recent_payload, session_resolver=resolver, blocked_sessions={}) is False
+    assert recent.exists()
+    old, old_payload = _spool(tmp_path, UNCLAIMED_SPOOL_MAX_AGE_DAYS + 1, name="old.json")
+    assert _recover_one_payload(None, old, old_payload, session_resolver=resolver, blocked_sessions={}) is False
+    assert not old.exists()
+    assert old.with_name("old.json" + QUARANTINE_SUFFIX).exists()
+
+
+def test_found_session_replays_the_text_into_that_session(tmp_path):
+    """T10: a FOUND resolution replays the flush text into the resolved session, through the resolved store."""
+    from gateway.session_recovery import SessionLookup, SessionResolution
+    path, payload = _spool(tmp_path, 1)
+    appended = []
+    store = SimpleNamespace(messages=SimpleNamespace(
+        append=lambda session_id, message: appended.append((session_id, message.content))))
+    resolver = _resolver(SessionResolution(SessionLookup.FOUND, "open-sid", store))
+    assert _recover_one_payload(None, path, payload, session_resolver=resolver, blocked_sessions={}) is True
+    assert appended == [("open-sid", "alert text")]
