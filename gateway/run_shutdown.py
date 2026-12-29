@@ -45,10 +45,21 @@ logger = logging.getLogger("gateway.run")
 _NOTICE_SEND_TIMEOUT_S = 5.0
 
 
+class _CancelledFromBelow:
+    """What ``_survive_cancel_from_below`` returns when it swallowed a cancel: never the value of a phase that ran to
+    the end, so a caller can tell the two apart (OPS-80)."""
+
+    def __repr__(self) -> str:
+        return "CANCELLED_FROM_BELOW"
+
+
+CANCELLED_FROM_BELOW = _CancelledFromBelow()
+
+
 async def _survive_cancel_from_below(phase: str, awaitable, on_cancel=None):
     """Await one stop phase (OPS-80). A CancelledError the stop did not ask for (this task was not cancelled) is
-    logged with its traceback and the stop goes on to the next phase; ``on_cancel`` records it for the caller. A
-    cancel of the stop task itself propagates."""
+    logged with its traceback and the stop goes on to the next phase, which gets ``CANCELLED_FROM_BELOW``;
+    ``on_cancel`` records it for the caller. A cancel of the stop task itself propagates."""
     try:
         return await awaitable
     except asyncio.CancelledError:
@@ -58,7 +69,7 @@ async def _survive_cancel_from_below(phase: str, awaitable, on_cancel=None):
         logger.warning("Gateway stop phase %s was cancelled from below; the stop continues", phase, exc_info=True)
         if on_cancel is not None:
             on_cancel()
-        return None
+        return CANCELLED_FROM_BELOW
 
 
 def _exit_with_failure_verdict(runner) -> bool:
@@ -1770,10 +1781,11 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # The durable resume_pending mark is the first await (OPS-80). A step below can fail, and the forced exit
         # that follows skips every step after it, so the mark must already be stored before any of them runs.
         try:
-            ctx.pre_teardown_keys = await _survive_cancel_from_below(
+            marked = await _survive_cancel_from_below(
                 "pre_teardown_mark",
                 GatewayRunner._mark_running_sessions_resume_pending(self, "pre-teardown mark_resume_pending"),
-            ) or []
+            )
+            ctx.pre_teardown_keys = [] if marked is CANCELLED_FROM_BELOW else (marked or [])
         except Exception:
             logger.warning("pre-teardown resume_pending mark failed; the drain mark retries", exc_info=True)
         from gateway.run_runtime import drain_gateway_runtime
@@ -1783,7 +1795,14 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         stop_room_worker = getattr(self, "_stop_hosted_room_worker", None)
         if callable(stop_room_worker):
             try:
-                if not await _survive_cancel_from_below("room_worker", stop_room_worker(timeout=5.0)):
+                settled = await _survive_cancel_from_below("room_worker", stop_room_worker(timeout=5.0))
+                if settled is CANCELLED_FROM_BELOW:
+                    # Not "still settling": the worker was cut short, and the cancel is already logged with its traceback.
+                    logger.warning(
+                        "Group Chat worker stop was cut short by a cancel from below; "
+                        "the next gateway start will recover durable work"
+                    )
+                elif not settled:
                     logger.warning(
                         "Group Chat worker is still settling durable work; the next gateway start will recover it"
                     )
