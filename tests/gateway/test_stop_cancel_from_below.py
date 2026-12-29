@@ -19,9 +19,10 @@ import pytest
 
 import gateway.run as gateway_run
 from gateway import run_shutdown
+from gateway.config import Platform
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.shutdown_watchdog import disarm_after_teardown
-from tests.gateway.restart_test_helpers import make_restart_runner
+from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner
 
 GatewayRunner = gateway_run.GatewayRunner
 
@@ -239,3 +240,46 @@ def test_interrupted_stop_warning_carries_a_traceback(caplog):
     assert records, "the interrupted stop must be logged"
     assert records[0].exc_info is not None, "the interrupted-stop warning must carry the traceback"
     assert not done.is_set(), "an interrupted stop must leave the watchdog armed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", [
+    "agent_finalize",
+    "detached_launch",
+    "idle_cache_cleanup",
+    "completion_batches",
+    "adapter_disconnect",
+])
+async def test_adapter_disconnect_is_reached_after_a_cancel_from_below(phase):
+    """Each awaited step of the adapter teardown is cancelled from below in turn; every adapter must still disconnect."""
+    runner, first = make_restart_runner()
+    runner._restart_drain_timeout = 0.0
+    second = RestartTestAdapter()
+    runner.adapters[Platform.SLACK] = second
+    first.disconnect = AsyncMock(return_value=None)
+    second.disconnect = AsyncMock(return_value=None)
+    stop_kwargs = {"restart": True, "detached_restart": True} if phase == "detached_launch" else {}
+
+    if phase == "agent_finalize":
+        runner._finalize_shutdown_agents = AsyncMock(side_effect=asyncio.CancelledError())
+    elif phase == "detached_launch":
+        runner._launch_detached_restart_command = AsyncMock(side_effect=asyncio.CancelledError())
+    elif phase == "idle_cache_cleanup":
+        runner._agent_cache = {"idle-session": (MagicMock(), "sig")}
+        runner._agent_cache_lock = threading.Lock()
+        runner._cleanup_agent_resources_off_loop = AsyncMock(side_effect=asyncio.CancelledError())
+    elif phase == "completion_batches":
+        runner._cancel_process_completion_batch_tasks = AsyncMock(side_effect=asyncio.CancelledError())
+    else:  # adapter_disconnect: the first adapter's disconnect is cancelled, the second must still be reached
+        first.disconnect = AsyncMock(side_effect=asyncio.CancelledError())
+
+    persist = AsyncMock()
+    with _stop_env(runner, persist):
+        try:
+            await runner.stop(**stop_kwargs)
+        except asyncio.CancelledError:
+            pytest.fail(f"a cancel from below in the {phase} step aborted the stop")
+    assert persist.await_count == 1, f"the stop never reached persist after a cancel in {phase}"
+    assert second.disconnect.await_count == 1, (
+        f"the second adapter was not disconnected after a cancel from below in the {phase} step"
+    )
