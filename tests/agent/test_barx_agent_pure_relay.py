@@ -17,7 +17,7 @@ def relay(monkeypatch):
 
 @pytest.fixture
 def off(monkeypatch):
-    monkeypatch.setattr(rt, "_agent_cfg", lambda: {})
+    monkeypatch.setattr(rt, "_agent_cfg", dict)
 
 
 def test_relay_only_follows_runtime(relay):

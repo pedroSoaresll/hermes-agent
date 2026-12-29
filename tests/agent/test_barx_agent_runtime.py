@@ -554,7 +554,7 @@ def test_media_lines_report_files_that_were_not_attached(monkeypatch, tmp_path):
     cache.mkdir()
 
     def fake_run(cmd, **kw):
-        src, dst = cmd[-2], cmd[-1]
+        src, _dst = cmd[-2], cmd[-1]
         if src.endswith("missing.png"):
             raise rt.subprocess.CalledProcessError(1, cmd)
         (cache / src.rsplit("/", 1)[1]).write_text("x")
