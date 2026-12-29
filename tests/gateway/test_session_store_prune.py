@@ -15,6 +15,7 @@ tests pin the prune behaviour:
 """
 
 import json
+import logging
 import threading
 from datetime import datetime, timedelta
 from unittest.mock import patch
@@ -207,3 +208,93 @@ class TestGatewayConfigSerialization:
         cfg = GatewayConfig(session_store_max_age_days=30)
         restored = GatewayConfig.from_dict(cfg.to_dict())
         assert restored.session_store_max_age_days == 30
+
+
+class TestPruneExpiresStaleResumeMarkers:
+    """prune_old_entries expires a stale resume marker inside its own lock, through the locked helper (a nested
+    _update_entry would deadlock on the non-reentrant store lock), logs it, then prunes as before."""
+
+    @staticmethod
+    def _marked_idle(store, key: str, *, marked_age_s: float, idle_days: float = 60):
+        entry = _entry(key, age_days=idle_days)
+        entry.resume_pending = True
+        entry.resume_reason = "restart_timeout"
+        entry.last_resume_marked_at = datetime.now() - timedelta(seconds=marked_age_s)
+        store._entries[key] = entry
+        return entry
+
+    @staticmethod
+    def _prune_within(store, max_age_days: int, seconds: float = 5.0, **kwargs):
+        """Run prune on a worker thread: a deadlock fails the test instead of hanging the run."""
+        outcome = {}
+
+        def _run():
+            try:
+                outcome["removed"] = store.prune_old_entries(max_age_days, **kwargs)
+            except BaseException as exc:  # re-raised in the test thread below
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+        worker.join(seconds)
+        assert not worker.is_alive(), "prune_old_entries did not return: deadlock on the store lock"
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["removed"]
+
+    def test_prune_expires_a_stale_marker_first_and_returns_without_deadlock(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_AUTO_CONTINUE_FRESHNESS", "3600")
+        store = _make_store(tmp_path)
+        entry = self._marked_idle(store, "dm-stale", marked_age_s=7200)
+
+        removed = self._prune_within(store, 30)
+
+        assert removed == 1
+        assert "dm-stale" not in store._entries
+        assert entry.resume_pending is False
+        assert entry.resume_expired_at is not None
+        assert entry.resume_expired_reason
+
+    def test_prune_logs_each_expiry(self, tmp_path, monkeypatch, caplog):
+        monkeypatch.setenv("HERMES_AUTO_CONTINUE_FRESHNESS", "3600")
+        store = _make_store(tmp_path)
+        self._marked_idle(store, "dm-stale", marked_age_s=7200)
+
+        with caplog.at_level(logging.INFO, logger="gateway.session"):
+            self._prune_within(store, 30)
+
+        expiry_lines = [r.getMessage() for r in caplog.records
+                        if "dm-stale" in r.getMessage() and "expired" in r.getMessage()]
+        assert len(expiry_lines) == 1
+
+    def test_prune_keeps_a_fresh_marker_unexpired(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_AUTO_CONTINUE_FRESHNESS", "3600")
+        store = _make_store(tmp_path)
+        entry = self._marked_idle(store, "dm-fresh", marked_age_s=600)
+
+        self._prune_within(store, 30)
+
+        assert entry.resume_pending is True
+        assert entry.resume_expired_at is None
+
+    def test_prune_does_not_expire_a_session_with_a_running_turn(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_AUTO_CONTINUE_FRESHNESS", "3600")
+        store = _make_store(tmp_path)
+        entry = self._marked_idle(store, "dm-running", marked_age_s=7200)
+        entry.active_turn_token = "turn-token"
+
+        self._prune_within(store, 30)
+
+        assert entry.resume_pending is True
+        assert entry.resume_expired_at is None
+
+    def test_prune_kill_switch_off_leaves_markers_alone(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_AUTO_CONTINUE_FRESHNESS", "3600")
+        store = _make_store(tmp_path)
+        entry = self._marked_idle(store, "dm-stale", marked_age_s=7200)
+
+        removed = self._prune_within(store, 30, expire_stale_markers=False)
+
+        assert removed == 1
+        assert entry.resume_pending is True
+        assert entry.resume_expired_at is None
