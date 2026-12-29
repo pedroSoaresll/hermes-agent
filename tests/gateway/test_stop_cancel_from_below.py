@@ -54,54 +54,95 @@ def _stop_env(runner, persist: AsyncMock):
         yield stack
 
 
+def _fault_pre_teardown_mark(stack: contextlib.ExitStack, runner) -> None:
+    # Only the first mark (the pre-teardown one, before any notice) raises; the pre-drain mark runs for real.
+    real_mark = GatewayRunner._mark_running_sessions_resume_pending
+
+    async def mark_raises_before_teardown(self_, log_prefix):
+        if log_prefix.startswith("pre-teardown"):
+            raise asyncio.CancelledError()
+        return await real_mark(self_, log_prefix)
+
+    stack.enter_context(patch.object(GatewayRunner, "_mark_running_sessions_resume_pending",
+                                     mark_raises_before_teardown))
+
+
+def _fault_drain_gateway_runtime(stack: contextlib.ExitStack, runner) -> None:
+    stack.enter_context(patch("gateway.run_runtime.drain_gateway_runtime",
+                              AsyncMock(side_effect=asyncio.CancelledError())))
+
+
+def _fault_room_worker(stack: contextlib.ExitStack, runner) -> None:
+    runner._stop_hosted_room_worker = AsyncMock(side_effect=asyncio.CancelledError())
+
+
+def _fault_systemd_watchdog(stack: contextlib.ExitStack, runner) -> None:
+    runner._stop_systemd_watchdog = AsyncMock(side_effect=asyncio.CancelledError())
+
+
+def _fault_secondary_reconnect(stack: contextlib.ExitStack, runner) -> None:
+    runner._cancel_secondary_profile_reconnect_tasks = AsyncMock(side_effect=asyncio.CancelledError())
+
+
+def _fault_notify_sessions(stack: contextlib.ExitStack, runner) -> None:
+    runner._notify_active_sessions_of_shutdown = AsyncMock(side_effect=asyncio.CancelledError())
+
+
+def _fault_drain_active_work(stack: contextlib.ExitStack, runner) -> None:
+    stack.enter_context(patch.object(GatewayRunner, "_stop_drain_active_work",
+                                     AsyncMock(side_effect=asyncio.CancelledError())))
+
+
+def _fault_interrupt_remaining_work(stack: contextlib.ExitStack, runner) -> None:
+    # The step runs only when the drain timed out, so force that path and fault the step itself.
+    runner._drain_active_agents = AsyncMock(return_value=({}, True))
+    stack.enter_context(patch.object(GatewayRunner, "_stop_interrupt_remaining_work",
+                                     AsyncMock(side_effect=asyncio.CancelledError())))
+
+
+def _fault_settle_gateway_runtime(stack: contextlib.ExitStack, runner) -> None:
+    stack.enter_context(patch("gateway.run_runtime.settle_gateway_runtime",
+                              AsyncMock(side_effect=asyncio.CancelledError())))
+
+
+def _fault_finalize_agents_and_adapters(stack: contextlib.ExitStack, runner) -> None:
+    stack.enter_context(patch.object(GatewayRunner, "_stop_finalize_agents_and_adapters",
+                                     AsyncMock(side_effect=asyncio.CancelledError())))
+
+
+def _fault_release_runtime_state(stack: contextlib.ExitStack, runner) -> None:
+    # Raised inside the method body, after the background-task cancel and before the shutdown event is set
+    # (run_shutdown.py _stop_release_runtime_state). Patching the whole method would skip the event for any fix.
+    stack.enter_context(patch("gateway.run_watchers.drain_pending_cache_releases",
+                              MagicMock(side_effect=asyncio.CancelledError())))
+
+
+def _fault_quiesce_and_close_session_dbs(stack: contextlib.ExitStack, runner) -> None:
+    stack.enter_context(patch.object(GatewayRunner, "_stop_quiesce_and_close_session_dbs",
+                                     MagicMock(side_effect=asyncio.CancelledError())))
+
+
+_FAULTS = {
+    "pre_teardown_mark": _fault_pre_teardown_mark,
+    "drain_gateway_runtime": _fault_drain_gateway_runtime,
+    "room_worker": _fault_room_worker,
+    "systemd_watchdog": _fault_systemd_watchdog,
+    "secondary_reconnect": _fault_secondary_reconnect,
+    "notify_sessions": _fault_notify_sessions,
+    "drain_active_work": _fault_drain_active_work,
+    "interrupt_remaining_work": _fault_interrupt_remaining_work,
+    "settle_gateway_runtime": _fault_settle_gateway_runtime,
+    "finalize_agents_and_adapters": _fault_finalize_agents_and_adapters,
+    "release_runtime_state": _fault_release_runtime_state,
+    "quiesce_and_close_session_dbs": _fault_quiesce_and_close_session_dbs,
+}
+
+
 def _inject(stack: contextlib.ExitStack, runner, phase: str) -> None:
     """Make exactly one stop phase raise a CancelledError from below when it is reached."""
-    if phase == "pre_teardown_mark":
-        # Only the first mark (the pre-teardown one, before any notice) raises; the pre-drain mark runs for real.
-        real_mark = GatewayRunner._mark_running_sessions_resume_pending
-
-        async def mark_raises_before_teardown(self_, log_prefix):
-            if log_prefix.startswith("pre-teardown"):
-                raise asyncio.CancelledError()
-            return await real_mark(self_, log_prefix)
-
-        stack.enter_context(patch.object(GatewayRunner, "_mark_running_sessions_resume_pending",
-                                         mark_raises_before_teardown))
-    elif phase == "drain_gateway_runtime":
-        stack.enter_context(patch("gateway.run_runtime.drain_gateway_runtime",
-                                  AsyncMock(side_effect=asyncio.CancelledError())))
-    elif phase == "room_worker":
-        runner._stop_hosted_room_worker = AsyncMock(side_effect=asyncio.CancelledError())
-    elif phase == "systemd_watchdog":
-        runner._stop_systemd_watchdog = AsyncMock(side_effect=asyncio.CancelledError())
-    elif phase == "secondary_reconnect":
-        runner._cancel_secondary_profile_reconnect_tasks = AsyncMock(side_effect=asyncio.CancelledError())
-    elif phase == "notify_sessions":
-        runner._notify_active_sessions_of_shutdown = AsyncMock(side_effect=asyncio.CancelledError())
-    elif phase == "drain_active_work":
-        stack.enter_context(patch.object(GatewayRunner, "_stop_drain_active_work",
-                                         AsyncMock(side_effect=asyncio.CancelledError())))
-    elif phase == "interrupt_remaining_work":
-        # The step runs only when the drain timed out, so force that path and fault the step itself.
-        runner._drain_active_agents = AsyncMock(return_value=({}, True))
-        stack.enter_context(patch.object(GatewayRunner, "_stop_interrupt_remaining_work",
-                                         AsyncMock(side_effect=asyncio.CancelledError())))
-    elif phase == "settle_gateway_runtime":
-        stack.enter_context(patch("gateway.run_runtime.settle_gateway_runtime",
-                                  AsyncMock(side_effect=asyncio.CancelledError())))
-    elif phase == "finalize_agents_and_adapters":
-        stack.enter_context(patch.object(GatewayRunner, "_stop_finalize_agents_and_adapters",
-                                         AsyncMock(side_effect=asyncio.CancelledError())))
-    elif phase == "release_runtime_state":
-        # Raised inside the method body, after the background-task cancel and before the shutdown event is set
-        # (run_shutdown.py _stop_release_runtime_state). Patching the whole method would skip the event for any fix.
-        stack.enter_context(patch("gateway.run_watchers.drain_pending_cache_releases",
-                                  MagicMock(side_effect=asyncio.CancelledError())))
-    elif phase == "quiesce_and_close_session_dbs":
-        stack.enter_context(patch.object(GatewayRunner, "_stop_quiesce_and_close_session_dbs",
-                                         MagicMock(side_effect=asyncio.CancelledError())))
-    else:  # pragma: no cover - a typo in the parametrize list
+    if phase not in _FAULTS:  # pragma: no cover - a typo in the parametrize list
         raise AssertionError(f"unknown phase {phase}")
+    _FAULTS[phase](stack, runner)
 
 
 @pytest.mark.asyncio
@@ -257,6 +298,38 @@ async def test_interrupted_stop_warning_carries_a_traceback(caplog):
     assert not runner._shutdown_watchdog_done.is_set(), "an interrupted stop must leave the watchdog armed"
 
 
+def _adapter_fault_agent_finalize(runner, first) -> None:
+    runner._finalize_shutdown_agents = AsyncMock(side_effect=asyncio.CancelledError())
+
+
+def _adapter_fault_detached_launch(runner, first) -> None:
+    runner._launch_detached_restart_command = AsyncMock(side_effect=asyncio.CancelledError())
+
+
+def _adapter_fault_idle_cache_cleanup(runner, first) -> None:
+    runner._agent_cache = {"idle-session": (MagicMock(), "sig")}
+    runner._agent_cache_lock = threading.Lock()
+    runner._cleanup_agent_resources_off_loop = AsyncMock(side_effect=asyncio.CancelledError())
+
+
+def _adapter_fault_completion_batches(runner, first) -> None:
+    runner._cancel_process_completion_batch_tasks = AsyncMock(side_effect=asyncio.CancelledError())
+
+
+def _adapter_fault_adapter_disconnect(runner, first) -> None:
+    # The first adapter's disconnect is cancelled; the second adapter must still be reached.
+    first.disconnect = AsyncMock(side_effect=asyncio.CancelledError())
+
+
+_ADAPTER_FAULTS = {
+    "agent_finalize": _adapter_fault_agent_finalize,
+    "detached_launch": _adapter_fault_detached_launch,
+    "idle_cache_cleanup": _adapter_fault_idle_cache_cleanup,
+    "completion_batches": _adapter_fault_completion_batches,
+    "adapter_disconnect": _adapter_fault_adapter_disconnect,
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", [
     "agent_finalize",
@@ -275,18 +348,7 @@ async def test_adapter_disconnect_is_reached_after_a_cancel_from_below(phase):
     second.disconnect = AsyncMock(return_value=None)
     stop_kwargs = {"restart": True, "detached_restart": True} if phase == "detached_launch" else {}
 
-    if phase == "agent_finalize":
-        runner._finalize_shutdown_agents = AsyncMock(side_effect=asyncio.CancelledError())
-    elif phase == "detached_launch":
-        runner._launch_detached_restart_command = AsyncMock(side_effect=asyncio.CancelledError())
-    elif phase == "idle_cache_cleanup":
-        runner._agent_cache = {"idle-session": (MagicMock(), "sig")}
-        runner._agent_cache_lock = threading.Lock()
-        runner._cleanup_agent_resources_off_loop = AsyncMock(side_effect=asyncio.CancelledError())
-    elif phase == "completion_batches":
-        runner._cancel_process_completion_batch_tasks = AsyncMock(side_effect=asyncio.CancelledError())
-    else:  # adapter_disconnect: the first adapter's disconnect is cancelled, the second must still be reached
-        first.disconnect = AsyncMock(side_effect=asyncio.CancelledError())
+    _ADAPTER_FAULTS[phase](runner, first)
 
     persist = AsyncMock()
     with _stop_env(runner, persist):
