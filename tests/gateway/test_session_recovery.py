@@ -141,12 +141,13 @@ def test_key_with_no_row_is_a_plain_miss(tmp_path, real_db):
 
 def test_webhook_key_whose_latest_row_ended_webhook_complete_is_an_already_processed_miss(tmp_path, real_db):
     """The webhook session ended ``webhook_complete`` is not adoptable (P3), so the answer is a miss
-    that carries the fact the message was already processed; the boot sets the file aside at once."""
+    that carries the fact the message was already processed; the boot sets the file aside at once. The claim
+    needs a flush time to fence the row against (R1), so the flush time here is one the row started before."""
     key = "agent:main:webhook:alert:1"
     holder = real_db.holder()
     create_session(holder, "hook-1", "webhook", session_key=key)
     end_session(holder, "hook-1", "webhook_complete")
-    resolution = _store(tmp_path, real_db).resolve_session_id_for_key(key)
+    resolution = _store(tmp_path, real_db).resolve_session_id_for_key(key, not_after=4102444800)
     assert (resolution.outcome, resolution.webhook_completed) == (SessionLookup.MISS, True)
 
 

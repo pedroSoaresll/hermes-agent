@@ -37,7 +37,8 @@ class SessionResolution:
     ``webhook_completed`` is set for a MISS on a webhook key whose newest row ended ``webhook_complete``: the
     message was already processed, and adopting that ended session would resume it. That claim assumes the
     session which wrote ``webhook_complete`` processed the spooled message. The start-time fence supports it: a
-    row started after the flush cannot have processed the message, so it claims nothing. A message queued while
+    row started after the flush, or with no known start, cannot have processed the message, so it claims nothing;
+    with no flush time there is no fence, so no claim is made. A message queued while
     an earlier session on the same key was still running can still pass the fence and be set aside unreplayed.
     That is kept on purpose: the bytes stay on disk, the rename is reversible, and webhook messages are not
     replayed by design. ``error`` is set for LOOKUP_ERROR only: what the store raised, as ``ClassName: message``."""
@@ -56,11 +57,14 @@ def lookup_failure(exc: BaseException) -> str:
 
 
 def _started_after_flush(started_at: Any, not_after: Any) -> bool:
-    """Whether a row started after the flush, so it cannot be the origin of the flushed message. A flush time
-    that does not parse cannot be compared with, so it counts as after: nothing is adopted or claimed on a fence
-    that could not be read."""
-    if not_after is None or started_at is None:
+    """Whether a row started after the flush, so it cannot be the origin of the flushed message. No flush time
+    (``not_after`` None) is no fence to read, so nothing is fenced here: False, as on base. A start that is unknown
+    (``started_at`` None) or a flush time that does not parse cannot be compared with, so the row counts as after:
+    nothing is adopted or claimed on a fence that could not be read."""
+    if not_after is None:
         return False
+    if started_at is None:
+        return True
     try:
         flush_second = int(not_after)
     except (TypeError, ValueError, OverflowError):
@@ -364,8 +368,10 @@ class SessionRecoveryMixin:
             logger.debug("Session lookup failed for %s: %s", session_key, exc)
             return SessionResolution(SessionLookup.LOOKUP_ERROR, error=lookup_failure(exc))
         newest = next((entry.session for entry in entries if entry.session.session_key == session_key), None)
-        processed = newest is not None and newest.end_reason == "webhook_complete" and (
-            not _started_after_flush(newest.started_at, not_after))
+        # A processed claim needs a readable fence: a flush time, and a start that is known and not after it.
+        processed = (newest is not None and newest.end_reason == "webhook_complete" and not_after is not None
+                     and newest.started_at is not None
+                     and not _started_after_flush(newest.started_at, not_after))
         return SessionResolution(SessionLookup.MISS, webhook_completed=processed)
 
     def _recover_session_from_db(
