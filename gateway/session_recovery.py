@@ -318,8 +318,10 @@ class SessionRecoveryMixin:
         The routing map (``peek_session_id``) is authoritative: it names the session the message
         was actually routed to at shutdown. When ``sessions.json`` was pruned, fall back to the
         durable row under the exact key (the peer finder keeps the reset fence: rows ended only by
-        recoverable reasons match; explicit boundaries do not). A row started after the flush
-        (``started_at > not_after``) cannot be the origin and is a MISS. Never mints a session. ``store`` is
+        recoverable reasons match; explicit boundaries do not). With a flush time, a row started after it
+        (``started_at > not_after``), or with an unknown start, cannot be shown to be the origin and is a MISS;
+        so is an unparseable flush time. With no flush time there is no fence, so an adoptable row is FOUND,
+        as on origin/main. Never mints a session. ``store`` is
         the storage handle on the store owning the key, so the append lands in the right profile partition.
         When that store cannot be resolved (``_persistence_for_key`` fails closed for a profile without a
         reachable home) the answer is LOOKUP_ERROR even if the routing map knows the id: appending to the
@@ -357,8 +359,8 @@ class SessionRecoveryMixin:
     def _miss_for_key(self, store, *, platform: str, session_key: str, not_after: Optional[float]) -> SessionResolution:
         """A MISS for a key with no adoptable row. A webhook is the one kind already processed without a row to
         adopt: the finder skips rows ended ``webhook_complete``, so the newest row is read to tell that apart
-        from a key that has no row at all. A newest row started after the flush did not process the message,
-        so it is fenced here as the FOUND path fences a row."""
+        from a key that has no row at all. A processed claim needs a readable flush time, a known start, and a start
+        not after the flush; without all three the newest row claims nothing."""
         if platform != Platform.WEBHOOK.value:
             return SessionResolution(SessionLookup.MISS)
         try:

@@ -522,14 +522,13 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
     if not session_id:
         if resolution is not None and resolution.outcome is SessionLookup.LOOKUP_ERROR:
             # The store could not answer, which says nothing about the session: the file stays, however old.
-            detail = (resolution.error or "no detail")[:200]
+            detail = (resolution.error or "no detail").replace("\n", " ").replace("\r", " ")[:200]
             logger.warning("Cannot recover pending message for %s: the session lookup failed (%s); "
                            "the flush file is kept at %s for the next start", session_key, detail, path)
             return False
-        if resolution is not None and resolution.webhook_completed is True and payload.get("ts") is not None:
+        if resolution is not None and resolution.webhook_completed is True:
             # The webhook's session already ended webhook_complete, so the message was processed. Replaying it
-            # would resume that session, so it is set aside now rather than kept for a week. A payload with no
-            # flush time has no start-time fence to read, so its row shows nothing about this message.
+            # would resume that session, so it is set aside now rather than kept for a week.
             _set_aside_unclaimed(path, session_key, "already processed; not replayed")
             return False
         if _is_stale_spool_file(path):

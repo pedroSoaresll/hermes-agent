@@ -2,6 +2,7 @@
 session_key → session_id resolution (profile aware), as a three-way outcome."""
 
 import json
+import logging
 import os
 import time
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ import pytest
 
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
-from gateway.session_recovery import SessionLookup
+from gateway.session_recovery import SessionLookup, SessionResolution
 from gateway.shutdown_flush import QUARANTINE_SUFFIX, UNCLAIMED_SPOOL_MAX_AGE_DAYS, _recover_one_payload
 from persistence import ProfileScope
 from persistence.sqlite import SQLiteBackend
@@ -236,6 +237,23 @@ def test_lookup_error_names_the_store_exception_for_the_boot_warning(tmp_path):
     resolution = _store(tmp_path, db).resolve_session_id_for_key(key)
     assert resolution.outcome is SessionLookup.LOOKUP_ERROR
     assert "RuntimeError" in resolution.error and "database is locked" in resolution.error
+
+
+def test_boot_warning_for_a_multiline_lookup_error_stays_on_one_line(tmp_path, caplog):
+    """The boot WARNING carries the lookup failure on one line: newlines in the store's message become spaces
+    before the cap, so a multi-line error cannot split the log record. The flush file is still kept."""
+    key = "agent:main:telegram:dm:42"
+    path = tmp_path / "pending-multiline.json"
+    payload = {"session_key": key, "reason": "adapter_shutdown", "ts": 1700000000, "data": {"text": "alert text"}}
+    path.write_text(json.dumps(payload))
+    failing = SessionResolution(SessionLookup.LOOKUP_ERROR, error="OperationalError: database is\nlocked")
+    with caplog.at_level(logging.WARNING):
+        kept = _recover_one_payload(
+            None, path, payload, blocked_sessions={},
+            session_resolver=lambda session_key, not_after=None: failing)
+    assert kept is False and path.exists()
+    [warning] = [record.getMessage() for record in caplog.records if "session lookup failed" in record.getMessage()]
+    assert "OperationalError: database is locked" in warning and "\n" not in warning
 
 
 def test_webhook_without_flush_time_is_kept_then_set_aside_after_seven_days(tmp_path, real_db):
