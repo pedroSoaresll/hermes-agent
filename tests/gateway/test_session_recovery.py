@@ -101,6 +101,15 @@ def test_open_adoptable_row_resolves_to_found(tmp_path):
     assert (resolution.outcome, resolution.session_id, resolution.store) == (SessionLookup.FOUND, "open-row", db)
 
 
+def test_open_adoptable_row_without_flush_time_is_adopted(tmp_path):
+    """With no flush time there is no start-time fence to read, so an open row the finder returns is FOUND,
+    as on origin/main (its adoption check is skipped when ``not_after`` is None)."""
+    key = "agent:main:telegram:dm:42"
+    db = _FakeGatewayDB({key: {"id": "open-row", "started_at": 1700000000.0}})
+    resolution = _store(tmp_path, db).resolve_session_id_for_key(key, not_after=None)
+    assert (resolution.outcome, resolution.session_id, resolution.store) == (SessionLookup.FOUND, "open-row", db)
+
+
 def test_injected_db_error_in_the_finder_is_a_lookup_error_not_a_miss(tmp_path):
     """A read error while the finder runs is unknown, not 'no session': a miss would let the boot
     set the flush file aside, though the session may well exist."""
