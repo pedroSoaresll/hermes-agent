@@ -326,3 +326,24 @@ async def test_a_stop_that_begins_during_the_reconcile_housekeeping_lifts_no_ada
 
     retire.assert_not_awaited()
     hot_start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_swallowed_notice_cancel_is_logged_as_a_warning_with_a_traceback(caplog):
+    class SendCancelledFromBelow:
+        async def send(self, *_args, **_kwargs):
+            raise asyncio.CancelledError()
+
+    fmt = "Failed to send shutdown notification to %s:%s: %s"
+    with caplog.at_level(logging.DEBUG, logger="gateway.run"):
+        result = await GatewayShutdownMixin._send_notice_logged(
+            SendCancelledFromBelow(), "chat", "bye", "slack", fmt
+        )
+    assert result is False
+    run_records = [r for r in caplog.records if r.name == "gateway.run"]
+    warnings = [r for r in run_records if r.levelno >= logging.WARNING]
+    assert warnings, (
+        "a notice cancelled from below must be logged at WARNING, not debug: "
+        + repr([(r.levelname, r.getMessage()) for r in run_records])
+    )
+    assert warnings[0].exc_info is not None, "the swallowed notice cancel must carry its traceback"
