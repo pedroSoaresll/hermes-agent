@@ -12,13 +12,19 @@ _refusal_level: ContextVar[int] = ContextVar("profile_refusal_level", default=lo
 
 @contextmanager
 def background_profile_refusals():
-    """Refusals inside this block log at DEBUG. A background scan (goal re-kick, heartbeat restore) meets a
-    retired profile on every tick and reports it itself; the raise is unchanged, and live traffic keeps WARNING."""
+    """An unserved-target refusal inside this block logs at DEBUG (see refusal_log_level). A background scan
+    (goal re-kick, heartbeat restore) meets a retired profile on every tick and reports it itself. A resolver
+    fault still logs WARNING with its traceback, and the raise is unchanged; live traffic keeps WARNING."""
     token = _refusal_level.set(logging.DEBUG)
     try:
         yield
     finally:
         _refusal_level.reset(token)
+
+
+def refusal_log_level() -> int:
+    """The level an unserved-profile refusal logs at here: DEBUG inside ``background_profile_refusals()``."""
+    return _refusal_level.get()
 
 
 def _served_names(config) -> set:
@@ -68,8 +74,9 @@ def resolve_profile_home_for_source(runner, source) -> Path:
         raise
     except Exception as exc:
         if multiplexed and explicit_profile:
-            logger.log(_refusal_level.get(), "Refusing source %s/%s: profile %r could not be resolved",
-                       *where, explicit_profile, exc_info=True)
+            # A fault, not a retired profile: WARNING with its traceback in every mode.
+            logger.warning("Refusing source %s/%s: profile %r could not be resolved",
+                           *where, explicit_profile, exc_info=True)
             raise ProfileRouteRejected(explicit_profile, explicit_profile) from exc
         logger.warning(
             "Failed to resolve profile directory for source %s/%s (guild_id=%s), "

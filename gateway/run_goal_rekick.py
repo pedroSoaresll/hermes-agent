@@ -165,8 +165,8 @@ async def rekick_stalled_goals(runner: Any, *, now: float | None = None) -> int:
                 if entry.origin is None or not entry.session_id or getattr(entry, "suspended", False):
                     continue
                 try:
-                    source = runner._restored_source(entry)
-                    with background_profile_refusals():
+                    with background_profile_refusals():  # the restore re-pins the bot, which resolves the profile
+                        source = runner._restored_source(entry)
                         scope = runner._profile_scope_key_for_source(source)
                     by_scope.setdefault(scope, []).append((entry, source))
                 except ProfileRouteRejected as exc:

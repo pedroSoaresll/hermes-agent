@@ -206,7 +206,7 @@ def test_route_rejection_is_debug_only_for_the_unserved_target_under_the_backgro
 @pytest.mark.parametrize("fault", ["profile_exists", "served_names"])
 def test_a_resolver_fault_under_the_background_flag_is_still_a_warning_with_a_traceback(
         homes, monkeypatch, caplog, fault):
-    import hermes_cli.profiles as profiles
+    from hermes_cli import profiles
     from gateway import run_profile_home
     from gateway.profile_routing import ProfileRouteRejected
     from gateway.run_profile_home import background_profile_refusals
