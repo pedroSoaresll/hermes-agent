@@ -218,7 +218,7 @@ class SessionLifecycleMixin:
     def _mutate_all_entries_locked(self, mutate) -> int:
         """``_update_all_entries_locked``'s pass without the lock or the save: the caller holds ``_lock`` and saves.
         Live entries and held rows both get the verdict. Returns the count that changed."""
-        changed = sum(1 for entry in self._entries.values() if mutate(entry))
+        changed = sum(1 for entry in self._entries.values() if mutate(entry))  # ty: ignore[missing-attribute]  # SessionStore mixin
         held = getattr(self, "_unparsed_routes", None) or {}
         for key, data in list(held.items()):  # a held row gets the verdict now, on disk too
             updated = _apply_to_held_row(data, mutate)

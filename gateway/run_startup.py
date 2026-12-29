@@ -1581,7 +1581,7 @@ class GatewayStartupMixin:
         # Expire stale resume markers before the resume pass reads them. Crash recovery (_start_recover_previous_run)
         # has already re-armed the turns it should, and a re-armed turn carries a fresh mark, so the sweep keeps it.
         with _log_suppressed(logging.WARNING, "Resume-pending sweep on startup failed: %s"):
-            await self._sweep_stale_resume_pending()
+            await self._sweep_stale_resume_pending()  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         # Auto-resume restart-interrupted sessions (ledger-answered ones were cleared above); a failed
         # auto-resume stays visible on the next user message.
         self._schedule_resume_pending_sessions()

@@ -2060,7 +2060,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             try:
                 GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
             except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
+                task = asyncio.current_task()
+                if task is None or task.cancelling():
                     raise
                 logger.warning("Gateway stop phase quiesce_and_close_session_dbs was cancelled from below; "
                                "the stop continues", exc_info=True)

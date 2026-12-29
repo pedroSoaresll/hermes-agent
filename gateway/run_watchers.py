@@ -94,8 +94,8 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
         # Expire stale resume markers on this 300 s pass (boot runs the first one, before the resume pass).
         try:
             await self._sweep_stale_resume_pending()
-        except Exception as e:
-            logger.debug("Resume-pending sweep failed: %s", e)
+        except Exception:
+            logger.warning("Resume-pending sweep failed", exc_info=True)
         # Prune stale SessionStore entries: the dict + sessions.json otherwise grow unbounded.
         prune_ts = getattr(self, "_last_session_store_prune_ts", 0.0)  # tests may omit
         if time.time() - prune_ts > _SESSION_STORE_PRUNE_INTERVAL:
@@ -129,7 +129,7 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
         recovery and before the resume pass, and on each housekeeping pass. A session with a running agent is skipped."""
         from datetime import datetime
         from gateway.session_lifecycle import auto_continue_freshness_window
-        expired = await self.async_session_store.sweep_stale_resume_pending(
+        expired = await self.async_session_store.sweep_stale_resume_pending(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             datetime.now(), auto_continue_freshness_window(),
             is_running=self._session_has_running_agent,
             enabled=self._resume_pending_sweep_enabled())
