@@ -283,3 +283,31 @@ async def test_adapter_disconnect_is_reached_after_a_cancel_from_below(phase):
     assert second.disconnect.await_count == 1, (
         f"the second adapter was not disconnected after a cancel from below in the {phase} step"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_begins_during_the_reconcile_housekeeping_lifts_no_adapter():
+    from types import SimpleNamespace
+
+    from gateway.run_platform_reconcile import PlatformReconcileHeld
+
+    runner, _adapter = make_restart_runner()  # the Telegram adapter is live
+    # An earlier attempt built Telegram; the config no longer wants it, so the plan stops it.
+    runner._primary_build_prints = {Platform.TELEGRAM: MagicMock()}
+    retire = AsyncMock()
+    hot_start = AsyncMock()
+    runner._retire_primary_platform = retire
+    runner._hot_start_primary_platforms = hot_start
+
+    async def housekeeping_while_a_stop_begins(_load):
+        runner._stop_task = MagicMock()  # the stop begins while the reconcile waits in the executor
+        return SimpleNamespace(platforms={}), {}, set(), [], None
+
+    runner._run_housekeeping_in_executor = housekeeping_while_a_stop_begins
+    try:
+        await runner._apply_primary_platform_plan("watcher")
+    except PlatformReconcileHeld:
+        pass
+
+    retire.assert_not_awaited()
+    hot_start.assert_not_awaited()
