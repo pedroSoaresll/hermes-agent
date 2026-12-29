@@ -6,6 +6,7 @@ goal was never resumed and never paused. Real SessionStore, real per-profile sto
 """
 import asyncio
 import logging
+import shutil
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -342,8 +343,7 @@ async def test_a_profile_served_again_is_scanned_and_warns_again_once_retired_ag
     assert len(_warnings_naming(caplog, 'retired-x')) == 1  # served: nothing refused, nothing new to say
 
     serving['on'] = False
-    (profile_dir / 'config.yaml').unlink()
-    profile_dir.rmdir()
+    shutil.rmtree(profile_dir)  # the served phase bootstrapped the whole profile home, not only config.yaml
     with _profile_runtime_scope(t.home):
         await rekick_stalled_goals(t.runner, now=t.now + 1400)
     assert len(_warnings_naming(caplog, 'retired-x')) == 2  # retired again: one more warning, then quiet
@@ -371,3 +371,79 @@ async def test_heartbeat_restore_skips_a_retired_profile_without_a_warning(retir
     caplog.set_level(logging.WARNING, logger='gateway.run')
     await restore_heartbeat_watches(t.runner)
     assert _warnings_naming(caplog, 'retired-x') == []
+
+
+@pytest.fixture
+def transport_pinned_retired_profile(two_profiles):
+    """A stalled goal bound to a retired profile whose routing entry persisted the receiving bot
+    (``transport_profile``). The restore re-pins that bot before the scope key is derived."""
+    from gateway.session_identity import identity_of, resolve_identity
+
+    t = two_profiles
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id='chat', thread_id='pinned', scope_id='workspace')
+    resolve_identity(source, runner=t.runner, transport_profile='default')
+    source.profile = 'retired-x'
+    with _profile_runtime_scope(t.home):
+        entry = t.runner.session_store.get_or_create_session(source)
+        GoalManager(entry.session_id).set('ship pinned')
+    t.runner.session_store.close_all_db_handles()
+    # A restart: the origin comes back from disk, unpinned, as a restored row does.
+    t.runner.session_store = SessionStore(t.home / 'sessions', t.runner.config)
+    (restored,) = [e for e in t.runner.session_store.list_sessions() if e.session_id == entry.session_id]
+    assert restored.transport_profile == 'default' and identity_of(restored.origin) is None
+    t.sids['pinned'] = entry.session_id
+    return t
+
+
+@pytest.mark.asyncio
+async def test_a_transport_pinned_retired_session_costs_no_refusal_warning_across_scans(
+        transport_pinned_retired_profile, caplog):
+    from gateway.run_goal_rekick import rekick_stalled_goals
+
+    t = transport_pinned_retired_profile
+    caplog.set_level(logging.WARNING, logger='gateway.run')
+    with _profile_runtime_scope(t.home):
+        for i in range(2):
+            await rekick_stalled_goals(t.runner, now=t.now + i * 700)
+    assert [r for r in caplog.records if r.exc_info] == []
+    assert len(_warnings_naming(caplog, 'retired-x')) == 1  # the scan's one line for the profile, nothing from restore
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_restore_with_a_transport_pinned_retired_session_logs_no_refusal_warning(
+        transport_pinned_retired_profile, caplog, monkeypatch):
+    from gateway import run_idle_gates
+    from gateway.run_heartbeat_restore import restore_heartbeat_watches
+
+    t = transport_pinned_retired_profile
+    monkeypatch.setattr(run_idle_gates, 'profile_has_active_heartbeat', lambda home: True)
+    caplog.set_level(logging.WARNING, logger='gateway.run')
+    await restore_heartbeat_watches(t.runner)
+    assert _warnings_naming(caplog, 'retired-x') == []
+
+
+@pytest.mark.asyncio
+async def test_a_scan_fault_inside_the_background_block_does_not_leak_into_live_refusals(
+        retired_profile, caplog, monkeypatch):
+    from gateway.profile_routing import ProfileRouteRejected
+    from gateway.run_goal_rekick import rekick_stalled_goals
+
+    t = retired_profile
+    real = t.runner._restored_source
+
+    def broken(entry):
+        if entry.origin is not None and entry.origin.thread_id == 'work':
+            raise RuntimeError('restore exploded')
+        return real(entry)
+
+    monkeypatch.setattr(t.runner, '_restored_source', broken)
+    with _profile_runtime_scope(t.home):
+        await rekick_stalled_goals(t.runner, now=t.now)  # the fault leaves the background block by its exception
+    caplog.clear()
+    caplog.set_level(logging.DEBUG, logger='gateway.run')
+    live = SessionSource(platform=Platform.TELEGRAM, chat_id='chat', thread_id='live', profile='retired-x',
+                         scope_id='workspace')
+    with pytest.raises(ProfileRouteRejected):
+        t.runner._profile_scope_key_for_source(live)
+    refusals = [r for r in caplog.records if 'Refusing source' in r.getMessage()]
+    assert [r.levelno for r in refusals] == [logging.WARNING]
