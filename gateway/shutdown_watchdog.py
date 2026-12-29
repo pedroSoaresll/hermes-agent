@@ -19,6 +19,7 @@ import os
 import sys
 import threading
 import time
+from contextvars import ContextVar
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional
@@ -31,6 +32,10 @@ from hermes_constants import get_hermes_home, get_process_hermes_home
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
+
+# The stop phase entered last (OPS-80): each guarded phase of the stop sets it, so an interrupted stop can name the
+# phase it was in. It is per task, so it is read in the stop's own task.
+stop_phase: ContextVar[str] = ContextVar("gateway_stop_phase", default="")
 
 # Extra leash beyond ``agent.restart_drain_timeout`` so a slow-but-progressing drain survives.
 # Matches the issue #66892 suggested hardening.
@@ -472,7 +477,7 @@ def arm_shutdown_watchdog(
         _write_watchdog_dump(target, delay_s=delay, snapshot=snapshot)
         with contextlib.suppress(Exception):
             logger.critical("Shutdown watchdog fired after %.0fs — forcing process exit "
-                            "(asyncio drain path appears wedged; see %s)", delay, target)
+                            "(the stop did not finish within its leash; see %s)", delay, target)
         for stream in (sys.stdout, sys.stderr):
             with contextlib.suppress(Exception):
                 stream.flush()
@@ -519,8 +524,10 @@ def disarm_after_teardown(done_event: threading.Event, shutdown_event: Optional[
             logger.exception("Gateway stop failed; the shutdown watchdog stays armed to force the exit")
         raise
     except BaseException as exc:
-        logger.warning("Gateway stop interrupted (%s); the shutdown watchdog stays armed to force the exit",
-                       type(exc).__name__)
+        # exc_info: the traceback shows the code that was cut short; the phase names the step of the stop (OPS-80).
+        phase = stop_phase.get()
+        logger.warning("Gateway stop interrupted (%s); the shutdown watchdog stays armed to force the exit%s",
+                       type(exc).__name__, f" (phase: {phase})" if phase else "", exc_info=True)
         raise
     done_event.set()
 
