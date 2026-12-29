@@ -347,3 +347,21 @@ async def test_a_swallowed_notice_cancel_is_logged_as_a_warning_with_a_traceback
         + repr([(r.levelname, r.getMessage()) for r in run_records])
     )
     assert warnings[0].exc_info is not None, "the swallowed notice cancel must carry its traceback"
+
+
+@pytest.mark.asyncio
+async def test_a_swallowed_cancel_is_distinguishable_from_a_normal_completion():
+    from gateway.run_shutdown import _survive_cancel_from_below
+
+    async def phase_completes():
+        return None
+
+    async def phase_cancelled_from_below():
+        raise asyncio.CancelledError()
+
+    normal = await _survive_cancel_from_below("probe", phase_completes())
+    swallowed = await _survive_cancel_from_below("probe", phase_cancelled_from_below())
+    assert swallowed != normal, (
+        "a phase cut short by a swallowed cancel returns the same value as one that completed, "
+        f"so a caller cannot tell them apart: normal={normal!r} swallowed={swallowed!r}"
+    )
