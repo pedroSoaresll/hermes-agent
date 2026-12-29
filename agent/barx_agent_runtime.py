@@ -10,6 +10,7 @@ resumed on every later message. No fallback: a failed run is reported, never ret
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import hashlib
 import json
@@ -123,6 +124,38 @@ def conversation_key(agent: Any) -> tuple[str, str]:
     platform = str(getattr(agent, "platform", "") or "")
     priority = "batch" if platform in ("cron", "webhook") else "interactive"
     return (session_key or f"hermes:{getattr(agent, 'session_id', '') or 'default'}"), priority
+
+
+# barx-agent answers within its own ``side_forks.decide_seconds`` (90 s); past this it is not answering at all.
+_SIDE_TIMEOUT_S = 150.0
+
+
+def side_requests_enabled() -> bool:
+    """``agent.barx_agent.side_requests: true``: a message sent while a Slack thread's turn runs is offered to a fork first."""
+    return runtime_enabled() and (_agent_cfg().get("barx_agent") or {}).get("side_requests") is True
+
+
+async def offer_side_request(session_key: str, chat_id: Any, text: str) -> bool:
+    """True when a fork of the running session answers this message in the thread (``barx-agent side``), so it must not be
+    queued. False on every other outcome: it belongs to the running work, or the offer failed. barx-agent owns the message
+    from exit 0 on, also when the fork gives it back later."""
+    from agent import barx_code_channels
+    key = barx_code_channels.origin_key(chat_id) or session_key
+    argv = [*_command(), "side", "--key", key, *(["--place", session_key] if key != session_key else [])]
+    child = None
+    try:
+        child = await asyncio.create_subprocess_exec(
+            *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        _, stderr = await asyncio.wait_for(child.communicate(text.encode("utf-8")), _SIDE_TIMEOUT_S)
+    except (TimeoutError, OSError) as exc:
+        logger.warning("barx-agent side offer for %s failed: %s", key, exc or type(exc).__name__)
+        if child is not None and child.returncode is None:
+            with suppress(ProcessLookupError):
+                child.kill()
+            await child.wait()
+        return False  # queued: answered twice at worst, never lost
+    logger.info("barx-agent side key=%s taken=%s %s", key, child.returncode == 0, stderr.decode(errors="replace").strip()[-200:])
+    return child.returncode == 0
 
 
 def _text_of(content: Any) -> str:
