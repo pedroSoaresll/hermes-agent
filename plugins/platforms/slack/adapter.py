@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -42,6 +43,8 @@ from agent.compression_marker import ELISION_MARKER_MAX_LEN, elide
 from agent.i18n import t
 from agent.retry_utils import parse_retry_after_seconds
 from agent.secret_scope import get_secret
+from agent.barx_code_channels import (
+    is_code_channel, is_known as is_known_channel, origin_key as code_channel_origin, remember as remember_channel)
 from gateway.config import Platform, PlatformConfig
 from gateway.approval_actor import approval_refusal, clarify_refusal, refusal_text, slash_confirm_refusal
 from gateway.platforms._shared import (
@@ -284,6 +287,14 @@ class _ThreadContextCache:
 _AGENT_SESSIONS_SUPPORTED: Optional[bool] = None
 
 
+# The Jira poller runs a card outside this process. barx-slack's stop contract: ``<registry>/<sha256(session)>.stop``
+# asks it to stop (it drops a stale marker before each run). barx-agent holds ``<sha256(session)[:24]>.lock`` while
+# a run of that session is alive.
+_CODE_CHANNEL_REGISTRY = os.environ.get("BARX_SLACK_REGISTRY") or "/var/lib/barx-agent/code-channels"
+_BARX_AGENT_LOCKS_DIR = "/var/lib/barx-agent/locks"
+_JIRA_ISSUE_KEY = re.compile(r"[A-Z][A-Z0-9_]{1,15}-[0-9]{1,9}")
+
+
 def _sdk_supports_agent_sessions() -> bool:
     """Whether the installed slack-sdk ships the Agent Sessions API.
 
@@ -346,7 +357,12 @@ class _NativeTaskCardStream:
     # ``plan`` groups steps in one plan block (2+ steps, doc 45 §16.3); ``timeline`` renders a
     # single action as one task card. Fixed at chat.startStream; an expiry reopen reuses it.
     task_display_mode: str = "plan"
+    started_at: float = 0.0  # monotonic time of the current chat.startStream
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # task id -> complete/error chunk Slack accepted. ``carried`` is the part of it that sits on
+    # earlier cards of this turn: they stay in the thread, so a replacement card never repeats it.
+    finished: dict[str, dict[str, Any]] = field(default_factory=dict)
+    carried: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def check_slack_requirements() -> bool:
@@ -1041,6 +1057,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     _STATUS_RETRY_MAX_SECONDS = 300.0  # ceiling for a server-supplied Retry-After
     _APPROVAL_RESOLVED_MAX = _CLARIFY_RESOLVED_MAX = _ACTIVE_STATUS_THREADS_MAX = 1000
     _CLARIFY_MESSAGE_MAX = 1000
+    _RETRY_EVENTS_MAX = 50
     # Tighter cap than the approval/clarify dicts: each entry holds the
     # full provider list, and a picker is only live for minutes.
     _MODEL_PICKER_STATE_MAX = 100
@@ -1093,6 +1110,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # clarify_id → (channel_id, message_ts, rendered_question) so the gateway can retire a
         # card whose clarify ended without a click (timeout, reset, superseding prose).
         self._clarify_messages: dict[str, tuple[str, str, str]] = {}
+        # Failed-turn retry buttons: message ts -> the inbound event to replay.
+        self._retry_events: dict[str, Any] = {}
         # Model picker state keyed by workspace message marker (team_id, ts) →
         # picker context (providers, session_key, on_model_selected, stage).
         # Mirrors _approval_resolved / _clarify_resolved: bounded, and the
@@ -1720,6 +1739,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             self._app.action(_action_id)(self._handle_slash_confirm_action)
         self._app.action("hermes_feedback")(self._handle_feedback_action)
         self._app.action(re.compile(r"^hermes_link_\d+$"))(self._handle_link_button_action)
+        self._app.action("hermes_retry")(self._handle_retry_action)
         # Clarify buttons (approval/clarify_gateway.py); indexed action IDs because
         # Block Kit requires unique IDs within an actions block.
         self._app.action(re.compile(r"^hermes_clarify_choice_\d+$"))(self._handle_clarify_action)
@@ -2110,7 +2130,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     def _native_task_card_key(
         self, chat_id: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]]
     ) -> Optional[tuple[str, str, str]]:
-        thread_ts = self._resolve_thread_ts(reply_to, metadata)
+        thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
         if not thread_ts:
             return None
         return self._workspace_thread_key(
@@ -2140,6 +2160,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         key = self._native_task_card_key(chat_id, reply_to, metadata)
         if key is None:
             return SendResult(success=False, error="No Slack thread target")
+        # extra.task_display_mode pins one look for every turn: "timeline" (task cards interleaved with
+        # text, Slack's code-channel look) or "plan" (one plan block); unset keeps the gateway's choice.
+        _forced = str(self.config.extra.get("task_display_mode") or "").strip().lower()
+        task_display_mode = _forced if _forced in {"plan", "timeline"} else task_display_mode
         mode = task_display_mode if task_display_mode in {"plan", "timeline"} else "plan"
         stream = self._native_task_card_streams.get(key)
         if stream is None or stream.stopped:
@@ -2152,12 +2176,28 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 return SendResult(success=False, error="Progress stream already stopped")
             try:
                 client = self._get_client(chat_id, team_id=stream.team_id)
+                frame = [self._task_update_chunk(task) for task in tasks]
+                unsent = [row for row in frame if stream.finished.get(row["id"]) != row]
+                rotate = bool(stream.stream_ts) and time.monotonic() - stream.started_at > self._STREAM_ROTATE_SECONDS
+                if not unsent and (rotate or not stream.stream_ts):  # never open a card with no news
+                    return SendResult(success=True, message_id=stream.stream_ts or None)
+                if rotate:
+                    # Slack ends a stream after 10 minutes (and was seen sealing near 5). Stop it
+                    # ourselves with session_status=processing, so the session stays "working",
+                    # and continue on a fresh card with the rows not yet shown finished.
+                    with contextlib.suppress(Exception):
+                        await client.api_call("chat.stopStream", json={
+                            "channel": chat_id, "ts": stream.stream_ts, "session_status": "processing"})
+                    stream.stream_ts = ""
                 if not stream.stream_ts:
                     await self._start_native_task_card_stream(client, stream, metadata)
+                rows = [row for row in frame if stream.carried.get(row["id"]) != row]
+                if not rows:
+                    return SendResult(success=True, message_id=stream.stream_ts)
                 chunks: list[dict[str, Any]] = []
                 if stream.task_display_mode == "plan":
                     chunks.append({"type": "plan_update", "title": str(title)[:256]})
-                chunks.extend(self._task_update_chunk(task) for task in tasks)
+                chunks.extend(rows)
                 # chunks-only: Slack rejects markdown_text alongside chunks
                 # (cannot_provide_both_markdown_text_and_chunks, #87743); the gateway owns
                 # the editable-text fallback rail that fallback_text feeds when this call fails.
@@ -2173,21 +2213,33 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     # Slack seals a native stream server-side after a few minutes of a long
                     # turn (live-observed at ~5m20s, 2026-09-16; the lifetime is not
                     # documented). The sealed message is a regular message now, so reopen a
-                    # fresh card in the same thread. Every frame already carries the FULL
-                    # visible projection, so nothing is lost; the user sees the card
-                    # continue instead of degrading to text bubbles. One reopen per update:
-                    # a second rejection is a real failure.
+                    # fresh card in the same thread. The rows already shown finished stay on
+                    # the sealed message and this update's rows move on, so nothing is lost;
+                    # the user sees the card continue instead of degrading to text bubbles.
+                    # One reopen per update: a second rejection is a real failure.
                     logger.info(
                         "[Slack] Native task-card stream %s sealed or unresolved (stale ts); "
                         "reopening a fresh card in thread %s", stream.stream_ts, stream.thread_ts)
                     stream.stream_ts = ""
+                    if not unsent:
+                        return SendResult(success=True)
                     await self._start_native_task_card_stream(client, stream, metadata)
+                    chunks = [c for c in chunks if c["type"] != "task_update" or c in unsent]
+                    rows = unsent
                     await client.api_call(
                         "chat.appendStream", json={"channel": chat_id, "ts": stream.stream_ts, "chunks": chunks})
+                for row in rows:
+                    stream.carried.pop(row["id"], None)  # a changed row now lives on this card too
+                    if row["status"] in {"complete", "error"}:
+                        stream.finished[row["id"]] = row
+                    else:
+                        stream.finished.pop(row["id"], None)
                 return SendResult(success=True, message_id=stream.stream_ts)
             except Exception as exc:  # pragma: no cover - defensive logging
                 logger.error("[Slack] Native task-card progress error: %s", exc, exc_info=True)
                 return SendResult(success=False, error=str(exc), retryable=True)
+
+    _STREAM_ROTATE_SECONDS = 240.0  # restart a card stream well before Slack's limit
 
     @staticmethod
     async def _start_native_task_card_stream(
@@ -2210,16 +2262,27 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             stream.stream_ts = str(result.get("ts") or result.get("message_ts") or "")
         if not stream.stream_ts:
             raise RuntimeError("Slack startStream returned no stream timestamp")
+        stream.started_at = time.monotonic()
+        stream.carried = dict(stream.finished)
 
     @staticmethod
     def _task_update_chunk(task: dict[str, str]) -> dict[str, Any]:
         """One ``task_update`` stream chunk; unknown statuses coerce to ``in_progress``."""
         status = str(task.get("status") or "in_progress")
-        status = status if status in {"in_progress", "complete", "error"} else "in_progress"
+        status = status if status in {"pending", "in_progress", "complete", "error"} else "in_progress"
         task_id = str(task.get("id") or task.get("task_id") or "task")
-        return {
+        chunk: dict[str, Any] = {
             "type": "task_update", "id": task_id, "title": str(task.get("title") or task_id)[:256],
             "status": status}
+        # Result summary under the row ("3 results found", a file name) and source links.
+        for key, limit in (("details", 300), ("output", 300)):
+            if task.get(key):
+                chunk[key] = str(task[key])[:limit]
+        if isinstance(task.get("sources"), list) and task["sources"]:
+            chunk["sources"] = [
+                {"type": "url", "text": str(src.get("text") or src.get("url"))[:80], "url": str(src["url"])}
+                for src in task["sources"][:5] if isinstance(src, dict) and src.get("url")]
+        return chunk
 
     async def _stop_native_task_card_stream(
         self, key: tuple[str, str, str], stream: _NativeTaskCardStream) -> None:
@@ -2310,7 +2373,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 # "(empty)" final responses are filtered upstream), the assistant thread status must not
                 # stay stuck on "is thinking..." (#24117).
                 return SendResult(success=True)
-            thread_ts = self._resolve_thread_ts(reply_to, metadata)
+            thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
             last_result = await self._post_long_output_as_canvas(chat_id, team_id, content, thread_ts)
             if last_result is None:
                 last_result = await self._post_chunks(chat_id, team_id, content, formatted, thread_ts)
@@ -2451,7 +2514,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return SendResult(success=False, error="chat_id and user_id are required")
         try:
             formatted = self.format_message(content)
-            thread_ts = self._resolve_thread_ts(reply_to, metadata)
+            thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
             kwargs = {"channel": chat_id, "user": user_id, "text": formatted, "mrkdwn": True}
             if thread_ts:
                 kwargs["thread_ts"] = thread_ts
@@ -2475,7 +2538,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         during long retry loops. The first call posts and the message ts is remembered; subsequent calls
         with the same (channel, thread, status_key) edit that message in place via ``chat.update``.
         """
-        thread_ts = self._resolve_thread_ts(None, metadata) or ""
+        thread_ts = self._resolve_thread_ts(None, metadata, chat_id) or ""
         key = (str(chat_id), str(thread_ts), str(status_key))
         cached_id = self._status_message_ids.get(key)
         if cached_id is not None:
@@ -2569,13 +2632,18 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         "method_deprecated", "not_authed", "streaming_not_allowed")
 
     def supports_draft_streaming(
-        self, chat_type: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> bool:
+        self, chat_type: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
+        chat_id: Optional[str] = None) -> bool:
         """Return whether Slack's native stream can preserve configured behavior."""
         if self._native_stream_unsupported:
             return False
         # chat.*Stream has no unfurl controls; configured unfurl behavior needs
         # the edit-based transport whose chat.postMessage carries them.
         if _slack_unfurl_kwargs(self.config.extra):
+            return False
+        # chat.startStream requires a thread_ts, which a flat code-channel reply has none of.
+        md = metadata or {}
+        if is_code_channel(chat_id) and not self._resolve_thread_ts(md.get("message_id"), md, chat_id):
             return False
         return self._app is not None
 
@@ -2702,7 +2770,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         md = metadata or {}
         team_id = self._metadata_team_id(md) or self.scope_id_for_chat(chat_id) or ""
         return self._workspace_thread_key(
-            team_id, chat_id, str(self._resolve_thread_ts(None, md) or ""))
+            team_id, chat_id, str(self._resolve_thread_ts(None, md, chat_id) or ""))
 
     @staticmethod
     def _mrkdwn_insensitive(text: str) -> str:
@@ -2759,7 +2827,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # _channel_team, which can differ (one is empty before the first inbound event), so
             # match on channel and thread.
             for _k, _entry in list(self._active_status_threads.items()):
-                if _k[1:] == key[1:] and isinstance(_entry, dict):
+                same_thread = _k[2] == key[2] or (not _k[2] and is_code_channel(_k[1]))
+                if _k[1] == key[1] and same_thread and isinstance(_entry, dict):
                     _entry["next_due"] = None
                     _entry["gen"] = _entry.get("gen", 0) + 1
 
@@ -2850,11 +2919,18 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # Same synthetic-thread guard as sending: with reply_in_thread=false thread_id is the
             # message's own ts, and setStatus on it would open an assistant thread prematurely.
             thread_ts = self._resolve_thread_ts(
-                reply_to=metadata.get("message_id"), metadata=metadata)
-        if not thread_ts:
-            return  # Can only set status in a thread context
+                reply_to=metadata.get("message_id"), metadata=metadata, chat_id=chat_id)
         team_id = self._metadata_team_id(metadata) or self._channel_team.get(chat_id, "")
-        status_key = self._workspace_thread_key(team_id, chat_id, str(thread_ts))
+        if not thread_ts and not chat_id.startswith("D"):
+            await self._refresh_code_channel(chat_id, team_id)
+        # A code channel has one channel-level status (no thread_ts); the legacy status API needs a thread.
+        flat = is_code_channel(chat_id) and _sdk_supports_agent_sessions()
+        if flat:
+            thread_ts = ""
+        elif not thread_ts:
+            return  # Can only set status in a thread context
+        status_key = ((str(team_id or ""), str(chat_id), "") if flat
+                      else self._workspace_thread_key(team_id, chat_id, str(thread_ts)))
         _status_started: Optional[float] = None
         if status_key:
             # Keep the first start time across _keep_typing refreshes so long turns show elapsed
@@ -2938,7 +3014,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         when it sent one, else the default backoff)."""
         try:
             _set_status = _session_status_method(self._get_client(chat_id, team_id=team_id))
-            await _set_status(channel_id=chat_id, thread_ts=thread_ts, status=status)
+            thread = {"thread_ts": thread_ts} if thread_ts else {}  # code channels: omitted
+            await _set_status(channel_id=chat_id, status=status, **thread)
             return None
         except Exception as e:
             code = _slack_error_code(e)
@@ -2979,6 +3056,15 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if metadata:
             requested_thread_ts = str(metadata.get("thread_id") or metadata.get("thread_ts") or "")
         requested_team_id = self._metadata_team_id(metadata)
+        if is_code_channel(chat_id) and _sdk_supports_agent_sessions():
+            # Channel-level status: clear it whatever thread the caller named, tracked or not.
+            flat_keys = [k for k in self._active_status_threads if k[1] == str(chat_id) and not k[2]
+                         and (not requested_team_id or k[0] in (requested_team_id, ""))]
+            entries = [self._active_status_threads.pop(k) for k in flat_keys]
+            team_id = (requested_team_id or next((e["team_id"] for e in entries if e.get("team_id")), "")
+                       or self._channel_team.get(chat_id, ""))
+            await self._clear_status(chat_id, team_id, "")
+            return
         active = None
         ambiguous_tracked = False
         if requested_thread_ts and requested_team_id:
@@ -3011,6 +3097,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             thread_ts = requested_thread_ts
         if not thread_ts:
             return
+        await self._clear_status(chat_id, team_id, thread_ts)
+
+    async def _clear_status(self, chat_id: str, team_id: str, thread_ts: str) -> None:
+        """Move the session off processing; ``thread_ts`` is "" for a code channel."""
         _clear = "active" if _sdk_supports_agent_sessions() else ""
         _retry = await self._set_thread_status(chat_id, team_id, thread_ts, _clear, "clear failed")
         if _retry is not None and _sdk_supports_agent_sessions():
@@ -3022,8 +3112,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         the thread on ``processing`` until Slack's one-hour timeout."""
         async def _retry() -> None:
             await asyncio.sleep(delay)
-            if any(self._workspace_thread_key(t, chat_id, thread_ts) in self._active_status_threads
-                   for t in {team_id, ""}):
+            if any((str(t or ""), str(chat_id), thread_ts) in self._active_status_threads for t in {team_id, ""}):
                 return  # a new turn started: it owns the status now
             await self._set_thread_status(chat_id, team_id, thread_ts, "active", "clear retry failed")
 
@@ -3108,14 +3197,40 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return event.get("user") not in self._slack_api_human_users()
         return False
 
+    async def _refresh_code_channel(self, channel_id: str, team_id: str) -> None:
+        """Learn whether ``channel_id`` is a code channel. An API error caches nothing, so it needs a mention."""
+        if not channel_id or is_known_channel(channel_id) or not getattr(self, "_app", None):
+            return
+        try:
+            client = self._get_client(channel_id, team_id=team_id or None)
+            payload = _slack_response_payload(await client.conversations_info(channel=channel_id))
+        except Exception as e:
+            logger.warning("[Slack] Code-channel lookup failed for %s: %s", channel_id, e)
+            return
+        if payload.get("ok") and isinstance(payload.get("channel"), dict):
+            bot_uid = self._team_bot_user_ids.get(team_id) or self._bot_user_id or ""
+            remember_channel(channel_id, payload["channel"], bot_uid)
+
+    async def handle_message(self, event: MessageEvent) -> None:
+        """Revived turns (restart auto-resume, background and plugin injections) are internal events that skip the
+        inbound handler, so learn their code channel here, before the runtime picks the session."""
+        if event.internal and event.source.chat_type != "dm":
+            await self._refresh_code_channel(event.source.chat_id, event.source.scope_id or "")
+        await super().handle_message(event)
+
+    def reply_in_thread_for(self, chat_id: Optional[str]) -> bool:
+        """``reply_in_thread`` for one chat: code channels are always flat."""
+        return not is_code_channel(chat_id) and bool(self.config.extra.get("reply_in_thread", True))
+
     def _resolve_thread_ts(
-        self, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None
+        self, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
+        chat_id: Optional[str] = None,
     ) -> Optional[str]:
         """thread_ts for an API call: metadata thread_id (parent ts) over reply_to (may be a child
         ts). With ``reply_in_thread: false`` top-level messages get flat replies."""
         # Inbound sets metadata.thread_id to the message's own ts for top-level messages
         # (session keying), so thread_id == reply_to means a synthetic thread → reply flat.
-        if not self.config.extra.get("reply_in_thread", True):
+        if not self.reply_in_thread_for(chat_id):
             md = metadata or {}
             existing_thread = md.get("thread_id") or md.get("thread_ts")
             if existing_thread and reply_to and existing_thread == reply_to:
@@ -3158,7 +3273,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
         chat_id = await self._dm_target(chat_id, metadata)
-        thread_ts = self._resolve_thread_ts(reply_to, metadata)
+        thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
         return await self._upload_with_retry(
             chat_id, file_path, os.path.basename(file_path), caption, thread_ts, metadata)
 
@@ -3173,7 +3288,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return SendResult(success=False, error=not_found_error)
         chat_id = await self._dm_target(chat_id, metadata)
         try:
-            thread_ts = self._resolve_thread_ts(reply_to, metadata)
+            thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
             label = f"{kind.capitalize()} upload"
             return await self._upload_with_retry(
                 chat_id, file_path, filename, caption, thread_ts, metadata, label)
@@ -3200,7 +3315,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             from utils.url_safety import create_ssrf_safe_async_client, is_safe_url as _is_safe_url
         except Exception:
             return await super().send_multiple_images(chat_id, images, metadata, human_delay)
-        thread_ts = self._resolve_thread_ts(None, metadata)
+        thread_ts = self._resolve_thread_ts(None, metadata, chat_id)
         CHUNK = 10
         chunks = [images[i : i + CHUNK] for i in range(0, len(images), CHUNK)]
         delivered = False
@@ -3517,6 +3632,39 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         final = {ProcessingOutcome.SUCCESS: "white_check_mark", ProcessingOutcome.FAILURE: "x"}
         if outcome in final:
             await self._react(channel_id, ts, final[outcome], team_id, remove=False)
+        if outcome == ProcessingOutcome.FAILURE and self._extra_flag("error_next_steps"):
+            with contextlib.suppress(Exception):
+                await self._offer_retry(event, channel_id, ts, team_id)
+
+    async def _offer_retry(self, event: MessageEvent, channel_id: str, ts: str, team_id: str) -> None:
+        """Slack agent-design guide ("error handling"): after a failure offer next steps in a calm
+        tone instead of a bare ❌. Retry replays the original message; the text names the others."""
+        blocks = [
+            {"type": "section", "text": {"type": "mrkdwn", "text": t("platform.slack.error_next_steps")}},
+            {"type": "actions", "elements": [
+                self._button(t("platform.slack.error_retry")[:75], "hermes_retry", ts, style="primary")]}]
+        result = await self._post_interactive_blocks(
+            channel_id, t("platform.slack.error_next_steps"), blocks,
+            {"thread_id": getattr(event.source, "thread_id", None) or ts, "message_id": ts, "team_id": team_id})
+        msg_ts = result.get("ts", "")
+        if msg_ts:
+            self._retry_events[msg_ts] = event
+            self._trim_oldest_dict_entries(self._retry_events, self._RETRY_EVENTS_MAX)
+
+    async def _handle_retry_action(self, ack, body, action) -> None:
+        """Retry button: replay the failed message once, then retire the buttons."""
+        started = await self._begin_interaction(ack, body, action, "retry")
+        if started is None:
+            return
+        _team, _action_id, _value, message, msg_ts, channel_id, _name, _user = started
+        event = self._retry_events.pop(msg_ts, None)
+        if event is None:
+            return  # already retried, or the gateway restarted since
+        with contextlib.suppress(Exception):
+            await self._finalize_interactive_message(
+                channel_id, msg_ts, self._section_text(message), t("platform.slack.error_retrying"),
+                "retry", "retry")
+        await self.handle_message(event)
 
     # ----- User identity resolution -----
 
@@ -3714,7 +3862,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 async with client.stream("GET", image_url) as response:
                     response.raise_for_status()
                     content = await read_httpx_body_with_limit(response, media_type="image")
-            thread_ts = self._resolve_thread_ts(reply_to, metadata)
+            thread_ts = self._resolve_thread_ts(reply_to, metadata, chat_id)
             chat_id = await self._dm_target(chat_id, metadata)
             return await self._upload_with_retry(
                 chat_id, None, "image.png", caption, thread_ts, metadata, content=content,
@@ -4081,12 +4229,13 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         Slack does not move the session out of ``processing`` by itself, so this handler must:
         (1) stop the run for this channel and thread, (2) let the user see that work stopped, and
         (3) set the session status away from processing. The click is authorized against the same
-        interactive gate the approval buttons use, so a non-admin stop changes nothing.
+        interactive gate the approval buttons use, so a non-admin stop changes nothing. A code
+        channel sends no ``thread_ts``: all work in the channel stops, a Jira poller run included.
         """
         channel_id = str((event or {}).get("channel") or "")
         thread_ts = str((event or {}).get("thread_ts") or "")
-        if not channel_id or not thread_ts:
-            logger.debug("[Slack] agent_session_stopped without channel/thread; ignored")
+        if not channel_id:
+            logger.debug("[Slack] agent_session_stopped without channel; ignored")
             return
         user_id = str((event or {}).get("user") or "")
         team_id = str(((body or {}).get("team_id")) or (event or {}).get("team") or "")
@@ -4094,24 +4243,103 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             logger.warning("[Slack] stop from unauthorized user %s in %s thread %s refused",
                            user_id, channel_id, thread_ts)
             return
+        if not channel_id.startswith("D"):
+            await self._refresh_code_channel(channel_id, team_id)
+        code_channel = is_code_channel(channel_id)
+        if not thread_ts and not code_channel:
+            logger.debug("[Slack] agent_session_stopped without thread; ignored")
+            return
         stopped = False
         try:
-            stopped = await self._stop_thread_run(
-                channel_id, thread_ts, team_id=team_id, user_id=user_id)
+            if thread_ts:
+                stopped = await self._stop_thread_run(channel_id, thread_ts, team_id=team_id, user_id=user_id)
+            else:
+                stopped = await self._stop_channel_runs(channel_id, team_id=team_id, user_id=user_id)
         except Exception as e:  # the status must still leave processing
             logger.warning("[Slack] stop for %s thread %s failed: %s", channel_id, thread_ts, e)
-        if stopped:
+        # A poller run only gets a request here: it stops on its own side, so do not say it has stopped.
+        requested = self._request_jira_stop(channel_id)
+        if stopped or requested:
             # Doc contract step 2: the user must see that work stopped.
             try:
+                thread = {"thread_ts": thread_ts} if thread_ts else {}
                 await self._get_client(channel_id, team_id=team_id).chat_postMessage(
-                    channel=channel_id, thread_ts=thread_ts, text="Stopped.")
+                    channel=channel_id, text="Stop requested." if requested else "Stopped.", **thread)
             except Exception as e:
                 logger.warning("[Slack] stop confirmation in %s thread %s failed: %s",
                                channel_id, thread_ts, _slack_error_code(e) or e)
         else:
             logger.warning("[Slack] stop click in %s thread %s found no running turn",
                            channel_id, thread_ts)
-        await self._set_thread_status(channel_id, team_id, thread_ts, "active", "stop clear failed")
+        if code_channel:
+            # Drops the tracked entry too, so a session still running sends ``processing`` again.
+            await self.stop_typing(channel_id, {"slack_team_id": team_id})
+        else:
+            await self._set_thread_status(channel_id, team_id, thread_ts, "active", "stop clear failed")
+
+    async def _stop_channel_runs(self, channel_id: str, *, team_id: str = "", user_id: str = "") -> bool:
+        """Interrupt a code channel's flat session and every thread session in that channel.
+
+        Keys are matched by whole segments: the channel session's key, optionally followed by a
+        thread ts and a participant (``thread_sessions_per_user``)."""
+        runner = getattr(self, "gateway_runner", None) or getattr(
+            getattr(self, "_message_handler", None), "__self__", None)
+        if runner is None or not hasattr(runner, "_interrupt_and_clear_session"):
+            logger.warning("[Slack] stop: no gateway runner bound to the adapter")
+            return False
+        source = self.build_source(
+            chat_id=channel_id, chat_type="group", user_id=user_id, thread_id=None, scope_id=team_id or None)
+        source.shared_session = True  # the key inbound messages of a code channel run under
+        bases = [self._source_session_key(source)]
+        key_for = getattr(runner, "_session_key_for_source", None)
+        if callable(key_for):
+            bases.append(key_for(source))
+        targets: dict[str, Any] = {}
+        for key in list(getattr(runner, "_running_agents", {}) or {}):
+            for base in filter(None, bases):
+                if key == base:
+                    targets[key] = source
+                elif key.startswith(base + ":"):
+                    thread_ts, *rest = key[len(base) + 1:].split(":")
+                    if len(rest) <= 1 and re.fullmatch(r"\d+\.\d+", thread_ts):
+                        targets[key] = self._thread_session_source(
+                            channel_id, thread_ts, user_id, team_id, "group")
+        from gateway.run import _INTERRUPT_REASON_STOP
+        stopped = False
+        for key, target in targets.items():
+            try:
+                await runner._interrupt_and_clear_session(
+                    key, target, interrupt_reason=_INTERRUPT_REASON_STOP,
+                    invalidation_reason="agent_session_stopped")
+                stopped = True
+            except Exception as e:  # the other sessions must still stop
+                logger.warning("[Slack] stop for session %s failed: %s", key, e)
+        return stopped
+
+    def _request_jira_stop(self, channel_id: str) -> bool:
+        """A card's channel (origin ``jira:KEY``): ask the poller process to stop its run.
+
+        The marker is written even with no live run (the poller may be about to start it). True only when a run
+        of that key is alive and the marker was written."""
+        origin = code_channel_origin(channel_id) or ""
+        key = origin.removeprefix("jira:")
+        if key == origin or not _JIRA_ISSUE_KEY.fullmatch(key):
+            return False
+        digest = hashlib.sha256(origin.encode()).hexdigest()
+        try:
+            _Path(_CODE_CHANNEL_REGISTRY, f"{digest}.stop").touch(mode=0o600)
+        except OSError as e:
+            logger.warning("[Slack] stop marker for %s could not be written: %s", key, e)
+            return False
+        try:
+            import fcntl  # POSIX only, as is the poller host
+            with open(_Path(_BARX_AGENT_LOCKS_DIR, f"{digest[:24]}.lock"), "rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except (ImportError, OSError):
+            pass
+        return False
 
     async def _stop_thread_run(self, channel_id: str, thread_ts: str, *, team_id: str = "",
                                user_id: str = "") -> bool:
@@ -4148,12 +4376,15 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         return True
 
     async def _handle_agent_session_title_changed(self, event: dict, body: Optional[dict] = None) -> None:
-        """Record the agent session title for its channel and thread. Bookkeeping only: no
-        message, no status write and no agent turn."""
+        """Record the agent session title for its channel and thread (a code channel has no thread).
+        Bookkeeping only: no message, no status write and no agent turn."""
         channel_id = str((event or {}).get("channel") or "")
         thread_ts = str((event or {}).get("thread_ts") or "")
         title = str((event or {}).get("title") or "").strip()
-        if not channel_id or not thread_ts or not title:
+        if channel_id and title and not thread_ts and not channel_id.startswith("D"):
+            team_id = str(((body or {}).get("team_id")) or (event or {}).get("team_id") or "")
+            await self._refresh_code_channel(channel_id, team_id)
+        if not channel_id or not title or not (thread_ts or is_code_channel(channel_id)):
             logger.debug("[Slack] agent_session_title_changed without channel/thread/title; ignored")
             return
         titles = getattr(self, "_agent_session_titles", None)
@@ -4750,7 +4981,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # (Copilot on #15464).
         if event_thread_ts_raw and event_thread_ts_raw != ts:
             return event_thread_ts_raw
-        if self.config.extra.get("reply_in_thread", True):
+        if self.reply_in_thread_for(event.get("channel")):
             return ts
         return None
 
@@ -5090,6 +5321,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if self._early_reject_unauthorized(
                 user_id, channel_id, is_dm, thread_id=thread_ts, is_bot=sender_is_bot):
             return
+        if not is_dm:
+            # After the allowlist (no API call for strangers), before the mention gate; a code channel is flat.
+            await self._refresh_code_channel(channel_id, team_id)
+            thread_ts = self._session_thread_ts(event, ts, is_dm, assistant_meta)
         bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
         # Mentions may live only in Block Kit blocks.
         # See #52387.
@@ -5187,7 +5422,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # the gateway as a person and escape the bot loop guard. Cached by _peer_bot_drop.
             is_bot=self._event_declares_bot_sender(event) or await self._resolve_user_is_bot(
                 user_id, chat_id=channel_id, team_id=team_id))
-        source.shared_session = event.get("channel_type") == "mpim"  # a group DM keys "dm" but is shared
+        # A group DM keys "dm" but is shared; a code channel is one session for everyone in it.
+        source.shared_session = event.get("channel_type") == "mpim" or (not is_dm and is_code_channel(channel_id))
         from gateway.platforms.base import resolve_channel_skills
         # Remaining ``<@UID>`` are OTHER participants (own mention stripped
         # above); render as ``@DisplayName`` so the agent knows who is addressed.
@@ -5385,7 +5621,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         kwargs: dict[str, Any] = {
             "channel": chat_id, "text": text,
             "blocks": sanitize_blocks(blocks) if sanitize else blocks}
-        thread_ts = self._resolve_thread_ts(None, metadata)
+        thread_ts = self._resolve_thread_ts(None, metadata, chat_id)
         if thread_ts:
             kwargs["thread_ts"] = thread_ts
         team_id = self._metadata_team_id(metadata) if team_scoped else None
@@ -5397,11 +5633,13 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         flip the status back; ``_resume_status`` (or the hold expiring) returns it to ``processing``."""
         if not metadata or not _sdk_supports_agent_sessions():
             return
-        thread_ts = self._resolve_thread_ts(reply_to=metadata.get("message_id"), metadata=metadata)
-        if not thread_ts:
+        flat = is_code_channel(chat_id)
+        thread_ts = "" if flat else self._resolve_thread_ts(
+            reply_to=metadata.get("message_id"), metadata=metadata, chat_id=chat_id)
+        if not flat and not thread_ts:
             return
         team_id = self._metadata_team_id(metadata) or self._channel_team.get(chat_id, "")
-        entry = self._active_status_threads.get(self._workspace_thread_key(team_id, chat_id, str(thread_ts)))
+        entry = self._active_status_threads.get((str(team_id or ""), str(chat_id), str(thread_ts)))
         if not isinstance(entry, dict):
             return  # no turn is tracked here: nothing to suspend
         entry["next_due"] = self._status_clock() + self._SUSPEND_HOLD_SECONDS
@@ -5409,6 +5647,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     def _resume_status(self, channel_id: str, thread_ts: str) -> None:
         """The user answered: let the next keep-typing tick send ``processing`` again."""
+        if is_code_channel(channel_id):
+            thread_ts = ""
         for key, entry in list(self._active_status_threads.items()):
             if isinstance(entry, dict) and key[1] == str(channel_id) and key[2] == str(thread_ts):
                 entry["next_due"] = None
@@ -5643,7 +5883,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             chat_id, team_id=self._metadata_team_id(metadata)
         )
         try:
-            thread_ts = self._resolve_thread_ts(None, metadata)
+            thread_ts = self._resolve_thread_ts(None, metadata, chat_id)
 
             try:
                 from hermes_cli.providers import get_label
@@ -6617,6 +6857,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         source = self.build_source(
             chat_id=channel_id, chat_type="dm" if is_dm else "group", user_id=user_id,
             thread_id=thread_id, scope_id=team_id or None)
+        source.shared_session = not is_dm and is_code_channel(channel_id)  # same key as its messages
         from gateway.platforms.base import resolve_channel_skills
         event = MessageEvent(
             text=text,
@@ -6915,7 +7156,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     def _slack_is_free_channel(self, channel_id: str) -> bool:
         """Does ``channel_id`` admit messages without an @mention?"""
         return channel_id not in self._slack_require_mention_channels() and (
-            channel_id in self._slack_free_response_channels() or not self._slack_require_mention())
+            channel_id in self._slack_free_response_channels() or is_code_channel(channel_id)
+            or not self._slack_require_mention())
 
     def _slack_reply_expected(
         self, routing_text: str, bot_uid: Optional[str], *, channel_id: str, addressed: bool,

@@ -1575,8 +1575,11 @@ class StoreHolder:
         ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""
         if not prefix:
             return []
+        # Idle watchers ask every few seconds and mostly find nothing. LIKE folds case, so it cannot seek; the
+        # subquery matches in the key index alone, and only matching rows load their value from the table.
         rows = self._read_all(
-            "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", (_escape_like(prefix) + "%",),
+            "SELECT key, value FROM state_meta WHERE rowid IN "
+            "(SELECT rowid FROM state_meta WHERE key LIKE ? ESCAPE '\\') ORDER BY rowid", (_escape_like(prefix) + "%",),
         )
         return [(row[0], row[1]) for row in rows]
 

@@ -1437,6 +1437,9 @@ platform:
       bad: "Bad Response"
       bad_a11y: "Submit negative feedback on this response"
     ai_disclaimer: "AI-generated, not reviewed. Check before relying on it."
+    error_next_steps: "Something went wrong and I couldn't finish. What I completed so far is above. You can retry, rephrase the request, or ask a person for help."
+    error_retry: "Retry"
+    error_retrying: "Retrying…"
     status:
       thinking: "is thinking..."
       still_working: "still working… ({elapsed})"

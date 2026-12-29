@@ -78,6 +78,8 @@ def _in_flood_window(st) -> bool:
 _OWED_SEND_ATTEMPTS = 5
 # How long a Slack card with a single step waits for a second one before it is posted anyway.
 _SINGLE_STEP_HOLD_S = 4.0
+# The plan block's title for the whole turn; steps live inside it (never the current step).
+_PLAN_TITLE = "Working on your request"
 
 
 def _owed_send_failed(st) -> bool:
@@ -344,6 +346,10 @@ class GatewayTurnProgressMixin:
                 if ctx._thinking_enabled
                 else None
             )
+            if thinking_text and ctx._native_slack_task_cards:
+                # Native cards render it as a "Thinking" row (Slack thinking steps), not chat text.
+                ctx.progress_queue.put({"type": "thinking", "text": str(thinking_text)})
+                return
             if thinking_text:
                 ctx.progress_queue.put(
                     t("gateway.progress.thinking_prefix", text=thinking_text)
@@ -666,7 +672,7 @@ class GatewayTurnProgressMixin:
         def snapshot(self) -> tuple:
             """Comparable state of the visible card: changed means a publish is owed."""
             return (self.plan_title,) + tuple(
-                (t["id"], t["title"], t["status"]) for t in self.visible_tasks()
+                (t["id"], t["title"], t["status"], t.get("output", "")) for t in self.visible_tasks()
             )
 
         def mark_published(self) -> None:
@@ -731,10 +737,10 @@ class GatewayTurnProgressMixin:
                 self.tasks.clear()
                 self.task_order.clear()
                 return False
-            # The Slack task_update chunk only accepts in_progress/complete/error (adapter coerces
-            # anything else to in_progress), so a not-yet-started todo maps to in_progress by design.
+            # chat.startStream documents pending / in_progress / complete / error for task_update;
+            # a not-yet-started todo is "pending" (the plan block shows it; timeline hides it).
             status_map = {
-                "pending": "in_progress",
+                "pending": "pending",
                 "in_progress": "in_progress",
                 "completed": "complete",
                 "cancelled": "error",
@@ -760,6 +766,19 @@ class GatewayTurnProgressMixin:
             event_type = raw.get("type") if isinstance(raw, dict) else None
             if event_type == "todo.updated":
                 return self._apply_todo_update(raw)
+            if event_type == "thinking":
+                if self.plan_mode or not raw.get("text"):
+                    return False
+                details = self._compact(raw["text"], 120)
+                # The same scratch text arrives once per round of a restarted or resumed run; Slack
+                # joins adjacent thinking rows, so repeats read as one sentence said five times.
+                if any(t.get("details") == details for t in self.tasks.values() if t["title"] == "Thinking"):
+                    return False
+                self.anonymous_seq += 1
+                task = self._upsert(f"thinking_{self.anonymous_seq}", "Thinking")
+                task["details"] = details
+                task["status"] = "complete"
+                return True
             if event_type not in {"tool.started", "tool.completed"}:
                 return False
             if self.plan_mode:
@@ -779,6 +798,10 @@ class GatewayTurnProgressMixin:
             # of guessing a same-name pending call.
             task = self.tasks.get(call_id) or self._upsert(call_id, self._step_title(tool_name))
             task["status"] = "error" if raw.get("is_error") else "complete"
+            if raw.get("output"):
+                task["output"] = self._compact(raw["output"], 300)
+            if isinstance(raw.get("sources"), list) and raw["sources"]:
+                task["sources"] = raw["sources"][:5]
             return True
 
     def _tool_progress_in_plan(self) -> bool:
@@ -859,7 +882,7 @@ class GatewayTurnProgressMixin:
             send_kwargs = dict(
                 chat_id=ctx.source.chat_id,
                 tasks=st.visible_tasks(),
-                title=st.plan_title or t("gateway.progress.task_card_title"),
+                title=_PLAN_TITLE,
                 reply_to=ctx._progress_reply_to,
                 metadata=ctx._progress_metadata,
                 fallback_text=st.fallback_text(),
@@ -869,12 +892,10 @@ class GatewayTurnProgressMixin:
             if _accepts_kwarg(
                 st.adapter.send_native_task_card_progress, "task_display_mode"
             ):
-                send_kwargs["task_display_mode"] = (
-                    "plan"
-                    if getattr(st, "expect_more", False)
-                    or len(getattr(st, "task_order", []) or []) >= 2
-                    else "timeline"
-                )
+                # Slack agent-design guidance: multi-step work is one collapsible plan block with short
+                # steps inside. Always a plan, so the turn's first step never opens a stand-alone
+                # timeline card that later steps cannot join (a stream's mode is fixed at its start).
+                send_kwargs["task_display_mode"] = "plan"
             # Record the state as attempted BEFORE the await. A cancel that lands while the send is
             # in flight must not re-send this same state (the cancel branch publishes only what is still
             # unpublished). A failed attempt is handled by the fallback below, not by this snapshot.
@@ -1054,6 +1075,7 @@ class GatewayTurnProgressMixin:
                     # immediately, so a disconnected or relay destination keeps its fallback timing.
                     if (
                         st.published_snapshot is None
+                        and False  # plan block from the first step: nothing to hold for
                         and self._hold_single_step_card(st, adapter)
                         and len(st.task_order) < 2
                     ):
@@ -1640,6 +1662,8 @@ class GatewayTurnProgressMixin:
             return
         from agent.display import _detect_tool_failure
 
+        from agent.display import claude_code_card_output
+
         name = str(tool_name or "tool")
         is_error, _ = _detect_tool_failure(name, result)
         self._ctx.progress_queue.put(
@@ -1648,6 +1672,7 @@ class GatewayTurnProgressMixin:
                 "tool_call_id": str(call_id or ""),
                 "tool_name": name,
                 "is_error": bool(is_error),
+                **({} if is_error else claude_code_card_output(name, args, result)),
             }
         )
         from gateway import local_viewer_events

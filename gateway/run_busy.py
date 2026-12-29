@@ -1069,6 +1069,23 @@ class GatewayBusySessionMixin:
         except Exception as e:
             logger.debug("Failed to send busy-ack: %s", e)
 
+    async def _barx_side_answers(self, event: MessageEvent, session_key: str, mode: str, running_agent) -> bool:
+        """Offer a person's plain text message to a fork of the running Barx agent session. True: the fork answers it in
+        the thread while the turn goes on, so the caller must not queue it."""
+        from agent import barx_agent_runtime
+        from gateway.run import _AGENT_PENDING_SENTINEL
+        source, text = event.source, (event.text or "").strip()
+        if (mode != "queue" or not text or running_agent is None or running_agent is _AGENT_PENDING_SENTINEL
+                or source.platform is None or source.platform.value != "slack" or getattr(source, "is_bot", False)
+                or getattr(event, "internal", False) or event.get_command() or event.message_type != MessageType.TEXT
+                or event.media_urls or event.media_types or not barx_agent_runtime.side_requests_enabled()):
+            return False
+        from gateway.session import label_shared_sender
+        text = label_shared_sender(
+            source, text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
+            thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
+        return await barx_agent_runtime.offer_side_request(session_key, source.chat_id, text)
+
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         # Gateway wakes have no external user identity. Admit them before auth/drain/approval
         # handling, without merging their text into an already queued human message.
@@ -1119,6 +1136,10 @@ class GatewayBusySessionMixin:
         if getattr(event, "internal", False):
             self._queue_or_replace_pending_event(session_key, event)
             return True
+        _busy_state = self._peek_session_state(session_key)
+        running_agent = _busy_state.turn.agent if _busy_state else None
+        if await self._barx_side_answers(event, session_key, effective_mode, running_agent):
+            return True
         if (
             event.message_type == MessageType.TEXT
             and self._effective_busy_text_mode(event.source) == "queue"
@@ -1126,8 +1147,6 @@ class GatewayBusySessionMixin:
         ):
             return False
 
-        _busy_state = self._peek_session_state(session_key)
-        running_agent = _busy_state.turn.agent if _busy_state else None
         _steer = await self._resolve_busy_steer_or_redirect(event, session_key, effective_mode, running_agent)
         # Queue as the next turn — skipped after a successful steer/redirect (the text is already in
         # the run and must NOT replay). FIFO gives each text its own turn (raw merge would join them).
@@ -1398,6 +1417,10 @@ class GatewayBusySessionMixin:
             return await _queue_fallback(t("gateway.steer.queued_starting"))
         if not running_agent or not hasattr(running_agent, "steer"):
             return await _queue_fallback(t("gateway.steer.queued_no_agent"))
+        from agent import barx_agent_runtime
+        if barx_agent_runtime.runtime_enabled():
+            # A running ``claude -p`` cannot take a steer (its input is closed), so it is a turn of its own.
+            return await _queue_fallback(t("gateway.queue.queued"))
         try:
             accepted = self._steer_running_agent(running_agent, self._steer_text_with_origin(steer_text, event))
         except Exception as exc:

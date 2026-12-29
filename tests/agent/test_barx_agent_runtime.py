@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sys
 import textwrap
 import threading
@@ -51,6 +53,15 @@ FAKE = textwrap.dedent('''
             time.sleep(0.05)
         open(log + ".seen", "w").write(str(os.path.exists(log + ".go")))
         finish(); sys.exit(0)
+    if mode == "talky":
+        # status replies between steps, the way a long review loop talks, then the final reply
+        def say(t): out({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}})
+        say("Reviewing PR 573"); use("t1", "Bash", {"command": "ls"}); done("t1", "a")
+        say("Fixing the findings"); say("   ")
+        use("t2", "Agent", {"prompt": "x"}); use("s1", "Bash", {"command": "ls"}, parent_tool_use_id="t2")
+        out({"type": "assistant", "message": {"content": [{"type": "text", "text": "subagent chatter"}]}, "parent_tool_use_id": "t2"})
+        say("All done")
+        out({"type": "result", "subtype": "success", "is_error": False, "result": "All done"}); sys.exit(0)
     if mode == "hang":
         out({"type": "system", "subtype": "init"}); time.sleep(60); sys.exit(0)
     out({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "Hel"}}})
@@ -103,14 +114,14 @@ def fake(tmp_path, monkeypatch):
     return SimpleNamespace(script=script, log=log)
 
 
-def _run(fake, monkeypatch, agent, mode="ok", messages=None):
+def _run(fake, monkeypatch, agent, mode="ok", messages=None, text="do the thing"):
     monkeypatch.setenv("FAKE_MODE", mode)
     monkeypatch.setattr(rt, "_command", lambda: [sys.executable, str(fake.script)])
     # the fake reads its log path from its last argv entry
     real_popen = rt.subprocess.Popen
     monkeypatch.setattr(rt.subprocess, "Popen", lambda argv, **kw: real_popen([*argv, str(fake.log)], **kw))
     messages = messages if messages is not None else [{"role": "user", "content": "hi"}]
-    return rt.run_turn(agent, user_message="do the thing", messages=messages), messages
+    return rt.run_turn(agent, user_message=text, messages=messages), messages
 
 
 def test_runtime_off_by_default(monkeypatch):
@@ -155,7 +166,7 @@ def test_tool_calls_reach_the_card_callbacks_with_raw_names(fake, monkeypatch):
 
     agent = FakeAgent()
     _run(fake, monkeypatch, agent, mode="cards")
-    # Claude Code's own names and call ids; only TodoWrite is renamed, and a subagent's inner calls stay out.
+    # Claude Code's own names and call ids; only the plan tools are renamed, and a subagent's inner calls stay out.
     assert [(c, n) for c, n, _ in _started(agent)] == [("b1", "Bash"), ("r1", "Read"), ("a1", "Agent")]
     assert [p[0][1] for p in agent.progress if p[0][0] == "tool.started"] == ["Bash", "Read", "Agent", "todo_list"]
     done = {c: (n, a, r) for c, n, a, r in _completed(agent)}
@@ -166,6 +177,45 @@ def test_tool_calls_reach_the_card_callbacks_with_raw_names(fake, monkeypatch):
     todo = local_viewer_events.todo_state(done["p1"][0], done["p1"][2])
     assert [(t["content"], t["status"]) for t in todo["todos"]] == [
         ("Read the alert", "completed"), ("Check pod logs", "in_progress")]
+
+
+PLAN_INPUT = {"todos": [{"content": "Read the alert", "status": "completed", "activeForm": "Reading"},
+                        {"content": "Check pod logs", "status": "in_progress", "activeForm": "Checking"}]}
+
+
+@pytest.mark.parametrize("name", ["TodoWrite", "mcp__barx-plan__todo_write"])
+def test_a_plan_write_becomes_the_todo_list_and_its_completion_is_the_plan(name):
+    from gateway import local_viewer_events
+
+    agent = FakeAgent()
+    projector = rt._Projector(agent)
+    projector.feed({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "p1", "name": name, "input": PLAN_INPUT}]}})
+    projector.feed({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "p1", "content": "Todos have been modified successfully."}]}})
+    assert [p[0][1] for p in agent.progress] == ["todo_list", "todo_list"]
+    assert _started(agent) == [], "the plan is not a step on the card"
+    [(call_id, reported, args, result)] = _completed(agent)
+    assert (call_id, reported, args) == ("p1", "todo_list", PLAN_INPUT)
+    snapshot = json.loads(result)
+    assert [(t["content"], t["status"]) for t in snapshot["todos"]] == [
+        ("Read the alert", "completed"), ("Check pod logs", "in_progress")]
+    card = local_viewer_events.todo_state("todo_list", result)
+    assert [(t["content"], t["status"]) for t in card["todos"]] == [
+        ("Read the alert", "completed"), ("Check pod logs", "in_progress")]
+
+
+@pytest.mark.parametrize("name", ["mcp__slack__slack_send_message", "mcp__other-server__todo_write"])
+def test_a_tool_that_is_not_a_plan_tool_keeps_its_name_and_its_card(name):
+    agent = FakeAgent()
+    projector = rt._Projector(agent)
+    projector.feed({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "m1", "name": name, "input": PLAN_INPUT}]}})
+    projector.feed({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "m1", "content": "ok"}]}})
+    assert [p[0][1] for p in agent.progress] == [name, name]
+    assert _started(agent) == [("m1", name, PLAN_INPUT)]
+    assert _completed(agent) == [("m1", name, PLAN_INPUT, "ok")]
 
 
 @pytest.mark.parametrize("name", ["Bash", "Read", "Write", "Edit", "Grep", "WebFetch", "Agent", "mcp__x__y"])
@@ -255,6 +305,54 @@ def test_interrupt_stops_the_run(fake, monkeypatch):
     result, _ = _run(fake, monkeypatch, agent, mode="hang")
     assert result["interrupted"] and not result["completed"]
     assert result["error"] is None and agent.cleared
+
+
+class SteerableAgent(FakeAgent):
+    """The real agent buffers a /steer; the gateway reads it back off the turn result as the next turn."""
+
+    def __init__(self, steer: str | None = None) -> None:
+        super().__init__()
+        self.steer = steer
+        self.stopped = False
+
+    def _settle_turn_end_steer(self):
+        leftover, self.steer = self.steer, None
+        self.clear_interrupt()
+        return leftover
+
+
+def test_a_steer_sent_during_the_run_is_handed_back_as_the_next_turn(fake, monkeypatch):
+    agent = SteerableAgent(steer="also check OPS-55")
+    result, _ = _run(fake, monkeypatch, agent)
+    assert result["completed"]
+    assert result["pending_steer"] == "also check OPS-55"
+    assert agent.steer is None, "the buffer is drained so the steer runs once"
+
+
+def test_a_steer_that_interrupted_the_run_is_not_lost(fake, monkeypatch):
+    agent = SteerableAgent(steer="try again when the changes are applied")
+    import threading
+    threading.Timer(1.0, lambda: setattr(agent, "_interrupt_requested", True)).start()
+    result, _ = _run(fake, monkeypatch, agent, mode="hang")
+    assert result["interrupted"] and not result["completed"]
+    assert result["pending_steer"] == "try again when the changes are applied"
+    assert agent.cleared
+
+
+def test_no_steer_leaves_the_result_without_one(fake, monkeypatch):
+    result, _ = _run(fake, monkeypatch, SteerableAgent())
+    assert not result.get("pending_steer")
+
+
+def test_a_user_stop_drops_the_steer_and_settlement_errors_still_clear_the_interrupt(fake, monkeypatch):
+    class Broken(FakeAgent):
+        def _settle_turn_end_steer(self):
+            raise RuntimeError("lock gone")
+    agent = Broken()
+    import threading
+    threading.Timer(1.0, lambda: setattr(agent, "_interrupt_requested", True)).start()
+    result, _ = _run(fake, monkeypatch, agent, mode="hang")
+    assert result["interrupted"] and agent.cleared and not result.get("pending_steer")
 
 
 def test_conversation_key(monkeypatch):
@@ -362,3 +460,277 @@ def test_a_successful_run_leaves_the_working_step_succeeded():
     proj.close()
     assert len(done) == 1
     assert _detect_tool_failure("barx:working", done[0][-1])[0] is False
+
+
+def test_status_replies_reach_the_chat_before_the_run_ends(fake, monkeypatch):
+    """A long run used to show only 'working' until exit: earlier replies are relayed as interim messages, the last
+    one stays the final reply (never duplicated), blank text and a subagent's own chatter are not relayed."""
+    agent = FakeAgent()
+    agent.interim = []
+    agent.interim_assistant_callback = lambda text, **kw: agent.interim.append(text)
+    result, _ = _run(fake, monkeypatch, agent, mode="talky")
+    assert agent.interim == ["Reviewing PR 573", "Fixing the findings"]
+    assert result["final_response"] == "All done"
+
+
+def test_runs_without_an_interim_callback_still_work(fake, monkeypatch):
+    result, _ = _run(fake, monkeypatch, FakeAgent(), mode="talky")
+    assert result["final_response"] == "All done"
+
+
+def test_run_time_cap_stops_the_run_and_says_so(fake, monkeypatch):
+    monkeypatch.setattr(rt, "_agent_cfg", lambda: {"barx_agent": {"max_run_s": 1}})
+    agent = FakeAgent()
+    result, _ = _run(fake, monkeypatch, agent, mode="hang")
+    assert not result["completed"] and "exceeded" in result["error"] and "1s" in result["error"]
+    assert not result["interrupted"]
+
+
+def _code_channel(monkeypatch, record_id, chat_id="C_CODE"):
+    from agent import barx_code_channels
+    monkeypatch.setattr(barx_code_channels, "_cache", {})
+    barx_code_channels.remember("C_CODE", {"properties": {"record_channel": {
+        "record_type": "agent_channel", "record_id": record_id}}, "creator": "U_BOT", "context_team_id": "T1"}, "U_BOT")
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:slack:group:T1:C_CODE")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", chat_id)
+
+
+@pytest.mark.parametrize("origin", ["jira:OPS-52", "agent:main:slack:group:T1:C_HOME:1700000000.000001"])
+def test_code_channel_turn_runs_in_the_origin_session(fake, monkeypatch, origin):
+    _code_channel(monkeypatch, f"AC:1:2:{origin}")
+    _run(fake, monkeypatch, FakeAgent())
+    sent = json.loads(fake.log.read_text())
+    assert sent["argv"][:5] == ["run", "--key", origin, "--priority", "interactive"]
+    assert sent["stdin"] == "do the thing" + rt._CODE_CHANNEL_NOTE
+
+
+@pytest.mark.parametrize("command", ["mcp status", "mcp login atlassian", "http://localhost:8787/callback?code=x"])
+def test_mcp_sign_in_text_reaches_barx_agent_unchanged_in_a_code_channel(fake, monkeypatch, command):
+    """barx-agent intercepts these only when nothing follows the command."""
+    _code_channel(monkeypatch, "AC:1:2:agent:main:slack:group:T1:C_HOME:1700000000.000001")
+    _run(fake, monkeypatch, FakeAgent(), text=command)
+    assert json.loads(fake.log.read_text())["stdin"] == command
+
+
+@pytest.mark.parametrize(("record_id", "chat_id", "platform"), [
+    ("AC:1:2:card:t_1", "C_CODE", "slack"),       # untrusted prefix
+    ("AC:1:2:", "C_CODE", "slack"),               # no origin
+    ("AC:1:2:jira:OPS-52", "C_OTHER", "slack"),   # not a code channel
+    ("AC:1:2:jira:OPS-52", "C_CODE", "cron"),     # not a Slack turn
+])
+def test_other_turns_keep_their_own_session(fake, monkeypatch, record_id, chat_id, platform):
+    _code_channel(monkeypatch, record_id, chat_id)
+    agent = FakeAgent()
+    agent.platform = platform
+    _run(fake, monkeypatch, agent)
+    sent = json.loads(fake.log.read_text())
+    assert sent["argv"][2] == "agent:main:slack:group:T1:C_CODE"
+    assert sent["stdin"] == "do the thing"
+
+
+def test_kanban_card_wins_over_the_code_channel(monkeypatch):
+    _code_channel(monkeypatch, "AC:1:2:jira:OPS-52")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_9")
+    assert rt.conversation_key(FakeAgent()) == ("card:t_9", "batch")
+
+
+def test_an_earlier_result_of_a_run_held_open_for_background_work_is_relayed_not_dropped():
+    """The answer to the message and the later report of the background work are two results of one run. The last is
+    the final reply; the first reaches the chat as a status message instead of being replaced (2026-12-12)."""
+    agent = FakeAgent()
+    agent.interim = []
+    agent.interim_assistant_callback = lambda text, **kw: agent.interim.append(text)
+    proj = rt._Projector(agent)
+    proj.feed({"type": "result", "is_error": False, "result": "Running three checks in the background"})
+    assert agent.interim == []  # the last result stays the final reply, never duplicated
+    proj.feed({"type": "result", "is_error": False, "result": "All three checks passed"})
+    assert agent.interim == ["Running three checks in the background"]
+    assert proj.final_text == "All three checks passed"
+
+
+def test_media_lines_report_files_that_were_not_attached(monkeypatch, tmp_path):
+    cache = tmp_path / "documents"
+    cache.mkdir()
+
+    def fake_run(cmd, **kw):
+        src, dst = cmd[-2], cmd[-1]
+        if src.endswith("missing.png"):
+            raise rt.subprocess.CalledProcessError(1, cmd)
+        (cache / src.rsplit("/", 1)[1]).write_text("x")
+
+    monkeypatch.setattr(rt.subprocess, "run", fake_run)
+    real_isfile = rt.os.path.isfile
+    monkeypatch.setattr(rt.os.path, "isfile", lambda p: real_isfile(str(cache / p.rsplit("/", 1)[1])))
+    out = rt._media_lines("k", ["a.png", "missing.png"])
+    assert out[0] == "MEDIA:/var/lib/hermes/cache/documents/a.png"
+    assert "Not attached" in out[-1] and "missing.png" in out[-1]
+    ok = rt._media_lines("k", ["a.png"])
+    assert ok[-1] == "Attached: a.png."
+
+
+def test_file_note_only_for_file_requests():
+    assert rt._FILE_TEXT.search("upload the mockups here")
+    assert not rt._FILE_TEXT.search("deploy the lunch change")
+
+
+def test_cache_owner_args_follow_the_hermes_account(monkeypatch):
+    monkeypatch.setattr(rt.pwd, "getpwnam", lambda name: object())
+    assert rt._cache_owner_args() == ["-o", "hermes", "-g", "hermes"]
+
+    def missing(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr(rt.pwd, "getpwnam", missing)
+    assert rt._cache_owner_args() == []
+
+
+def test_new_outbox_files_are_those_saved_this_turn(monkeypatch, tmp_path):
+    import os, time
+    monkeypatch.setattr(rt, "_OUTBOX", str(tmp_path))
+    old = tmp_path / "old.png"
+    old.write_text("x")
+    os.utime(old, (time.time() - 3600, time.time() - 3600))
+    since = time.time()
+    (tmp_path / "new.png").write_text("x")
+    (tmp_path / "sub").mkdir()
+    assert rt.new_outbox_files(since) == ["new.png"]
+    monkeypatch.setattr(rt, "_OUTBOX", str(tmp_path / "missing"))
+    assert rt.new_outbox_files(since) == []
+
+
+def test_outbox_dir_is_per_key_once_barx_agent_creates_it(monkeypatch, tmp_path):
+    import time
+    monkeypatch.setattr(rt, "_OUTBOX", str(tmp_path))
+    assert rt.outbox_dir("slack:C1:1.0") == str(tmp_path)
+    own = tmp_path / "0fd53ffac2e29b2d0a1f7c91"  # barx-agent's key_hash("slack:C1:1.0")
+    own.mkdir()
+    assert rt.outbox_dir("slack:C1:1.0") == str(own)
+    since = time.time()
+    (tmp_path / "other-thread.png").write_text("x")
+    (own / "mine.png").write_text("x")
+    assert rt.new_outbox_files(since, directory=rt.outbox_dir("slack:C1:1.0")) == ["mine.png"]
+
+
+@pytest.mark.parametrize("per_key", [True, False])
+def test_named_files_resolve_in_the_key_outbox_then_the_shared_one(monkeypatch, tmp_path, per_key):
+    shared, cache = tmp_path / "outbox", tmp_path / "cache"
+    shared.mkdir()
+    cache.mkdir()
+    monkeypatch.setattr(rt, "_OUTBOX", str(shared))
+    own = shared / hashlib.sha256(b"k").hexdigest()[:24]
+    if per_key:
+        own.mkdir()
+        (own / "both.png").write_text("own")
+    (shared / "both.png").write_text("shared")
+    (shared / "old.png").write_text("shared")
+    sources = []
+
+    def fake_run(cmd, **kwargs):
+        src, dst = cmd[-2], cmd[-1]
+        sources.append(src)
+        with open(src) as f, open(cache / os.path.basename(dst), "w") as out:
+            out.write(f.read())
+
+    monkeypatch.setattr(rt.subprocess, "run", fake_run)
+    real_isfile = os.path.isfile
+    monkeypatch.setattr(rt.os.path, "isfile", lambda p: real_isfile(
+        str(cache / os.path.basename(p)) if p.startswith("/var/lib/hermes/") else p))
+    out = rt._media_lines("k", ["both.png", "old.png", "missing.png"])
+    first = own if per_key else shared
+    assert sources[:2] == [str(first / "both.png"), str(shared / "old.png")]
+    assert f"Save each file in {own if per_key else shared}/ and send" in out[-1]
+
+
+@pytest.mark.parametrize("per_key", [True, False])
+def test_turn_names_and_scans_the_outbox_of_its_key(fake, monkeypatch, tmp_path, per_key):
+    shared = tmp_path / "outbox"
+    shared.mkdir()
+    monkeypatch.setattr(rt, "_OUTBOX", str(shared))
+    monkeypatch.setattr(rt, "conversation_key", lambda agent: ("k", "interactive"))
+    own = shared / hashlib.sha256(b"k").hexdigest()[:24]
+    if per_key:
+        own.mkdir()
+        (own / "mine.png").write_text("x")
+    (shared / "other-thread.png").write_text("x")
+    monkeypatch.setattr(rt.time, "time", lambda: 0.0)  # both files count as saved during the turn
+    result, _ = _run(fake, monkeypatch, FakeAgent(), text="upload the mockups")
+    note = json.loads(fake.log.read_text())["stdin"]
+    assert f"save it in {own if per_key else shared}/ and put one line" in note
+    assert ("mine.png" in result["final_response"]) is per_key
+    assert ("other-thread.png" in result["final_response"]) is not per_key
+
+
+def test_outbox_created_by_the_run_itself_is_the_one_scanned(fake, monkeypatch, tmp_path):
+    """An upgraded barx-agent makes the key's directory during its first run. The note sent before it named the
+    shared root, but the scan after it looks only in the key's directory: the root holds other threads' files.
+    A file the model names (`FILE:`) still resolves in the root (see _media_lines)."""
+    monkeypatch.setattr(rt, "_OUTBOX", str(tmp_path))
+    monkeypatch.setattr(rt, "conversation_key", lambda agent: ("k", "interactive"))
+    (tmp_path / "other-thread.png").write_text("x")
+    monkeypatch.setattr(rt.time, "time", lambda: 0.0)
+    own = tmp_path / hashlib.sha256(b"k").hexdigest()[:24]
+    close = rt._Projector.close
+
+    def close_after_mkdir(self):
+        own.mkdir()
+        (own / "mine.png").write_text("x")
+        close(self)
+
+    monkeypatch.setattr(rt._Projector, "close", close_after_mkdir)
+    result, _ = _run(fake, monkeypatch, FakeAgent(), text="upload the mockups")
+    assert f"save it in {tmp_path}/ and put one line" in json.loads(fake.log.read_text())["stdin"]
+    assert "other-thread.png" not in result["final_response"]
+    assert "mine.png" in result["final_response"] and "report.md" in result["final_response"]
+
+
+def _silent_run(fake, monkeypatch, *, max_silent_s=None):
+    """A live child that emits nothing until released; returns the activity stamps seen meanwhile."""
+    agent = FakeAgent()
+    log = fake.log
+    monkeypatch.setattr(rt, "_HEARTBEAT_S", 0.1)
+    if max_silent_s is not None:
+        monkeypatch.setattr(rt, "_max_silent_s", lambda: max_silent_s)
+    stamps: list[str] = []
+    agent._touch_activity = stamps.append
+    release = threading.Timer(2.0, lambda: open(str(log) + ".go", "w").close())
+    release.start()
+    try:
+        _run(fake, monkeypatch, agent, mode="slow")
+    finally:
+        release.cancel()
+    return stamps
+
+
+def test_a_silent_live_run_keeps_reporting_activity(fake, monkeypatch):
+    # The stall watchdog killed runs that were only quiet: a long command, or a wait behind the live run (2026-12-16).
+    stamps = _silent_run(fake, monkeypatch)
+    assert stamps.count("barx-agent run alive") >= 3
+
+
+def test_the_heartbeat_stops_after_the_silence_limit(fake, monkeypatch):
+    # A hung run must still reach the watchdog.
+    stamps = _silent_run(fake, monkeypatch, max_silent_s=0.3)
+    assert 1 <= stamps.count("barx-agent run alive") <= 4
+
+
+def test_a_run_waiting_for_a_slot_says_so_on_the_card(fake, monkeypatch):
+    # 2026-12-16: a thread sat on "Working on your request" for minutes because its run was queued for a host slot.
+    monkeypatch.setattr(rt, "_QUEUE_NOTE_AFTER_S", 0.3)
+    monkeypatch.setattr(rt, "_QUEUE_NOTE_EVERY_S", 0.3)
+    agent = FakeAgent()
+    release = threading.Timer(1.5, lambda: open(str(fake.log) + ".go", "w").close())
+    release.start()
+    try:
+        _run(fake, monkeypatch, agent, mode="slow")
+    finally:
+        release.cancel()
+    notes = [a[0][1] for a in agent.progress if a[0] and a[0][0] == "_thinking"]
+    assert notes and all(n.startswith("Waiting for the previous run or a free agent slot") for n in notes)
+
+
+def test_a_run_that_has_started_never_claims_to_wait(fake, monkeypatch):
+    monkeypatch.setattr(rt, "_QUEUE_NOTE_AFTER_S", 0.0)
+    agent = FakeAgent()
+    _run(fake, monkeypatch, agent)
+    assert not [a for a in agent.progress if a[0] and a[0][0] == "_thinking"]

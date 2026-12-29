@@ -1379,6 +1379,9 @@ platform:
       bad: "Resposta ruim"
       bad_a11y: "Enviar feedback negativo sobre esta resposta"
     ai_disclaimer: "Gerado por IA, sem revisão. Confira antes de usar."
+    error_next_steps: "Algo deu errado e não consegui terminar. O que concluí até aqui está acima. Você pode tentar de novo, reformular o pedido ou pedir ajuda a uma pessoa."
+    error_retry: "Tentar de novo"
+    error_retrying: "Tentando de novo…"
     status:
       thinking: "está pensando..."
       still_working: "ainda trabalhando… ({elapsed})"
