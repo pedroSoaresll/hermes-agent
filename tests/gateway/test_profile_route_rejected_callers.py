@@ -5,6 +5,7 @@ multiplexing; shutdown notices, the watch-notification drain and async-delegatio
 skip that one item and keep serving every other profile, without a retry storm.
 """
 
+import logging
 import queue
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -150,3 +151,77 @@ async def test_watch_drain_survives_a_scope_that_refuses_on_entry(homes, monkeyp
 
     assert injected == ["ok"]
     assert pending.empty()
+
+
+def _routed_runner(monkeypatch, *, match=None):
+    """A multiplexed runner whose one configured route names ``retired-x``, which this gateway does not serve."""
+    from types import SimpleNamespace
+
+    from gateway import profile_routing
+
+    runner = _bare_runner({})
+    runner.config.profile_routes = ["route"]
+    monkeypatch.setattr(profile_routing, "match_profile_route",
+                        match or (lambda routes, **kwargs: SimpleNamespace(name="route-x", profile="retired-x")))
+    return runner
+
+
+# (case, log fragment, stays WARNING with a traceback under the background flag)
+ROUTE_REJECTIONS = [
+    ("unserved", "target profile", False),
+    ("matcher", "profile route matching failed", True),
+    ("served_set", "served-profile set could not be resolved", True),
+]
+
+
+@pytest.mark.parametrize("background", [True, False])
+@pytest.mark.parametrize("case,fragment,loud", ROUTE_REJECTIONS)
+def test_route_rejection_is_debug_only_for_the_unserved_target_under_the_background_flag(
+        homes, monkeypatch, caplog, background, case, fragment, loud):
+    from contextlib import nullcontext
+
+    from gateway import profile_routing
+    from gateway import run as run_module
+    from gateway.profile_routing import ProfileRouteRejected
+    from gateway.run_profile_home import background_profile_refusals
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(case + " exploded")
+
+    runner = _routed_runner(monkeypatch)
+    if case == "matcher":
+        monkeypatch.setattr(profile_routing, "match_profile_route", boom)
+    if case == "served_set":
+        monkeypatch.setattr(run_module, "_multiplex_profile_homes", boom)
+    caplog.set_level(logging.DEBUG, logger="gateway.run")
+    with (background_profile_refusals() if background else nullcontext()):
+        with pytest.raises(ProfileRouteRejected):
+            runner._profile_name_for_source(_src("1", None))
+    records = [r for r in caplog.records if fragment in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].levelno == (logging.WARNING if (loud or not background) else logging.DEBUG)
+    assert bool(records[0].exc_info) == loud
+
+
+@pytest.mark.parametrize("fault", ["profile_exists", "served_names"])
+def test_a_resolver_fault_under_the_background_flag_is_still_a_warning_with_a_traceback(
+        homes, monkeypatch, caplog, fault):
+    from hermes_cli import profiles
+    from gateway import run_profile_home
+    from gateway.profile_routing import ProfileRouteRejected
+    from gateway.run_profile_home import background_profile_refusals
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(fault + " exploded")
+
+    if fault == "profile_exists":
+        monkeypatch.setattr(profiles, "profile_exists", boom)
+    else:
+        monkeypatch.setattr(run_profile_home, "_served_names", boom)
+    runner = _bare_runner({})
+    caplog.set_level(logging.DEBUG, logger="gateway.run")
+    with background_profile_refusals():
+        with pytest.raises(ProfileRouteRejected):
+            runner._resolve_profile_home_for_source(_src("1", "served"))
+    records = [r for r in caplog.records if "could not be resolved" in r.getMessage()]
+    assert [(r.levelno, bool(r.exc_info)) for r in records] == [(logging.WARNING, True)]

@@ -3937,6 +3937,7 @@ class GatewayRunner(
             if isinstance(owner, tuple):
                 adapter_profile = owner[1]
         from gateway.profile_routing import ProfileRouteRejected, match_profile_route
+        from gateway.run_profile_home import refusal_log_level
         try:
             matched = match_profile_route(
                 routes, platform=source.platform.value, guild_id=getattr(source, "guild_id", None),
@@ -3957,9 +3958,8 @@ class GatewayRunner(
                     matched.name, exc_info=True)
                 raise ProfileRouteRejected(matched.name) from exc
             if matched.profile not in served:
-                logger.warning(
-                    "Rejecting profile route %r: target profile %r is not served",
-                    matched.name, matched.profile)
+                logger.log(refusal_log_level(), "Rejecting profile route %r: target profile %r is not served",
+                           matched.name, matched.profile)
                 raise ProfileRouteRejected(matched.name, matched.profile)
             return matched.profile
         logger.debug(

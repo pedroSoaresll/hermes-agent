@@ -221,6 +221,8 @@ gateway under the backend, and do NOT "fix" update locks by widening the tree-ki
   `get_process_hermes_home()` unchanged. Do not add another routing decision that compares
   against `get_process_hermes_home()` directly; that resolver is for process-level assets.
 
+Background scans (goal re-kick, heartbeat restore) run under `background_profile_refusals()`: an unserved profile logs DEBUG there, faults stay WARNING.
+
 ## Tests
 
 `tests/gateway/`. Adapter tests exercise the real delivery path with a fake transport; never
