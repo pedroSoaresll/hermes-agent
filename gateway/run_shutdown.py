@@ -1898,11 +1898,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         logger.info("Shutdown phase: cron interrupt notices done at +%.2fs", ctx.elapsed())
 
     async def _stop_finalize_agents_and_adapters(self, ctx: GatewayShutdownMixin._StopContext) -> None:
-        """Detached restart launch, agent finalization, idle-cache cleanup, adapter teardown."""
+        """Detached restart launch, agent finalization, idle-cache cleanup, adapter teardown. Each awaited step is
+        guarded on its own (OPS-80): a cancel from below in one step must not skip the adapter disconnects."""
         if self._restart_requested and self._restart_detached:
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
-                await self._launch_detached_restart_command()
-        await self._finalize_shutdown_agents(ctx.active_agents)
+                await _survive_cancel_from_below("detached_launch", self._launch_detached_restart_command())
+        await _survive_cancel_from_below("agent_finalize", self._finalize_shutdown_agents(ctx.active_agents))
         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
         _cache_lock = getattr(self, "_agent_cache_lock", None)
         _cache = getattr(self, "_agent_cache", None)
@@ -1912,21 +1913,22 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 _cache.clear()
             for _key, _entry in _idle_agents:
                 # Bounded + off-loop: a wedged memory provider here once made SIGTERM hang forever.
-                await self._cleanup_agent_resources_off_loop(
+                await _survive_cancel_from_below("idle_cache_cleanup", self._cleanup_agent_resources_off_loop(
                     _entry[0] if isinstance(_entry, tuple) else _entry, context="shutdown idle-cache",
                     session_key=_key,
-                )
+                ))
         # Settle completion flush tasks while adapters are alive so every watcher gets a retryable result.
         cancel_completion_batches = getattr(self, "_cancel_process_completion_batch_tasks", None)
         if cancel_completion_batches is not None:
-            await cancel_completion_batches()
+            await _survive_cancel_from_below("completion_batches", cancel_completion_batches())
         for platform, adapter in list(self.adapters.items()):
-            await self._bounded_adapter_teardown(adapter, platform)
+            await _survive_cancel_from_below("adapter_disconnect", self._bounded_adapter_teardown(adapter, platform))
         # Disconnect secondary-profile adapters (multiplex mode).
         _profile_adapters = getattr(self, "_profile_adapters", {})
         for _prof, _amap in list(_profile_adapters.items()):
             for platform, adapter in list(_amap.items()):
-                await self._bounded_adapter_teardown(adapter, platform, profile=_prof)
+                await _survive_cancel_from_below("adapter_disconnect", self._bounded_adapter_teardown(
+                    adapter, platform, profile=_prof))
             _amap.clear()
         _profile_adapters.clear()
         logger.info("Shutdown phase: all adapters disconnected at +%.2fs", ctx.elapsed())
