@@ -7,6 +7,7 @@ import time
 from types import SimpleNamespace
 
 from gateway import shutdown_flush
+from gateway.session_recovery import SessionLookup, SessionResolution
 from gateway.shutdown_flush import QUARANTINE_SUFFIX, UNCLAIMED_SPOOL_MAX_AGE_DAYS, _recover_one_payload
 
 
@@ -41,7 +42,6 @@ def test_recent_unresolvable_file_stays_for_the_next_start(tmp_path):
 
 def test_lookup_error_keeps_the_file_past_seven_days(tmp_path, caplog):
     """T7: a failed lookup says nothing about the session, so the file is never set aside, however old."""
-    from gateway.session_recovery import SessionLookup, SessionResolution
     path, payload = _spool(tmp_path, UNCLAIMED_SPOOL_MAX_AGE_DAYS + 1)
     resolver = _resolver(SessionResolution(SessionLookup.LOOKUP_ERROR))
     assert _recover_one_payload(None, path, payload, session_resolver=resolver, blocked_sessions={}) is False
@@ -52,7 +52,6 @@ def test_lookup_error_keeps_the_file_past_seven_days(tmp_path, caplog):
 
 def test_webhook_already_processed_is_set_aside_at_once_with_its_bytes(tmp_path, caplog):
     """T8: a webhook whose session ended webhook_complete was processed; it is moved aside now, unchanged."""
-    from gateway.session_recovery import SessionLookup, SessionResolution
     path, payload = _spool(tmp_path, 1)
     before = path.read_bytes()
     resolver = _resolver(SessionResolution(SessionLookup.MISS, webhook_completed=True))
@@ -65,7 +64,6 @@ def test_webhook_already_processed_is_set_aside_at_once_with_its_bytes(tmp_path,
 
 def test_other_miss_is_kept_under_seven_days_and_set_aside_after(tmp_path):
     """T9: an unclaimed file keeps its age-based life; only a week-old one is set aside."""
-    from gateway.session_recovery import SessionLookup, SessionResolution
     resolver = _resolver(SessionResolution(SessionLookup.MISS))
     recent, recent_payload = _spool(tmp_path, 1, name="recent.json")
     assert _recover_one_payload(None, recent, recent_payload, session_resolver=resolver, blocked_sessions={}) is False
@@ -90,9 +88,28 @@ def test_boot_lookup_error_warning_names_the_exception_class(tmp_path, caplog):
     assert "alert text" not in caplog.text
 
 
+def test_lookup_error_without_detail_warns_no_detail(tmp_path, caplog):
+    """T-R4 (OPS-77 R4): a LOOKUP_ERROR that carries no error detail says so in the boot WARNING, not ``None``."""
+    path, payload = _spool(tmp_path, 1)
+    resolver = _resolver(SessionResolution(SessionLookup.LOOKUP_ERROR))
+    assert _recover_one_payload(None, path, payload, session_resolver=resolver, blocked_sessions={}) is False
+    assert path.exists()
+    assert "no detail" in caplog.text
+    assert "(None)" not in caplog.text
+
+
+def test_lookup_error_detail_is_capped_at_200_characters_in_the_boot_warning(tmp_path, caplog):
+    """T-R4 (OPS-77 R4): a long store error is cut to 200 characters in the boot WARNING, and the rest is not logged."""
+    path, payload = _spool(tmp_path, 1)
+    detail = "RuntimeError: " + "q" * 300
+    resolver = _resolver(SessionResolution(SessionLookup.LOOKUP_ERROR, error=detail))
+    assert _recover_one_payload(None, path, payload, session_resolver=resolver, blocked_sessions={}) is False
+    assert detail[:200] in caplog.text
+    assert "q" * 201 not in caplog.text
+
+
 def test_found_session_replays_the_text_into_that_session(tmp_path):
     """T10: a FOUND resolution replays the flush text into the resolved session, through the resolved store."""
-    from gateway.session_recovery import SessionLookup, SessionResolution
     path, payload = _spool(tmp_path, 1)
     appended = []
     store = SimpleNamespace(messages=SimpleNamespace(

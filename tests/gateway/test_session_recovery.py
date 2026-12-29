@@ -35,6 +35,16 @@ class _FakeGatewayDB:
             last_activity_at=None, message_count=0, origin=None))
 
 
+class _FakeSessions:
+    """The session listing the webhook check reads (``list_gateway_sessions``), over rows the test supplies."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def list_gateway_sessions(self, *, platform, active_only):
+        return [SimpleNamespace(session=row) for row in self.rows]
+
+
 def _store(tmp_path, db):
     config = GatewayConfig(multiplex_profiles=True)
     with patch("gateway.session.SessionStore._ensure_loaded"):
@@ -216,3 +226,51 @@ def test_lookup_error_names_the_store_exception_for_the_boot_warning(tmp_path):
     resolution = _store(tmp_path, db).resolve_session_id_for_key(key)
     assert resolution.outcome is SessionLookup.LOOKUP_ERROR
     assert "RuntimeError" in resolution.error and "database is locked" in resolution.error
+
+
+def test_webhook_without_flush_time_is_kept_then_set_aside_after_seven_days(tmp_path, real_db):
+    """T-R1 (OPS-77 R1): a webhook row ended webhook_complete makes no processed claim without a flush time, since
+    there is no fence to read. The answer is an ordinary MISS, so the boot keeps the file for seven days, as on base."""
+    key = "agent:main:webhook:alert:9"
+    holder = real_db.holder()
+    create_session(holder, "hook-9", "webhook", session_key=key)
+    end_session(holder, "hook-9", "webhook_complete")
+    store = _store(tmp_path, real_db)
+    resolution = store.resolve_session_id_for_key(key)
+    assert (resolution.outcome, resolution.webhook_completed) == (SessionLookup.MISS, False)
+    path = tmp_path / "pending-no-ts.json"
+    payload = {"session_key": key, "reason": "adapter_shutdown", "data": {"text": "alert text"}}
+    path.write_text(json.dumps(payload))
+
+    def boot(age_days):
+        old = time.time() - age_days * 86400
+        os.utime(path, (old, old))
+        return _recover_one_payload(
+            None, path, payload, blocked_sessions={},
+            session_resolver=lambda session_key, not_after=None: store.resolve_session_id_for_key(
+                session_key, not_after=not_after))
+
+    assert boot(0) is False
+    assert path.exists()
+    assert boot(UNCLAIMED_SPOOL_MAX_AGE_DAYS + 1) is False
+    assert not path.exists()
+    assert path.with_name(path.name + QUARANTINE_SUFFIX).exists()
+
+
+def test_row_with_unknown_start_is_not_adopted(tmp_path):
+    """T-R3 (OPS-77 R3): a row whose start is unknown cannot be shown to be the origin of the flushed message, so the
+    FOUND path does not adopt it. The schema keeps started_at NOT NULL, so the row is a stand-in."""
+    key = "agent:main:telegram:dm:42"
+    db = _FakeGatewayDB({key: {"id": "null-start", "started_at": None}})
+    adopted = _store(tmp_path, db).resolve_session_id_for_key(key, not_after=1700000000)
+    assert adopted.outcome is SessionLookup.MISS
+
+
+def test_webhook_row_with_unknown_start_is_not_claimed_as_processed(tmp_path):
+    """T-R3 (OPS-77 R3): a webhook row ended webhook_complete with an unknown start cannot be shown to have started
+    before the flush, so the webhook check does not claim the flushed message processed. A stand-in row, as above."""
+    ended = "agent:main:webhook:alert:8"
+    db = _FakeGatewayDB({})
+    db.sessions = _FakeSessions([SimpleNamespace(session_key=ended, end_reason="webhook_complete", started_at=None)])
+    claimed = _store(tmp_path, db).resolve_session_id_for_key(ended, not_after=1700000000)
+    assert (claimed.outcome, claimed.webhook_completed) == (SessionLookup.MISS, False)
