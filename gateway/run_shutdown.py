@@ -36,7 +36,9 @@ from gateway.run_shutdown_home_notice import (
     settle_home_online_notice_debt,
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
-from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
+from gateway.shutdown_watchdog import (
+    arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay, stop_phase,
+)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -60,6 +62,7 @@ async def _survive_cancel_from_below(phase: str, awaitable, on_cancel=None):
     """Await one stop phase (OPS-80). A CancelledError the stop did not ask for (this task was not cancelled) is
     logged with its traceback and the stop goes on to the next phase, which gets ``CANCELLED_FROM_BELOW``;
     ``on_cancel`` records it for the caller. A cancel of the stop task itself propagates."""
+    stop_phase.set(phase)
     try:
         return await awaitable
     except asyncio.CancelledError:
@@ -2200,6 +2203,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             await _survive_cancel_from_below("finalize_agents_and_adapters",
                                              GatewayRunner._stop_finalize_agents_and_adapters(self, ctx))
             await _survive_cancel_from_below("release_runtime_state", GatewayRunner._stop_release_runtime_state(self, ctx))
+            stop_phase.set("quiesce_and_close_session_dbs")
             try:
                 GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
             except asyncio.CancelledError:
