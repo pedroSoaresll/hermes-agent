@@ -365,3 +365,16 @@ async def test_a_swallowed_cancel_is_distinguishable_from_a_normal_completion():
         "a phase cut short by a swallowed cancel returns the same value as one that completed, "
         f"so a caller cannot tell them apart: normal={normal!r} swallowed={swallowed!r}"
     )
+
+
+@pytest.mark.asyncio
+async def test_the_room_worker_check_does_not_log_still_settling_after_a_swallowed_cancel(caplog):
+    runner, _adapter = make_restart_runner()
+    runner._restart_drain_timeout = 0.0
+    runner._stop_hosted_room_worker = AsyncMock(side_effect=asyncio.CancelledError())
+    with caplog.at_level(logging.WARNING, logger="gateway.run"), _stop_env(runner, AsyncMock()):
+        await runner.stop()
+    settling = [r.getMessage() for r in caplog.records if "still settling" in r.getMessage()]
+    assert not settling, (
+        "a room worker cut short by a cancel from below was reported as still settling: " + repr(settling)
+    )
