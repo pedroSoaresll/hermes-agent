@@ -368,13 +368,15 @@ class SessionLifecycleMixin:
         return self._update_all_entries_locked(
             lambda entry: self._expire_stale_marker_locked(entry, now, window_s, is_running))
 
-    def prune_old_entries(self, max_age_days: int, *, expire_stale_markers: bool = True) -> int:
+    def prune_old_entries(self, max_age_days: int, *, expire_stale_markers: bool = True,
+                          is_running=None) -> int:
         """Drop routing entries idle (by ``updated_at``) for more than max_age_days; suspended
         entries and entries with active background processes are kept. Only the key -> session_id
         mapping is dropped (the transcript stays). ``max_age_days <= 0`` disables. Returns count.
 
         ``expire_stale_markers`` (the resume-marker kill switch) first expires every stale ``resume_pending`` mark,
-        under the same lock and through the same locked helper, so each expiry is logged before its route goes."""
+        under the same lock and through the same locked helper, so each expiry is logged before its route goes.
+        ``is_running(session_key)`` is the runner's running-agent check: a session it reports running keeps its mark."""
         if max_age_days is None or max_age_days <= 0:
             return 0
         cutoff = _now() - timedelta(days=max_age_days)
@@ -390,7 +392,7 @@ class SessionLifecycleMixin:
                 # Expire before dropping: a stale mark is logged even when this pass also drops its route.
                 now, window_s = _now(), auto_continue_freshness_window()
                 expired = self._mutate_all_entries_locked(
-                    lambda entry: self._expire_stale_marker_locked(entry, now, window_s))
+                    lambda entry: self._expire_stale_marker_locked(entry, now, window_s, is_running))
             held = getattr(self, "_unparsed_routes", None) or {}
             removed_keys = [key for key, entry in list(self._entries.items()) if _idle(entry.session_key, entry)]
             # A held route (platform not registered yet) expires on the same clock, or it outlives every peer.

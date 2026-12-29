@@ -298,3 +298,15 @@ class TestPruneExpiresStaleResumeMarkers:
         assert removed == 1
         assert entry.resume_pending is True
         assert entry.resume_expired_at is None
+
+    def test_prune_does_not_expire_a_session_whose_agent_is_running(self, tmp_path, monkeypatch):
+        """No active-turn token, but the runner reports an agent running: the sweep guard covers prune too."""
+        monkeypatch.setenv("HERMES_AUTO_CONTINUE_FRESHNESS", "3600")
+        store = _make_store(tmp_path)
+        entry = self._marked_idle(store, "dm-agent", marked_age_s=7200)
+
+        self._prune_within(store, 30, is_running=lambda key: key == "dm-agent")
+
+        assert entry.active_turn_token is None
+        assert entry.resume_pending is True
+        assert entry.resume_expired_at is None

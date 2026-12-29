@@ -103,7 +103,7 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
                 max_age = int(getattr(self.config, "session_store_max_age_days", 0) or 0)
                 enabled = self._resume_pending_sweep_enabled()
                 if max_age > 0 and (n := await self.async_session_store.prune_old_entries(
-                        max_age, expire_stale_markers=enabled)):
+                        max_age, expire_stale_markers=enabled, is_running=self._session_has_running_agent)):
                     logger.info("SessionStore prune: dropped %d stale entries", n)
             except Exception as e:
                 logger.debug("SessionStore prune failed: %s", e)
@@ -119,15 +119,19 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
             logger.debug("resume_pending_sweep_enabled unreadable; using default", exc_info=True)
             return True
 
+    def _session_has_running_agent(self, session_key: str) -> bool:
+        """True when the runner holds a live agent for *session_key*. The sweep and prune skip such a session."""
+        running = getattr(self, "_running_agents", None)
+        return running is not None and session_key in running
+
     async def _sweep_stale_resume_pending(self) -> int:
         """Expire ``resume_pending`` marks older than the auto-continue freshness window. Called at boot after crash
         recovery and before the resume pass, and on each housekeeping pass. A session with a running agent is skipped."""
         from datetime import datetime
         from gateway.session_lifecycle import auto_continue_freshness_window
-        running = getattr(self, "_running_agents", None)
         expired = await self.async_session_store.sweep_stale_resume_pending(
             datetime.now(), auto_continue_freshness_window(),
-            is_running=lambda key: running is not None and key in running,
+            is_running=self._session_has_running_agent,
             enabled=self._resume_pending_sweep_enabled())
         if expired:
             logger.info("Resume-pending sweep: expired %d stale marker(s)", expired)
