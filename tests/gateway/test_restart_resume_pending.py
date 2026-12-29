@@ -218,6 +218,139 @@ class TestClearResumePending:
 
 
 # ---------------------------------------------------------------------------
+# SessionStore.sweep_stale_resume_pending (D10: stale markers expire in place)
+# ---------------------------------------------------------------------------
+
+
+_SWEEP_WINDOW_S = 3600.0
+
+
+class TestSweepStaleResumePending:
+    """A ``resume_pending`` marker older than the freshness window expires in place: the flag goes false, the
+    reason and the mark stay, ``resume_expired_at`` and ``resume_expired_reason`` are added, and the entry stays."""
+
+    @staticmethod
+    def _marked(store, age_s: float, reason: str = "restart_timeout"):
+        key = store.get_or_create_session(_make_source()).session_key
+        row = store._entries[key]
+        row.resume_pending = True
+        row.resume_reason = reason
+        row.last_resume_marked_at = datetime.now() - timedelta(seconds=age_s)
+        return row
+
+    def test_fresh_marker_is_kept(self, tmp_path):
+        store = _make_store(tmp_path)
+        row = self._marked(store, age_s=600)
+
+        assert store.sweep_stale_resume_pending(datetime.now(), _SWEEP_WINDOW_S) == 0
+        assert row.resume_pending is True
+        assert row.resume_expired_at is None
+
+    def test_stale_marker_expires_in_place(self, tmp_path):
+        store = _make_store(tmp_path)
+        row = self._marked(store, age_s=7200)
+        marked_at = row.last_resume_marked_at
+        now = datetime.now()
+
+        assert store.sweep_stale_resume_pending(now, _SWEEP_WINDOW_S) == 1
+        assert row.resume_pending is False
+        assert row.resume_reason == "restart_timeout"
+        assert row.last_resume_marked_at == marked_at
+        assert row.resume_expired_at == now
+        assert row.resume_expired_reason
+        assert row.session_key in store._entries
+
+    def test_session_with_a_running_turn_is_never_swept(self, tmp_path):
+        store = _make_store(tmp_path)
+        row = self._marked(store, age_s=7200)
+        row.active_turn_token = "turn-token"
+
+        assert store.sweep_stale_resume_pending(datetime.now(), _SWEEP_WINDOW_S) == 0
+        assert row.resume_pending is True
+
+    def test_running_agent_predicate_protects_a_session(self, tmp_path):
+        store = _make_store(tmp_path)
+        row = self._marked(store, age_s=7200)
+
+        swept = store.sweep_stale_resume_pending(
+            datetime.now(), _SWEEP_WINDOW_S, is_running=lambda key: key == row.session_key)
+
+        assert swept == 0
+        assert row.resume_pending is True
+
+    def test_kill_switch_off_is_a_noop(self, tmp_path):
+        store = _make_store(tmp_path)
+        row = self._marked(store, age_s=7200)
+
+        with patch.object(store, "_save") as save:
+            swept = store.sweep_stale_resume_pending(datetime.now(), _SWEEP_WINDOW_S, enabled=False)
+
+        assert swept == 0
+        assert row.resume_pending is True
+        assert row.resume_expired_at is None
+        save.assert_not_called()
+
+    def test_second_run_is_a_noop(self, tmp_path):
+        store = _make_store(tmp_path)
+        row = self._marked(store, age_s=7200)
+        now = datetime.now()
+
+        with patch.object(store, "_save", wraps=store._save) as save:
+            assert store.sweep_stale_resume_pending(now, _SWEEP_WINDOW_S) == 1
+            assert store.sweep_stale_resume_pending(now, _SWEEP_WINDOW_S) == 0
+
+        assert save.call_count == 1
+        assert row.resume_expired_at == now
+
+    def test_sweep_runs_through_the_locked_helper_not_update_entry(self, tmp_path):
+        store = _make_store(tmp_path)
+        self._marked(store, age_s=7200)
+
+        with patch.object(store, "_update_all_entries_locked",
+                          wraps=store._update_all_entries_locked) as locked, \
+             patch.object(store, "_update_entry") as per_entry:
+            store.sweep_stale_resume_pending(datetime.now(), _SWEEP_WINDOW_S)
+
+        assert locked.call_count == 1
+        per_entry.assert_not_called()
+
+    def test_unknown_mark_time_counts_as_fresh(self, tmp_path):
+        store = _make_store(tmp_path)
+        row = self._marked(store, age_s=7200)
+        row.last_resume_marked_at = None
+
+        assert store.sweep_stale_resume_pending(datetime.now(), _SWEEP_WINDOW_S) == 0
+        assert row.resume_pending is True
+
+    def test_turn_recovery_rearm_is_not_expired_by_the_boot_sweep(self, tmp_path):
+        """Boot order: recover_interrupted_turns re-arms a crash-left turn with a fresh mark, and the sweep runs after it."""
+        store = _make_store(tmp_path)
+        key = store.get_or_create_session(_make_source()).session_key
+        row = store._entries[key]
+        row.active_turn_token = "crashed-turn"
+        row.active_turn_started_at = datetime.now(UTC) - timedelta(minutes=5)
+
+        assert store.recover_interrupted_turns() == 1
+        assert store.sweep_stale_resume_pending(datetime.now(), _SWEEP_WINDOW_S) == 0
+        assert row.resume_pending is True
+        assert row.resume_reason == "restart_interrupted"
+
+    def test_expiry_fields_round_trip_through_the_row(self):
+        now = datetime.now()
+        row = SessionEntry(session_key="agent:main:telegram:dm:1", session_id="sid-1",
+                           created_at=now, updated_at=now, resume_pending=False,
+                           resume_reason="restart_timeout", last_resume_marked_at=now - timedelta(hours=2),
+                           resume_expired_at=now, resume_expired_reason="stale_window")
+        back = SessionEntry.from_dict(row.to_dict())
+        assert back.resume_expired_at == now
+        assert back.resume_expired_reason == "stale_window"
+
+    def test_kill_switch_defaults_on(self):
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+        assert DEFAULT_CONFIG["agent"]["resume_pending_sweep_enabled"] is True
+
+
+# ---------------------------------------------------------------------------
 # SessionStore.get_or_create_session resume_pending behaviour
 # ---------------------------------------------------------------------------
 
