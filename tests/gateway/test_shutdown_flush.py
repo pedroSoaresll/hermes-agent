@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from gateway.session_recovery import SessionLookup, SessionResolution
 from gateway.shutdown_flush import (
     flush_overflow_to_file,
     flush_pending_to_file,
@@ -131,7 +132,7 @@ def test_recover_payload_without_session_id_uses_resolver_and_deletes_file(
 
     mock_store = MagicMock()
     routed_store = MagicMock()  # the handle on the store owning the key, as the resolver reports it
-    resolver = MagicMock(return_value=("sid-resolved", routed_store))
+    resolver = MagicMock(return_value=SessionResolution(SessionLookup.FOUND, "sid-resolved", routed_store))
     count = recover_pending_to_db(mock_store, session_resolver=resolver)
 
     assert count == 1
@@ -143,10 +144,10 @@ def test_recover_payload_without_session_id_uses_resolver_and_deletes_file(
     mock_store.messages.append.assert_not_called()
     assert not flush_file.exists()
 
-    # A resolver that names an id but no store (fail-closed profile home) preserves the file
+    # A lookup that cannot reach a store (fail-closed profile home) preserves the file
     # instead of appending to the owned root store.
     flush_file.write_text(json.dumps(payload), encoding="utf-8")
-    resolver = MagicMock(return_value=("sid-resolved", None))
+    resolver = MagicMock(return_value=SessionResolution(SessionLookup.LOOKUP_ERROR))
     assert recover_pending_to_db(mock_store, session_resolver=resolver) == 0
     mock_store.messages.append.assert_not_called()
     assert flush_file.exists()

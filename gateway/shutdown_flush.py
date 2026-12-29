@@ -23,6 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 from hermes_dir_acl import make_user_dir
+from gateway.session_recovery import SessionLookup, SessionResolution
 from persistence.core.errors import PersistenceError
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,8 @@ logger = logging.getLogger(__name__)
 TRANSCRIPT_CAP_DROP_REASON = "transcript_cap_drop"
 # Reason tag for agent-history snapshots: kept for manual operator recovery, never replayed.
 AGENT_HISTORY_REASON = "shutdown-with-unpersisted-agent-history"
-# Suffix for a spool file whose row the database rejected; no replay glob matches it.
+# Suffix for a spool file set aside out of every replay, its bytes unchanged: a row the database rejected,
+# a file no session claimed for UNCLAIMED_SPOOL_MAX_AGE_DAYS, or a webhook whose session was already processed.
 QUARANTINE_SUFFIX = ".bad"
 # A flush file no session has claimed after this long is set aside instead of warned about at every start.
 UNCLAIMED_SPOOL_MAX_AGE_DAYS = 7
@@ -309,6 +311,18 @@ def _is_stale_spool_file(path: Path) -> bool:
         return False
 
 
+def _set_aside_unclaimed(path: Path, session_key: str, why: str) -> None:
+    """Move a flush file out of every replay, its bytes unchanged, so the text stays on disk for manual recovery."""
+    target = path.with_name(path.name + QUARANTINE_SUFFIX)
+    try:
+        path.replace(target)
+    except OSError as exc:
+        logger.warning("Cannot recover pending message for %s and could not set it aside: %s", session_key, exc)
+        return
+    logger.warning("Cannot recover pending message for %s: %s. Moved it to %s for manual recovery",
+                   session_key, why, target)
+
+
 def _quarantine_spool_file(path: Path, session_id: str, exc: BaseException) -> None:
     """Move a spool file whose row the database rejected out of every replay, so it cannot hold its
     session's later rows back on every write and every restart. It stays on disk for manual recovery."""
@@ -347,15 +361,16 @@ def _order_flush_files(paths) -> list[Path]:
     return [path for _key, path in entries]
 
 
-def _resolve_payload_session(session_resolver, source_key, payload: dict[str, Any], session_key: str):
-    """``(session_id, persistence)`` for a pending payload, or None to preserve its file.
+def _resolve_payload_session(session_resolver, source_key, payload: dict[str, Any], session_key: str) -> SessionResolution:
+    """The resolution of a pending payload's session: FOUND replays into it, LOOKUP_ERROR keeps the file
+    where it is, and MISS leaves the file to the caller's set-aside rules.
 
     The recorded slot key is tried first: when the store knows it, it names the session the event
     was queued for, and re-deriving from a source that no longer carries the receiving bot's
-    identity could pick another conversation. Only a confirmed miss (the resolver answers None)
-    falls back to the store's key for the recorded ``source``. A failed lookup is not a miss: it
-    stops here and keeps the file for the next boot, or a transient read error on the slot key
-    would land the message in whichever other conversation the derived key names.
+    identity could pick another conversation. Only a confirmed miss falls back to the store's key for
+    the recorded ``source``. A failed lookup is not a miss: it stops here and keeps the file for the
+    next boot, or a transient read error on the slot key would land the message in whichever other
+    conversation the derived key names. Only the recorded key's miss decides ``webhook_completed``.
     """
     keys = [session_key]
     source = payload.get("source")
@@ -365,19 +380,20 @@ def _resolve_payload_session(session_resolver, source_key, payload: dict[str, An
         # health: allow BLE001 -- an underivable source still recovers through the recorded key
         except Exception as exc:
             logger.debug("Could not derive the store key for %s: %s", session_key, exc)
+    misses = []
     for key in dict.fromkeys(keys):
         if not isinstance(key, str) or not key:
             continue
         try:
-            resolved = session_resolver(key, not_after=payload.get("ts"))
+            resolution = session_resolver(key, not_after=payload.get("ts"))
         # health: allow BLE001 -- a failing lookup preserves the flush file for the next boot
         except Exception as exc:
             logger.debug("Session key->id resolution failed for %s: %s", key, exc)
-            return None
-        if not resolved:
-            continue
-        return resolved if resolved[1] is not None else None
-    return None
+            return SessionResolution(SessionLookup.LOOKUP_ERROR)
+        if resolution.outcome is not SessionLookup.MISS:
+            return resolution
+        misses.append(resolution)
+    return misses[0] if misses else SessionResolution(SessionLookup.MISS)
 
 
 def recover_pending_to_db(persistence=None, *, session_resolver=None, source_key=None) -> int:
@@ -393,11 +409,11 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
 
     ``persistence`` is a storage interface handle; ``None`` opens (and afterwards closes) one on the
     current home's store. ``session_resolver`` (optional ``(session_key, not_after=ts) ->
-    (session_id, persistence) | None``, as :func:`recover_gateway_pending` builds from the session
-    store) is required for real flush files: adapter ``MessageEvent`` objects carry no
-    ``session_id``, so without it every recovery lands in the skip branch. A returned handle routes
-    the append to the profile store owning the key (multiplexed gateways); ``None`` preserves the
-    file. ``source_key`` (optional ``source dict -> session_key``) derives the store's own key from
+    SessionResolution``, as :func:`recover_gateway_pending` builds from the session store) is required
+    for real flush files: adapter ``MessageEvent`` objects carry no ``session_id``, so without it every
+    recovery lands in the skip branch. A FOUND resolution routes the append to the profile store owning
+    the key (multiplexed gateways); a MISS keeps the file or sets it aside by age, and a LOOKUP_ERROR
+    keeps it. ``source_key`` (optional ``source dict -> session_key``) derives the store's own key from
     a payload's recorded ``source``; it is tried when the recorded slot key, which follows the
     queuing adapter's isolation flags, names no session the store knows (#136189).
     Returns ``(recovered, held_back)``: the number of
@@ -497,24 +513,26 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
     # carry a session_id; a resolver-resolved payload goes to the resolver's handle alone, never the
     # ambient root store (a None handle from the resolver is not a fallback signal; it is "preserve").
     session_id, target = data.get("session_id", ""), persistence
+    resolution = None
     if not session_id and session_resolver is not None:
-        resolved = _resolve_payload_session(session_resolver, source_key, payload, session_key)
-        if resolved:
-            session_id, target = resolved
+        resolution = _resolve_payload_session(session_resolver, source_key, payload, session_key)
+        if resolution.outcome is SessionLookup.FOUND:
+            session_id, target = resolution.session_id, resolution.store
     if not session_id:
+        if resolution is not None and resolution.outcome is SessionLookup.LOOKUP_ERROR:
+            # The store could not answer, which says nothing about the session: the file stays, however old.
+            logger.warning("Cannot recover pending message for %s: the session lookup failed; "
+                           "the flush file is kept at %s for the next start", session_key, path)
+            return False
+        if resolution is not None and resolution.webhook_completed:
+            # The webhook's session already ended webhook_complete, so the message was processed. Replaying it
+            # would resume that session, so it is set aside now rather than kept for a week.
+            _set_aside_unclaimed(path, session_key, "already processed; not replayed")
+            return False
         if _is_stale_spool_file(path):
             # No session will ever claim a file this old; leaving it warns on every start forever.
             # Setting it aside keeps the text on disk for manual recovery and out of every replay.
-            target = path.with_name(path.name + QUARANTINE_SUFFIX)
-            try:
-                path.replace(target)
-            except OSError as exc:
-                logger.warning("Cannot recover pending message for %s and could not set it aside: %s",
-                               session_key, exc)
-            else:
-                logger.warning("Cannot recover pending message for %s: no session ever claimed it "
-                               "in %d days. Moved it to %s for manual recovery",
-                               session_key, UNCLAIMED_SPOOL_MAX_AGE_DAYS, target)
+            _set_aside_unclaimed(path, session_key, f"no session ever claimed it in {UNCLAIMED_SPOOL_MAX_AGE_DAYS} days")
             return False
         logger.warning("Cannot recover pending message for %s: no session_id in flush file and "
                        "session_key-to-id resolution failed. "
@@ -541,9 +559,8 @@ def recover_gateway_pending(runner) -> int:
     store = runner.session_store
 
     def resolve(session_key, *, not_after=None):
-        # The id the session store resolves, with the handle beside the store owning the key.
-        resolved = store.resolve_session_id_for_key(session_key, not_after=not_after)
-        return (resolved[0], store._persistence_for_key(session_key)) if resolved else None
+        # The session the store resolves, with the handle on the store owning the key.
+        return store.resolve_session_id_for_key(session_key, not_after=not_after)
 
     def source_key(source):
         # The store's own key for the queued event's source, whatever the adapter keyed it by.
