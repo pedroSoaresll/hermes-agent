@@ -16,7 +16,7 @@ import hashlib
 import json
 import logging
 import os
-import pwd
+import pwd  # windows-footgun: ok — barx-agent runtime is POSIX-only (pwd, killpg, start_new_session)
 import re
 import signal
 import subprocess
@@ -427,7 +427,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
     interrupted = False
     try:
         child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 text=True, encoding="utf-8", start_new_session=True)
+                                 text=True, encoding="utf-8", start_new_session=True)  # detached-spawn: ok — watch_run waits on it and kills the group on interrupt or cap
     except OSError as exc:
         child, error = None, f"barx-agent could not start: {exc}"
     if child is not None:
@@ -439,12 +439,12 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
             while not stop.wait(min(0.5, _HEARTBEAT_S)):
                 if getattr(agent, "_interrupt_requested", False):
                     with suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGTERM)
+                        os.killpg(child.pid, signal.SIGTERM)  # windows-footgun: ok — POSIX only, see start_new_session
                     return
                 if max_run and time.monotonic() - started >= max_run:
                     capped.set()
                     with suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGTERM)
+                        os.killpg(child.pid, signal.SIGTERM)  # windows-footgun: ok — POSIX only, see start_new_session
                     return
                 if time.monotonic() - started >= _ACK_AFTER_S:
                     projector.acknowledge()

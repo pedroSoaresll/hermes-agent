@@ -9,7 +9,6 @@ argv and environment that go with them. Nothing here is reachable while ``execut
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -310,6 +309,8 @@ def run_lock(profile_root: Path, session: str):
 def profile_guard(profile_root: Path):
     """Serialises "decide whether to resume, then wipe" across the sessions of one profile, so a peer
     that takes its run lock a moment later cannot lose files to a wipe already in progress."""
+    import fcntl  # POSIX only: the wipe lock is an flock
+
     with process.open_lock_file(state_dir(profile_root) / "wipe.lock") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield

@@ -4333,7 +4333,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return False
         try:
             import fcntl  # POSIX only, as is the poller host
-            with open(_Path(_BARX_AGENT_LOCKS_DIR, f"{digest[:24]}.lock"), "rb") as lock:
+            with open(_Path(_BARX_AGENT_LOCKS_DIR, f"{digest[:24]}.lock"), "rb") as lock:  # windows-footgun: ok — binary "rb" open
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
