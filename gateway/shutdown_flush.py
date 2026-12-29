@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 from hermes_dir_acl import make_user_dir
-from gateway.session_recovery import SessionLookup, SessionResolution
+from gateway.session_recovery import SessionLookup, SessionResolution, lookup_failure
 from persistence.core.errors import PersistenceError
 
 logger = logging.getLogger(__name__)
@@ -367,11 +367,11 @@ def _resolve_payload_session(session_resolver, source_key, payload: dict[str, An
 
     The recorded slot key is tried first: when the store knows it, it names the session the event
     was queued for, and re-deriving from a source that no longer carries the receiving bot's
-    identity could pick another conversation. Only a confirmed miss falls back to the store's key for
-    the recorded ``source``. A failed lookup is not a miss: it stops here and keeps the file for the
-    next boot, or a transient read error on the slot key would land the message in whichever other
-    conversation the derived key names. The recorded key's miss decides ``webhook_completed``; only when that
-    key is unusable does the derived key's miss.
+    identity could pick another conversation. A MISS on the recorded key falls through to the store's
+    key for the recorded ``source``. A failed lookup is not a miss: it stops here and keeps the file for
+    the next boot, or a transient read error on the slot key would land the message in whichever other
+    conversation the derived key names. When both keys miss, the recorded key's miss is returned, so its
+    ``webhook_completed`` decides.
     """
     keys = [session_key]
     source = payload.get("source")
@@ -390,7 +390,7 @@ def _resolve_payload_session(session_resolver, source_key, payload: dict[str, An
         # health: allow BLE001 -- a failing lookup preserves the flush file for the next boot
         except Exception as exc:
             logger.debug("Session key->id resolution failed for %s: %s", key, exc)
-            return SessionResolution(SessionLookup.LOOKUP_ERROR)
+            return SessionResolution(SessionLookup.LOOKUP_ERROR, error=lookup_failure(exc))
         if resolution.outcome is not SessionLookup.MISS:
             return resolution
         misses.append(resolution)
@@ -522,12 +522,13 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
     if not session_id:
         if resolution is not None and resolution.outcome is SessionLookup.LOOKUP_ERROR:
             # The store could not answer, which says nothing about the session: the file stays, however old.
-            logger.warning("Cannot recover pending message for %s: the session lookup failed; "
-                           "the flush file is kept at %s for the next start", session_key, path)
+            logger.warning("Cannot recover pending message for %s: the session lookup failed (%s); "
+                           "the flush file is kept at %s for the next start", session_key, resolution.error, path)
             return False
-        if resolution is not None and resolution.webhook_completed:
+        if resolution is not None and resolution.webhook_completed is True and payload.get("ts") is not None:
             # The webhook's session already ended webhook_complete, so the message was processed. Replaying it
-            # would resume that session, so it is set aside now rather than kept for a week.
+            # would resume that session, so it is set aside now rather than kept for a week. A payload with no
+            # flush time has no start-time fence to read, so its row shows nothing about this message.
             _set_aside_unclaimed(path, session_key, "already processed; not replayed")
             return False
         if _is_stale_spool_file(path):

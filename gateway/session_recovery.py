@@ -35,12 +35,39 @@ class SessionLookup(Enum):
 class SessionResolution:
     """One answer from ``resolve_session_id_for_key``. ``session_id`` and ``store`` are set for FOUND only.
     ``webhook_completed`` is set for a MISS on a webhook key whose newest row ended ``webhook_complete``: the
-    message was already processed, and adopting that ended session would resume it."""
+    message was already processed, and adopting that ended session would resume it. That claim assumes the
+    session which wrote ``webhook_complete`` processed the spooled message. The start-time fence supports it: a
+    row started after the flush cannot have processed the message, so it claims nothing. A message queued while
+    an earlier session on the same key was still running can still pass the fence and be set aside unreplayed.
+    That is kept on purpose: the bytes stay on disk, the rename is reversible, and webhook messages are not
+    replayed by design. ``error`` is set for LOOKUP_ERROR only: what the store raised, as ``ClassName: message``."""
 
     outcome: SessionLookup
     session_id: Optional[str] = None
     store: Any = None
     webhook_completed: bool = False
+    error: Optional[str] = None
+
+
+def lookup_failure(exc: BaseException) -> str:
+    """The store's exception as ``ClassName: message``, the only text a LOOKUP_ERROR carries to the boot warning.
+    No payload content ever goes into it."""
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _started_after_flush(started_at: Any, not_after: Any) -> bool:
+    """Whether a row started after the flush, so it cannot be the origin of the flushed message. A flush time
+    that does not parse cannot be compared with, so it counts as after: nothing is adopted or claimed on a fence
+    that could not be read."""
+    if not_after is None or started_at is None:
+        return False
+    try:
+        flush_second = int(not_after)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    # ``ts`` is ``int(time.time())`` while ``started_at`` is a REAL, so compare whole seconds:
+    # a row minted in the same second as the flush is still a valid origin.
+    return math.floor(float(started_at)) > flush_second
 
 
 def _origin_json(source) -> Optional[str]:
@@ -298,7 +325,7 @@ class SessionRecoveryMixin:
             return SessionResolution(SessionLookup.MISS)
         store = self._persistence_for_key(session_key)
         if store is None:
-            return SessionResolution(SessionLookup.LOOKUP_ERROR)
+            return SessionResolution(SessionLookup.LOOKUP_ERROR, error="the profile's store is not reachable")
         session_id = self.peek_session_id(session_key)
         if session_id:
             return SessionResolution(SessionLookup.FOUND, session_id, store)
@@ -314,15 +341,12 @@ class SessionRecoveryMixin:
         # health: allow BLE001 -- a failed read is unknown, not absent: the flush file is kept for the next boot
         except Exception as exc:
             logger.debug("Session lookup failed for %s: %s", session_key, exc)
-            return SessionResolution(SessionLookup.LOOKUP_ERROR)
+            return SessionResolution(SessionLookup.LOOKUP_ERROR, error=lookup_failure(exc))
         if row is None:
             return self._miss_for_key(store, platform=platform, session_key=session_key, not_after=not_after)
         if not isinstance(row, dict) or not row.get("id"):
             return SessionResolution(SessionLookup.MISS)
-        started_at = row.get("started_at")
-        # ``ts`` is ``int(time.time())`` while ``started_at`` is a REAL, so compare whole seconds:
-        # a row minted in the same second as the flush is still a valid origin.
-        if not_after is not None and started_at is not None and math.floor(float(started_at)) > int(not_after):
+        if _started_after_flush(row.get("started_at"), not_after):
             return SessionResolution(SessionLookup.MISS)
         return SessionResolution(SessionLookup.FOUND, str(row["id"]), store)
 
@@ -338,10 +362,10 @@ class SessionRecoveryMixin:
         # health: allow BLE001 -- a failed read is unknown, not absent: the flush file is kept for the next boot
         except Exception as exc:
             logger.debug("Session lookup failed for %s: %s", session_key, exc)
-            return SessionResolution(SessionLookup.LOOKUP_ERROR)
+            return SessionResolution(SessionLookup.LOOKUP_ERROR, error=lookup_failure(exc))
         newest = next((entry.session for entry in entries if entry.session.session_key == session_key), None)
         processed = newest is not None and newest.end_reason == "webhook_complete" and (
-            not_after is None or newest.started_at is None or math.floor(newest.started_at) <= int(not_after))
+            not _started_after_flush(newest.started_at, not_after))
         return SessionResolution(SessionLookup.MISS, webhook_completed=processed)
 
     def _recover_session_from_db(

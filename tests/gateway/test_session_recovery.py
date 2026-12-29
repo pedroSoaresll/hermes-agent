@@ -11,6 +11,7 @@ import pytest
 
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
+from gateway.session_recovery import SessionLookup
 from gateway.shutdown_flush import QUARANTINE_SUFFIX, UNCLAIMED_SPOOL_MAX_AGE_DAYS, _recover_one_payload
 from persistence import ProfileScope
 from persistence.sqlite import SQLiteBackend
@@ -59,7 +60,6 @@ def real_db(tmp_path):
 def test_resolve_profile_namespaced_key_does_not_adopt_main_row(tmp_path):
     """A profile-namespaced key must never resolve into the root store's ``agent:main`` row: the
     exact-key finder only matches the namespaced key, so the answer is a plain miss."""
-    from gateway.session_recovery import SessionLookup
     db = _FakeGatewayDB({"agent:main:whatsapp:dm:15551234567": {"id": "main-row"}})
     store = _store(tmp_path, db)
     assert store.resolve_session_id_for_key("agent:test-bot:whatsapp:dm:15551234567").outcome is SessionLookup.MISS
@@ -70,7 +70,6 @@ def test_resolve_profile_namespaced_key_does_not_adopt_main_row(tmp_path):
 def test_resolve_db_fallback_rejects_row_started_after_flush(tmp_path):
     """A row created after the flush timestamp cannot be the message's origin; only a row that
     already existed at flush time is adopted, and it comes back with its owning db."""
-    from gateway.session_recovery import SessionLookup
     key = "agent:main:telegram:dm:42"
     db = _FakeGatewayDB({key: {"id": "late-row", "started_at": 1700000100.0}})
     store = _store(tmp_path, db)
@@ -86,7 +85,6 @@ def test_resolve_db_fallback_rejects_row_started_after_flush(tmp_path):
 
 def test_open_adoptable_row_resolves_to_found(tmp_path):
     """An open row the finder returns is FOUND, with its session id and the store that owns it."""
-    from gateway.session_recovery import SessionLookup
     key = "agent:main:telegram:dm:42"
     db = _FakeGatewayDB({key: {"id": "open-row", "started_at": 1700000000.0}})
     resolution = _store(tmp_path, db).resolve_session_id_for_key(key, not_after=1700000100)
@@ -96,7 +94,6 @@ def test_open_adoptable_row_resolves_to_found(tmp_path):
 def test_injected_db_error_in_the_finder_is_a_lookup_error_not_a_miss(tmp_path):
     """A read error while the finder runs is unknown, not 'no session': a miss would let the boot
     set the flush file aside, though the session may well exist."""
-    from gateway.session_recovery import SessionLookup
     key = "agent:main:telegram:dm:42"
     db = _FakeGatewayDB({key: {"id": "open-row"}}, error=RuntimeError("database is locked"))
     assert _store(tmp_path, db).resolve_session_id_for_key(key).outcome is SessionLookup.LOOKUP_ERROR
@@ -105,7 +102,6 @@ def test_injected_db_error_in_the_finder_is_a_lookup_error_not_a_miss(tmp_path):
 def test_webhook_miss_whose_newest_row_cannot_be_read_is_a_lookup_error(tmp_path):
     """T11: the webhook check reads the key's newest row. When that read fails the answer is unknown, so the
     result is a lookup error and the file is kept; a miss would age it out after seven days instead."""
-    from gateway.session_recovery import SessionLookup
 
     class _FailingSessions:
         def list_gateway_sessions(self, **_kwargs):
@@ -120,7 +116,6 @@ def test_store_that_cannot_be_opened_is_a_lookup_error_not_a_miss(tmp_path, monk
     """Fail-closed store: when the profile's home is unresolvable, _persistence_for_key returns None and
     the answer is LOOKUP_ERROR even with a routing-map hit, so the flush file is kept instead of being
     appended to the ambient root store (#66887/#102157 split-identity class)."""
-    from gateway.session_recovery import SessionLookup
     key = "agent:test-bot:whatsapp:dm:15551234567"
     store = _store(tmp_path, _FakeGatewayDB({}))
     monkeypatch.setattr(store, "peek_session_id", lambda session_key: "routed-sid")
@@ -130,7 +125,6 @@ def test_store_that_cannot_be_opened_is_a_lookup_error_not_a_miss(tmp_path, monk
 
 
 def test_key_with_no_row_is_a_plain_miss(tmp_path, real_db):
-    from gateway.session_recovery import SessionLookup
     resolution = _store(tmp_path, real_db).resolve_session_id_for_key("agent:main:webhook:alert:2")
     assert (resolution.outcome, resolution.webhook_completed) == (SessionLookup.MISS, False)
 
@@ -138,7 +132,6 @@ def test_key_with_no_row_is_a_plain_miss(tmp_path, real_db):
 def test_webhook_key_whose_latest_row_ended_webhook_complete_is_an_already_processed_miss(tmp_path, real_db):
     """The webhook session ended ``webhook_complete`` is not adoptable (P3), so the answer is a miss
     that carries the fact the message was already processed; the boot sets the file aside at once."""
-    from gateway.session_recovery import SessionLookup
     key = "agent:main:webhook:alert:1"
     holder = real_db.holder()
     create_session(holder, "hook-1", "webhook", session_key=key)
@@ -150,7 +143,6 @@ def test_webhook_key_whose_latest_row_ended_webhook_complete_is_an_already_proce
 def test_local_key_whose_row_has_another_source_is_a_miss_not_an_error(tmp_path, real_db):
     """A row written by another source (kanban, ended ws_orphan_reap) is no match for a local key: a
     plain miss, never a lookup error."""
-    from gateway.session_recovery import SessionLookup
     key = "agent:main:local:dm:7"
     holder = real_db.holder()
     create_session(holder, "kanban-1", "kanban", session_key=key)
@@ -162,7 +154,6 @@ def test_local_key_whose_row_has_another_source_is_a_miss_not_an_error(tmp_path,
 def test_webhook_row_started_after_the_flush_does_not_mark_the_message_processed(tmp_path, real_db):
     """T12: a webhook session created after the flush cannot have processed the flushed message, so its
     webhook_complete end must not set the file aside as already processed. The FOUND path fences the same way."""
-    from gateway.session_recovery import SessionLookup
     key = "agent:main:webhook:alert:4"
     holder = real_db.holder()
     create_session(holder, "hook-late", "webhook", session_key=key)
@@ -205,7 +196,6 @@ def test_webhook_with_unparseable_flush_time_is_kept_then_set_aside_after_seven_
 def test_non_numeric_flush_time_is_a_miss_not_a_lookup_error(tmp_path, real_db):
     """T-F1b (OPS-77 F1): a flush time that does not parse is a MISS, not a LOOKUP_ERROR: the store answered, and
     the fence simply cannot be read, so no row is adopted and the file is not parked as unanswerable."""
-    from gateway.session_recovery import SessionLookup
     ended = "agent:main:webhook:alert:7"
     holder = real_db.holder()
     create_session(holder, "hook-7", "webhook", session_key=ended)
@@ -221,7 +211,6 @@ def test_non_numeric_flush_time_is_a_miss_not_a_lookup_error(tmp_path, real_db):
 def test_lookup_error_names_the_store_exception_for_the_boot_warning(tmp_path):
     """F2 (OPS-77): a LOOKUP_ERROR carries the store's exception as ``ClassName: message`` so the boot WARNING can
     name the cause. The payload text never travels with it."""
-    from gateway.session_recovery import SessionLookup
     key = "agent:main:telegram:dm:42"
     db = _FakeGatewayDB({key: {"id": "open-row"}}, error=RuntimeError("database is locked"))
     resolution = _store(tmp_path, db).resolve_session_id_for_key(key)
