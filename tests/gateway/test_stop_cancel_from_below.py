@@ -176,7 +176,7 @@ async def test_a_cancel_from_below_while_marking_one_session_still_marks_the_oth
             raise asyncio.CancelledError()
         marked.append(session_key)
 
-    runner.async_session_store = MagicMock()
+    runner._async_session_store = MagicMock()
     runner.async_session_store.mark_resume_pending = mark
     agents = {"first": MagicMock(), "second": MagicMock()}
     runner._running_agents = agents
@@ -199,7 +199,7 @@ async def test_a_held_reconcile_answers_not_applied_and_leaves_the_signature_alo
     runner._stop_task = MagicMock()
     runner._primary_config_is_file_backed = MagicMock(return_value=True)
     runner._primary_platform_states = MagicMock(return_value={})
-    runner.platform_change_ledger = MagicMock()
+    runner._platform_change_ledger = MagicMock()
     runner._primary_platform_signature = ("before",)
 
     receipt = await runner._reconcile_primary_locked("default", ("after",), "watcher")
