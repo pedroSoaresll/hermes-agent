@@ -316,7 +316,7 @@ class SessionRecoveryMixin:
             logger.debug("Session lookup failed for %s: %s", session_key, exc)
             return SessionResolution(SessionLookup.LOOKUP_ERROR)
         if row is None:
-            return self._miss_for_key(store, platform=platform, session_key=session_key)
+            return self._miss_for_key(store, platform=platform, session_key=session_key, not_after=not_after)
         if not isinstance(row, dict) or not row.get("id"):
             return SessionResolution(SessionLookup.MISS)
         started_at = row.get("started_at")
@@ -326,10 +326,11 @@ class SessionRecoveryMixin:
             return SessionResolution(SessionLookup.MISS)
         return SessionResolution(SessionLookup.FOUND, str(row["id"]), store)
 
-    def _miss_for_key(self, store, *, platform: str, session_key: str) -> SessionResolution:
+    def _miss_for_key(self, store, *, platform: str, session_key: str, not_after: Optional[float]) -> SessionResolution:
         """A MISS for a key with no adoptable row. A webhook is the one kind already processed without a row to
         adopt: the finder skips rows ended ``webhook_complete``, so the newest row is read to tell that apart
-        from a key that has no row at all."""
+        from a key that has no row at all. A newest row started after the flush did not process the message,
+        so it is fenced here as the FOUND path fences a row."""
         if platform != Platform.WEBHOOK.value:
             return SessionResolution(SessionLookup.MISS)
         try:
@@ -339,8 +340,9 @@ class SessionRecoveryMixin:
             logger.debug("Session lookup failed for %s: %s", session_key, exc)
             return SessionResolution(SessionLookup.LOOKUP_ERROR)
         newest = next((entry.session for entry in entries if entry.session.session_key == session_key), None)
-        return SessionResolution(
-            SessionLookup.MISS, webhook_completed=newest is not None and newest.end_reason == "webhook_complete")
+        processed = newest is not None and newest.end_reason == "webhook_complete" and (
+            not_after is None or newest.started_at is None or math.floor(newest.started_at) <= int(not_after))
+        return SessionResolution(SessionLookup.MISS, webhook_completed=processed)
 
     def _recover_session_from_db(
         self, *, session_key: str, source: SessionSource, now: datetime,

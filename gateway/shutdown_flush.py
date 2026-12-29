@@ -370,7 +370,8 @@ def _resolve_payload_session(session_resolver, source_key, payload: dict[str, An
     identity could pick another conversation. Only a confirmed miss falls back to the store's key for
     the recorded ``source``. A failed lookup is not a miss: it stops here and keeps the file for the
     next boot, or a transient read error on the slot key would land the message in whichever other
-    conversation the derived key names. Only the recorded key's miss decides ``webhook_completed``.
+    conversation the derived key names. The recorded key's miss decides ``webhook_completed``; only when that
+    key is unusable does the derived key's miss.
     """
     keys = [session_key]
     source = payload.get("source")
@@ -412,8 +413,8 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
     SessionResolution``, as :func:`recover_gateway_pending` builds from the session store) is required
     for real flush files: adapter ``MessageEvent`` objects carry no ``session_id``, so without it every
     recovery lands in the skip branch. A FOUND resolution routes the append to the profile store owning
-    the key (multiplexed gateways); a MISS keeps the file or sets it aside by age, and a LOOKUP_ERROR
-    keeps it. ``source_key`` (optional ``source dict -> session_key``) derives the store's own key from
+    the key (multiplexed gateways); a MISS keeps the file or sets it aside by age (a webhook already
+    processed at once), and a LOOKUP_ERROR keeps it. ``source_key`` (optional ``source dict -> session_key``) derives the store's own key from
     a payload's recorded ``source``; it is tried when the recorded slot key, which follows the
     queuing adapter's isolation flags, names no session the store knows (#136189).
     Returns ``(recovered, held_back)``: the number of
@@ -511,7 +512,7 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
     # needs the real session_id, which real payloads lack — the resolver supplies it together with
     # the store owning the key. ``persistence`` (the owned default) serves only payloads that already
     # carry a session_id; a resolver-resolved payload goes to the resolver's handle alone, never the
-    # ambient root store (a None handle from the resolver is not a fallback signal; it is "preserve").
+    # ambient root store (a LOOKUP_ERROR keeps the file; it is never a fallback to the owned store).
     session_id, target = data.get("session_id", ""), persistence
     resolution = None
     if not session_id and session_resolver is not None:
