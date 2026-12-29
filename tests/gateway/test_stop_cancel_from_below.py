@@ -21,7 +21,6 @@ import gateway.run as gateway_run
 from gateway import run_shutdown
 from gateway.config import Platform
 from gateway.run_shutdown import GatewayShutdownMixin
-from gateway.shutdown_watchdog import disarm_after_teardown
 from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner
 
 GatewayRunner = gateway_run.GatewayRunner
@@ -230,16 +229,32 @@ async def test_a_held_reconcile_answers_not_applied_and_leaves_the_signature_alo
     assert runner._primary_platform_signature == ("before",)
 
 
-def test_interrupted_stop_warning_carries_a_traceback(caplog):
-    done = threading.Event()
-    with caplog.at_level(logging.WARNING, logger="gateway.shutdown_watchdog"):
+@pytest.mark.asyncio
+async def test_interrupted_stop_warning_carries_a_traceback(caplog):
+    """The stop task itself is cancelled while it is inside one phase: the warning must say which phase."""
+    entered = asyncio.Event()
+
+    async def hang_in_finalize(_self, _ctx):
+        entered.set()
+        await asyncio.Event().wait()
+
+    runner, _adapter = make_restart_runner()
+    runner._restart_drain_timeout = 0.0
+    with _stop_env(runner, AsyncMock()), \
+            patch.object(GatewayRunner, "_stop_finalize_agents_and_adapters", hang_in_finalize), \
+            caplog.at_level(logging.WARNING, logger="gateway.shutdown_watchdog"):
+        stop = asyncio.ensure_future(runner.stop())
+        await entered.wait()
+        stop.cancel()
         with pytest.raises(asyncio.CancelledError):
-            with disarm_after_teardown(done):
-                raise asyncio.CancelledError()
+            await stop
     records = [r for r in caplog.records if "Gateway stop interrupted" in r.getMessage()]
     assert records, "the interrupted stop must be logged"
     assert records[0].exc_info is not None, "the interrupted-stop warning must carry the traceback"
-    assert not done.is_set(), "an interrupted stop must leave the watchdog armed"
+    assert "finalize_agents_and_adapters" in records[0].getMessage(), (
+        "the interrupted-stop warning must name the phase: " + records[0].getMessage()
+    )
+    assert not runner._shutdown_watchdog_done.is_set(), "an interrupted stop must leave the watchdog armed"
 
 
 @pytest.mark.asyncio
