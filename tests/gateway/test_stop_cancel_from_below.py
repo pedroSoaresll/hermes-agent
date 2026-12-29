@@ -28,12 +28,14 @@ GatewayRunner = gateway_run.GatewayRunner
 
 # (phase id, how to inject the fault). Each entry patches one awaited step of the stop; the stop then runs the rest.
 PHASES = [
+    "pre_teardown_mark",
     "drain_gateway_runtime",
     "room_worker",
     "systemd_watchdog",
     "secondary_reconnect",
     "notify_sessions",
     "drain_active_work",
+    "interrupt_remaining_work",
     "settle_gateway_runtime",
     "finalize_agents_and_adapters",
     "release_runtime_state",
@@ -54,7 +56,18 @@ def _stop_env(runner, persist: AsyncMock):
 
 def _inject(stack: contextlib.ExitStack, runner, phase: str) -> None:
     """Make exactly one stop phase raise a CancelledError from below when it is reached."""
-    if phase == "drain_gateway_runtime":
+    if phase == "pre_teardown_mark":
+        # Only the first mark (the pre-teardown one, before any notice) raises; the pre-drain mark runs for real.
+        real_mark = GatewayRunner._mark_running_sessions_resume_pending
+
+        async def mark_raises_before_teardown(self_, log_prefix):
+            if log_prefix.startswith("pre-teardown"):
+                raise asyncio.CancelledError()
+            return await real_mark(self_, log_prefix)
+
+        stack.enter_context(patch.object(GatewayRunner, "_mark_running_sessions_resume_pending",
+                                         mark_raises_before_teardown))
+    elif phase == "drain_gateway_runtime":
         stack.enter_context(patch("gateway.run_runtime.drain_gateway_runtime",
                                   AsyncMock(side_effect=asyncio.CancelledError())))
     elif phase == "room_worker":
@@ -68,6 +81,11 @@ def _inject(stack: contextlib.ExitStack, runner, phase: str) -> None:
     elif phase == "drain_active_work":
         stack.enter_context(patch.object(GatewayRunner, "_stop_drain_active_work",
                                          AsyncMock(side_effect=asyncio.CancelledError())))
+    elif phase == "interrupt_remaining_work":
+        # The step runs only when the drain timed out, so force that path and fault the step itself.
+        runner._drain_active_agents = AsyncMock(return_value=({}, True))
+        stack.enter_context(patch.object(GatewayRunner, "_stop_interrupt_remaining_work",
+                                         AsyncMock(side_effect=asyncio.CancelledError())))
     elif phase == "settle_gateway_runtime":
         stack.enter_context(patch("gateway.run_runtime.settle_gateway_runtime",
                                   AsyncMock(side_effect=asyncio.CancelledError())))
@@ -75,8 +93,10 @@ def _inject(stack: contextlib.ExitStack, runner, phase: str) -> None:
         stack.enter_context(patch.object(GatewayRunner, "_stop_finalize_agents_and_adapters",
                                          AsyncMock(side_effect=asyncio.CancelledError())))
     elif phase == "release_runtime_state":
-        stack.enter_context(patch.object(GatewayRunner, "_stop_release_runtime_state",
-                                         AsyncMock(side_effect=asyncio.CancelledError())))
+        # Raised inside the method body, after the background-task cancel and before the shutdown event is set
+        # (run_shutdown.py _stop_release_runtime_state). Patching the whole method would skip the event for any fix.
+        stack.enter_context(patch("gateway.run_watchers.drain_pending_cache_releases",
+                                  MagicMock(side_effect=asyncio.CancelledError())))
     elif phase == "quiesce_and_close_session_dbs":
         stack.enter_context(patch.object(GatewayRunner, "_stop_quiesce_and_close_session_dbs",
                                          MagicMock(side_effect=asyncio.CancelledError())))
