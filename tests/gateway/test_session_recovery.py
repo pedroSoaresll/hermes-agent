@@ -98,6 +98,20 @@ def test_injected_db_error_in_the_finder_is_a_lookup_error_not_a_miss(tmp_path):
     assert _store(tmp_path, db).resolve_session_id_for_key(key).outcome is SessionLookup.LOOKUP_ERROR
 
 
+def test_webhook_miss_whose_newest_row_cannot_be_read_is_a_lookup_error(tmp_path):
+    """T11: the webhook check reads the key's newest row. When that read fails the answer is unknown, so the
+    flush file is kept; a miss would let the boot set it aside as already processed."""
+    from gateway.session_recovery import SessionLookup
+
+    class _FailingSessions:
+        def list_gateway_sessions(self, **_kwargs):
+            raise RuntimeError("database is locked")
+
+    db = _FakeGatewayDB({})
+    db.sessions = _FailingSessions()
+    assert _store(tmp_path, db).resolve_session_id_for_key("agent:main:webhook:alert:3").outcome is SessionLookup.LOOKUP_ERROR
+
+
 def test_store_that_cannot_be_opened_is_a_lookup_error_not_a_miss(tmp_path, monkeypatch):
     """Fail-closed store: when the profile's home is unresolvable, _persistence_for_key returns None and
     the answer is LOOKUP_ERROR even with a routing-map hit, so the flush file is kept instead of being
@@ -139,3 +153,18 @@ def test_local_key_whose_row_has_another_source_is_a_miss_not_an_error(tmp_path,
     end_session(holder, "kanban-1", "ws_orphan_reap")
     resolution = _store(tmp_path, real_db).resolve_session_id_for_key(key)
     assert (resolution.outcome, resolution.webhook_completed) == (SessionLookup.MISS, False)
+
+
+def test_webhook_row_started_after_the_flush_does_not_mark_the_message_processed(tmp_path, real_db):
+    """T12: a webhook session created after the flush cannot have processed the flushed message, so its
+    webhook_complete end must not set the file aside as already processed. The FOUND path fences the same way."""
+    from gateway.session_recovery import SessionLookup
+    key = "agent:main:webhook:alert:4"
+    holder = real_db.holder()
+    create_session(holder, "hook-late", "webhook", session_key=key)
+    end_session(holder, "hook-late", "webhook_complete")
+    store = _store(tmp_path, real_db)
+    late = store.resolve_session_id_for_key(key, not_after=1000)
+    assert (late.outcome, late.webhook_completed) == (SessionLookup.MISS, False)
+    # The same row, flushed after it started, did process the message.
+    assert store.resolve_session_id_for_key(key, not_after=4102444800).webhook_completed is True
