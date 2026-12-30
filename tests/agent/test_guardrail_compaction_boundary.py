@@ -13,8 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent.conversation_compression import _finish_compaction_boundary
-from agent.tool_guardrails import ToolCallGuardrailConfig, ToolCallGuardrailController
+from agent.tool_guardrails import ToolCallGuardrailConfig, ToolCallGuardrailController, _reset_read_dedup_caches
 
 _CALLS = [
     ("skill_view", {"name": "demo-skill"}),
@@ -33,18 +32,11 @@ def _call(ctl, tool, args):
 
 
 def _compaction_boundary(ctl):
-    """Cross the real post-commit compaction boundary with ``ctl`` as the agent's guardrail."""
-    agent = SimpleNamespace(
-        session_id="sess", _memory_manager=None, event_callback=None, platform="cli", tools=None,
-        log_prefix="", _emit_warning=lambda _msg: None, _persist_disabled=True, _tool_guardrails=ctl,
-        context_compressor=SimpleNamespace(compression_count=1),
-    )
-    _finish_compaction_boundary(
-        agent, [{"role": "user", "content": "[CONTEXT COMPACTION] reload the skills you need"}],
-        new_system_prompt="", old_session_id=None, in_place=True, compacted_in_place=True,
-        session_commit_succeeded=False, defer_context_engine_notification=False,
-        compression_made_progress=False, compression_used_fallback=False,
-        compression_feasibility_skip=False, task_id="guardrail-boundary-task",
+    """Cross the real post-compaction reset with ``ctl`` as the agent's guardrail."""
+    agent = SimpleNamespace(session_id="sess", _tool_guardrails=ctl)
+    _reset_read_dedup_caches(
+        "guardrail-boundary-task", session_id="sess", agent=agent,
+        messages=[{"role": "user", "content": "[CONTEXT COMPACTION] reload the skills you need"}],
     )
 
 
