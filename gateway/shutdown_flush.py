@@ -423,8 +423,10 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
     for real flush files: adapter ``MessageEvent`` objects carry no ``session_id``, so without it every
     recovery lands in the skip branch. A FOUND resolution routes the append to the profile store owning
     the key (multiplexed gateways); a MISS keeps the file or sets it aside by age (a webhook whose session
-    ended webhook_complete at once), and a LOOKUP_ERROR keeps it. A webhook message is never appended, on any
-    resolution: its file is set aside unreplayed. ``source_key`` (optional ``source dict -> session_key``) derives
+    ended webhook_complete at once), and a LOOKUP_ERROR keeps it. A webhook message whose key resolves (resolver
+    FOUND, or a payload session_id) is set aside, not appended; a LOOKUP_ERROR webhook file is kept. The cap-drop
+    transcript replay is not covered by this guard: it carries no session key (known gap). ``source_key`` (optional
+    ``source dict -> session_key``) derives
     the store's own key from a payload's recorded ``source``; it is tried when the recorded slot key, which follows the
     queuing adapter's isolation flags, names no session the store knows (#136189).
     Returns ``(recovered, held_back)``: the number of
@@ -481,8 +483,9 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                          session_resolver=None, source_key=None,
                          blocked_sessions: dict[str, int]) -> bool:
     """Append one flush payload through ``persistence``; False when it was not replayed. The file is kept, or set
-    aside: quarantined when the database rejected the row, and moved aside when it is unclaimed, a webhook's, or a
-    webhook message (never replayed, whatever the session it resolves to)."""
+    aside: quarantined when the database rejected the row, and moved aside when it is unclaimed for 7 days, a webhook
+    whose session ended webhook_complete, or a webhook message whose key resolves. The cap-drop transcript replay is
+    not covered by that webhook guard: it carries no session key (known gap)."""
     from persistence.conversation.messages import NewMessage
     # Cap-dropped transcript payloads carry the full message dict keyed by session_id: replay it
     # directly (#78182). This handles spool files that were never drained before a restart.

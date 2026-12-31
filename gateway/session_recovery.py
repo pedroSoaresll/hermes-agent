@@ -358,10 +358,11 @@ class SessionRecoveryMixin:
         return SessionResolution(SessionLookup.FOUND, str(row["id"]), store)
 
     def _miss_for_key(self, store, *, platform: str, session_key: str, not_after: Optional[float]) -> SessionResolution:
-        """A MISS for a key with no adoptable row. A webhook is the one kind whose message is set aside with no row to
-        adopt: the finder skips rows ended ``webhook_complete``, so the newest row is read to tell that apart
-        from a key that has no row at all. The ``webhook_completed`` claim needs a readable flush time, a known start, and a start
-        not after the flush; without all three the newest row claims nothing."""
+        """A MISS for a key with no adoptable row. A webhook with no adoptable row whose newest row ended
+        ``webhook_complete`` is set aside at once; other misses, webhook or not, follow the 7-day rule. The finder
+        skips rows ended ``webhook_complete``, so the newest row is read to tell that apart from a key that has no
+        row at all. The ``webhook_completed`` claim needs a readable flush time, a known start, and a start not after
+        the flush; without all three the newest row claims nothing."""
         if platform != Platform.WEBHOOK.value:
             return SessionResolution(SessionLookup.MISS)
         try:
