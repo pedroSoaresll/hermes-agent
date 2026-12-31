@@ -275,7 +275,7 @@ async def test_pure_relay_settles_a_persons_lost_turn_and_asks_the_agent_again(t
     from agent import barx_agent_runtime
     monkeypatch.setattr(barx_agent_runtime, 'relay_only', lambda: True)
     executed = []
-    store, authority, head_id, follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _person_head)
+    store, authority, head_id, _follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _person_head)
     try:
         assert _statuses(authority.persistence)[head_id] == ('terminal', 'interrupted')
         authority._schedule(SessionRef('p', 's'))

@@ -16,7 +16,7 @@ import hashlib
 import json
 import logging
 import os
-import pwd
+import pwd  # windows-footgun: ok — barx-agent runtime is POSIX-only (pwd, killpg, process groups)
 import re
 import signal
 import subprocess
@@ -425,9 +425,10 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
     capped = threading.Event()
     error: str | None = None
     interrupted = False
+    from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
     try:
-        child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 text=True, encoding="utf-8", start_new_session=True)
+        child = spawn_owned(argv, purpose="barx-agent run", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8")
     except OSError as exc:
         child, error = None, f"barx-agent could not start: {exc}"
     if child is not None:
@@ -439,12 +440,12 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
             while not stop.wait(min(0.5, _HEARTBEAT_S)):
                 if getattr(agent, "_interrupt_requested", False):
                     with suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGTERM)
+                        os.killpg(child.pid, signal.SIGTERM)  # windows-footgun: ok — POSIX only (spawn_owned group)
                     return
                 if max_run and time.monotonic() - started >= max_run:
                     capped.set()
                     with suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGTERM)
+                        os.killpg(child.pid, signal.SIGTERM)  # windows-footgun: ok — POSIX only (spawn_owned group)
                     return
                 if time.monotonic() - started >= _ACK_AFTER_S:
                     projector.acknowledge()
@@ -478,6 +479,7 @@ def run_turn(agent: Any, *, user_message: Any, messages: list[dict[str, Any]], n
                     if isinstance(event, dict):
                         projector.feed(event)
             code = child.wait()
+            release_process_group_once_empty(child.pid, proc=child)
         finally:
             stop.set()
             projector.close()

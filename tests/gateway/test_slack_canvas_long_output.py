@@ -112,7 +112,7 @@ async def test_task_card_stream_is_rotated_before_slacks_limit():
 async def test_failed_turn_offers_retry_and_replays_the_message_once():
     from types import SimpleNamespace
 
-    a, client = _adapter(error_next_steps=True)
+    a, _client = _adapter(error_next_steps=True)
     sent = []
 
     async def post(chat_id, text, blocks, metadata, **kw):

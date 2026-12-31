@@ -78,6 +78,8 @@ def _in_flood_window(st) -> bool:
 _OWED_SEND_ATTEMPTS = 5
 # How long a Slack card with a single step waits for a second one before it is posted anyway.
 _SINGLE_STEP_HOLD_S = 4.0
+# Off: the first-step plan block (hold a single-step card) has nothing to hold for yet.
+_HOLD_SINGLE_STEP_CARD = False
 # The plan block's title for the whole turn; steps live inside it (never the current step).
 _PLAN_TITLE = "Working on your request"
 
@@ -1075,7 +1077,7 @@ class GatewayTurnProgressMixin:
                     # immediately, so a disconnected or relay destination keeps its fallback timing.
                     if (
                         st.published_snapshot is None
-                        and False  # plan block from the first step: nothing to hold for
+                        and _HOLD_SINGLE_STEP_CARD
                         and self._hold_single_step_card(st, adapter)
                         and len(st.task_order) < 2
                     ):

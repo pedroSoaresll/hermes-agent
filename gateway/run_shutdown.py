@@ -36,10 +36,44 @@ from gateway.run_shutdown_home_notice import (
     settle_home_online_notice_debt,
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
-from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
+from gateway.shutdown_restart_watcher import GatewayRestartWatcherMixin
+from gateway.shutdown_watchdog import (
+    arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay, stop_phase,
+)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+
+# Bound on one best-effort shutdown notice (OPS-80): a send that hangs must not hold the stop until the watchdog.
+_NOTICE_SEND_TIMEOUT_S = 5.0
+
+
+class _CancelledFromBelow:
+    """What ``_survive_cancel_from_below`` returns when it swallowed a cancel: never the value of a phase that ran to
+    the end, so a caller can tell the two apart (OPS-80)."""
+
+    def __repr__(self) -> str:
+        return "CANCELLED_FROM_BELOW"
+
+
+CANCELLED_FROM_BELOW = _CancelledFromBelow()
+
+
+async def _survive_cancel_from_below(phase: str, awaitable, on_cancel=None):
+    """Await one stop phase (OPS-80). A CancelledError the stop did not ask for (this task was not cancelled) is
+    logged with its traceback and the stop goes on to the next phase, which gets ``CANCELLED_FROM_BELOW``;
+    ``on_cancel`` records it for the caller. A cancel of the stop task itself propagates."""
+    stop_phase.set(phase)
+    try:
+        return await awaitable
+    except asyncio.CancelledError:
+        task = asyncio.current_task()
+        if task is None or task.cancelling():
+            raise
+        logger.warning("Gateway stop phase %s was cancelled from below; the stop continues", phase, exc_info=True)
+        if on_cancel is not None:
+            on_cancel()
+        return CANCELLED_FROM_BELOW
 
 
 def _exit_with_failure_verdict(runner) -> bool:
@@ -73,54 +107,6 @@ def _resolve_gateway_exit_verdict(runner, signal_initiated_shutdown: bool) -> bo
         raise SystemExit(GATEWAY_SERVICE_RESTART_EXIT_CODE)
     return True
 
-# Windows has no bash/setsid chain: a tiny detached Python watcher waits for the gateway PID to
-# exit (bounded), then spawns ``hermes gateway restart``.
-_WINDOWS_RESTART_WATCHER = """
-import os, subprocess, sys, time
-from hermes_cli._subprocess_compat import windows_detach_flags_without_breakaway
-pid = int(sys.argv[1])
-restart_after_s = float(sys.argv[2])
-cmd = sys.argv[3:]
-deadline = time.monotonic() + restart_after_s
-
-def _alive(p):
-    # On Windows, os.kill(pid, 0) is NOT a no-op — it maps to
-    # GenerateConsoleCtrlEvent(0, pid) (bpo-14484). Use the
-    # Win32 handle-based existence check instead.
-    if os.name == 'nt':
-        import ctypes
-        k32 = ctypes.windll.kernel32
-        k32.OpenProcess.restype = ctypes.c_void_p
-        k32.WaitForSingleObject.restype = ctypes.c_uint
-        k32.GetLastError.restype = ctypes.c_uint
-        h = k32.OpenProcess(0x1000 | 0x100000, False, int(p))
-        if not h:
-            return k32.GetLastError() != 87
-        try:
-            return k32.WaitForSingleObject(h, 0) == 0x102
-        finally:
-            k32.CloseHandle(h)
-    try:
-        os.kill(int(p), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-while time.monotonic() < deadline:
-    if not _alive(pid):
-        break
-    time.sleep(0.2)
-subprocess.Popen(
-    cmd,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    creationflags=windows_detach_flags_without_breakaway(),
-)
-""".strip()
 
 
 @contextmanager
@@ -186,7 +172,7 @@ def _active_async_delegation_count() -> int:
         return 0
 
 
-class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixin):
+class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixin, GatewayRestartWatcherMixin):
     """Stop/drain/restart, scale-to-zero and active-work accounting methods for GatewayRunner."""
 
     @dataclasses.dataclass
@@ -201,6 +187,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # API-server runs still live when the adapters were released; the adapter map is empty by the
         # time the SessionDB close gate runs, so the count has to be taken before ``adapters.clear()``.
         api_live: int = 0
+        # Sessions marked resume_pending by the first step of the stop, before any notice (OPS-80).
+        pre_teardown_keys: list = dataclasses.field(default_factory=list)
 
         def elapsed(self) -> float:
             return 0.0 if self.started_at is None else time.monotonic() - self.started_at
@@ -905,9 +893,17 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         for _sk, _agent in list(self._running_agents.items()):
             if _agent is _AGENT_PENDING_SENTINEL:
                 continue
-            with _log_suppressed(logging.DEBUG, "%s failed for %s: %s", log_prefix, _sk):
-                await self.async_session_store.mark_resume_pending(_sk, reason)
-                marked.append(_sk)
+            try:
+                with _log_suppressed(logging.DEBUG, "%s failed for %s: %s", log_prefix, _sk):
+                    await self.async_session_store.mark_resume_pending(_sk, reason)
+                    marked.append(_sk)
+            except asyncio.CancelledError:
+                # OPS-80: a cancel from below while one session is marked must not leave the others unmarked.
+                task = asyncio.current_task()
+                if task is None or task.cancelling():
+                    raise
+                logger.warning("%s cancelled from below for %s; marking the other sessions",
+                               log_prefix, _sk, exc_info=True)
         return marked
 
     def _restart_notification_allowed(self, platform: Platform) -> bool:
@@ -1036,9 +1032,17 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         from gateway.run import _interim_metadata
         kw["metadata"] = _interim_metadata(kw.get("metadata"))
         try:
-            result = await adapter.send(chat_id, msg, **kw)
+            result = await asyncio.wait_for(adapter.send(chat_id, msg, **kw), timeout=_NOTICE_SEND_TIMEOUT_S)
+        except asyncio.CancelledError:
+            # A send cancelled from below (the adapter closing its connection at the same instant as the stop) is
+            # not a cancellation of this task: the notice is best-effort and must not abort the stop (OPS-80).
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+            logger.warning(raise_fmt or fail_fmt, platform_str, chat_id, "send cancelled", exc_info=True)
+            return False
         except Exception as e:
-            logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, e)
+            logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, repr(e))
             return False
         if _send_failed(result):
             logger.debug(fail_fmt, platform_str, chat_id, _send_error(result))
@@ -1349,106 +1353,6 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         await asyncio.to_thread(clear_restart_failure_count, path, session_key)
 
     # Restart orchestration
-    @staticmethod
-    def _restart_watcher_env() -> dict:
-        """Watcher env minus ``_HERMES_GATEWAY`` (else the CLI's self-restart guard refuses; gateway stays down).
-
-        The host multiplexer is respawned with ``host_gateway_child_env`` (default-root secrets plus
-        available launch stamps, not ``os.environ.copy()``) and the profile pin: the helper's selector-less
-        ``gateway restart`` otherwise follows the sticky ``active_profile`` into a named profile and the
-        host stays down (#132645). A standalone named-profile gateway keeps that profile's home."""
-        from gateway.config_loader import drop_bridged_env
-        from hermes_constants import get_default_hermes_root, get_hermes_home
-        from terminal_backends.local import gateway_child_env, host_gateway_child_env
-        from terminal_backends.local_env_policy import GATEWAY_PROFILE_PIN_ENV
-
-        home = get_hermes_home()
-        try:
-            on_default = home.resolve() == get_default_hermes_root().resolve()
-        except Exception:
-            on_default = False
-        # ``resolve_multiplex_mode`` settles the default-on/unset decision before
-        # restart. Carry that runtime identity instead of re-reading raw config:
-        # ``None`` is the normal pre-resolution value for a named launcher.
-        from agent.secret_scope import is_multiplex_active
-        settled_multiplex = is_multiplex_active()
-        multiplex = False
-        if not on_default and not settled_multiplex:
-            # Second settled source: THIS gateway's own published host record (another host's record
-            # says nothing about a worker). Only when NO settled identity exists may the raw config
-            # re-read stand — it reads the UNSET flag as False, wrong exactly when this IS the host (#120305).
-            try:
-                from gateway import host_rendezvous as hr
-                record = hr.read_record(hr.ROLE_GATEWAY)
-                if (record is not None and record.pid == os.getpid() and hr.record_names_live_owner(record)
-                        and len(record.profiles) > 1):
-                    multiplex = True
-            except Exception:
-                multiplex = False
-        if not on_default and not settled_multiplex and not multiplex:
-            try:
-                from gateway.config import load_gateway_config
-                multiplex = bool(load_gateway_config().multiplex_profiles)
-            except Exception:
-                multiplex = False
-        if on_default or settled_multiplex or multiplex:
-            watcher_env = {**host_gateway_child_env(), GATEWAY_PROFILE_PIN_ENV: "1"}
-        else:
-            watcher_env = gateway_child_env(home)
-        watcher_env = drop_bridged_env(watcher_env)
-        watcher_env.pop("_HERMES_GATEWAY", None)
-        from gateway.restart_watcher_env import keep_running_checkout_importable
-        return keep_running_checkout_importable(watcher_env)
-
-    @staticmethod
-    def _spawn_windows_restart_watcher(hermes_cmd: list, current_pid: int, restart_after_s: float) -> None:
-        """Spawn the detached Windows watcher (``python -c``), retrying once without job breakaway."""
-        import subprocess
-        from hermes_cli._subprocess_compat import (
-            windows_detach_flags_without_breakaway, windows_detach_popen_kwargs
-        )
-        watcher_env = GatewayShutdownMixin._restart_watcher_env()
-        # host_gateway_child_env does not copy the parent dotenv. The watcher
-        # still has to run inside the venv this process is using, or the
-        # respawn cannot import hermes.
-        if not watcher_env.get("VIRTUAL_ENV"):
-            inherited = os.environ.get("VIRTUAL_ENV")
-            if inherited:
-                watcher_env["VIRTUAL_ENV"] = inherited
-        from hermes_cli._startup_fast import project_root_str
-        project_root = Path(project_root_str())
-        # Console python (NOT pythonw.exe) under CREATE_NO_WINDOW: the watcher owns one hidden console its
-        # `hermes gateway restart` child inherits; a console-less watcher makes every descendant allocate a
-        # visible conhost (#54220/#56747).
-        from hermes_cli._launchers import runtime_command
-        if hermes_cmd[1:] == ["-m", "hermes_cli.main"]:  # bootstrap drops PYTHONPATH: bind the respawn to this checkout too
-            hermes_cmd = runtime_command(project_root, python=hermes_cmd[0])
-        watcher_argv = runtime_command(project_root,
-            [str(current_pid), str(restart_after_s), *hermes_cmd, "gateway", "restart"],
-            code=_WINDOWS_RESTART_WATCHER)
-        watcher_python = watcher_argv[0]
-        popen_kwargs = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=watcher_env)
-        # Break away from the parent CLI's job object or be reaped when the CLI exits; a job without
-        # BREAKAWAY_OK rejects CREATE_BREAKAWAY_FROM_JOB (OSError) — retry once without the bit.
-        try:
-            subprocess.Popen(watcher_argv, **popen_kwargs, **windows_detach_popen_kwargs())  # detached-spawn: ok — restart watcher, must outlive the gateway it restarts
-        except OSError:
-            try:
-                subprocess.Popen(
-                    watcher_argv, **popen_kwargs, creationflags=windows_detach_flags_without_breakaway(),
-                )
-            except OSError as exc:
-                # Both spawns failed. Log only the interpreter basename and numeric errno — never
-                # argv, env, watcher source, or str(exc) (may carry a full path) — and return.
-                winerror = getattr(exc, "winerror", None)
-                logger.warning(
-                    "Detached restart watcher was not started after the "
-                    "no-breakaway retry (%s; %s=%r). The gateway will not "
-                    "be respawned by this restart attempt.", os.path.basename(watcher_python),
-                    "winerror" if winerror is not None else "errno",
-                    winerror if winerror is not None else exc.errno,
-                )
-
     async def _launch_detached_restart_command(self) -> None:
         from gateway.run import _resolve_hermes_bin
         import shutil
@@ -1723,19 +1627,38 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     async def _stop_begin_teardown(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Flag teardown, stop room worker/watchdog, notify sessions."""
+        from gateway.run import GatewayRunner
         logger.info("Stopping gateway%s...", " for restart" if self._restart_requested else "")
         ctx.started_at = time.monotonic()
+        # Withdraw admission before any await (run_runtime.drain_gateway_runtime): the flags are set first.
         self._running = False
         self._clear_plugin_message_injector()
         self._draining = True
+        # The durable resume_pending mark is the first await (OPS-80). A step below can fail, and the forced exit
+        # that follows skips every step after it, so the mark must already be stored before any of them runs.
+        try:
+            marked = await _survive_cancel_from_below(
+                "pre_teardown_mark",
+                GatewayRunner._mark_running_sessions_resume_pending(self, "pre-teardown mark_resume_pending"),
+            )
+            ctx.pre_teardown_keys = [] if marked is CANCELLED_FROM_BELOW else (marked or [])
+        except Exception:
+            logger.warning("pre-teardown resume_pending mark failed; the drain mark retries", exc_info=True)
         from gateway.run_runtime import drain_gateway_runtime
-        await drain_gateway_runtime(self)
+        await _survive_cancel_from_below("drain_gateway_runtime", drain_gateway_runtime(self))
         self._mark_api_runs_shutdown_requested()
         # getattr-guards: shutdown-path test doubles may lack the room worker / systemd watchdog.
         stop_room_worker = getattr(self, "_stop_hosted_room_worker", None)
         if callable(stop_room_worker):
             try:
-                if not await stop_room_worker(timeout=5.0):
+                settled = await _survive_cancel_from_below("room_worker", stop_room_worker(timeout=5.0))
+                if settled is CANCELLED_FROM_BELOW:
+                    # Not "still settling": the worker was cut short, and the cancel is already logged with its traceback.
+                    logger.warning(
+                        "Group Chat worker stop was cut short by a cancel from below; "
+                        "the next gateway start will recover durable work"
+                    )
+                elif not settled:
                     logger.warning(
                         "Group Chat worker is still settling durable work; the next gateway start will recover it"
                     )
@@ -1746,10 +1669,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 )
         stop_watchdog = getattr(self, "_stop_systemd_watchdog", None)
         if callable(stop_watchdog):
-            await stop_watchdog()
-        await self._cancel_secondary_profile_reconnect_tasks()
+            await _survive_cancel_from_below("systemd_watchdog", stop_watchdog())
+        await _survive_cancel_from_below("secondary_reconnect", self._cancel_secondary_profile_reconnect_tasks())
         # Notify all chats with active agents BEFORE draining — adapters are still connected here.
-        await self._notify_active_sessions_of_shutdown()
+        await _survive_cancel_from_below("notify_sessions", self._notify_active_sessions_of_shutdown())
         # Settle now, not only at exit: a process killed mid-drain (supervisor deadline) has already
         # sent its goodbye, so it must spend its loop slot and owe the "online" before the drain starts.
         settle_home_online_notice_debt(self)
@@ -1762,6 +1685,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         _pre_drain_keys = await GatewayRunner._mark_running_sessions_resume_pending(
             self, "pre-drain mark_resume_pending"
         )
+        # The graceful-drain clear covers the sessions the first step marked too (OPS-80).
+        _pre_drain_keys = list(dict.fromkeys([*ctx.pre_teardown_keys, *(_pre_drain_keys or [])]))
         _cron_at_start = self._active_cron_job_count()
         _api_at_start = self._active_api_run_count()
         _deferred_at_start = ctx.deferred_count()
@@ -1848,11 +1773,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         logger.info("Shutdown phase: cron interrupt notices done at +%.2fs", ctx.elapsed())
 
     async def _stop_finalize_agents_and_adapters(self, ctx: GatewayShutdownMixin._StopContext) -> None:
-        """Detached restart launch, agent finalization, idle-cache cleanup, adapter teardown."""
+        """Detached restart launch, agent finalization, idle-cache cleanup, adapter teardown. Each awaited step is
+        guarded on its own (OPS-80): a cancel from below in one step must not skip the adapter disconnects."""
         if self._restart_requested and self._restart_detached:
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
-                await self._launch_detached_restart_command()
-        await self._finalize_shutdown_agents(ctx.active_agents)
+                await _survive_cancel_from_below("detached_launch", self._launch_detached_restart_command())
+        await _survive_cancel_from_below("agent_finalize", self._finalize_shutdown_agents(ctx.active_agents))
         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
         _cache_lock = getattr(self, "_agent_cache_lock", None)
         _cache = getattr(self, "_agent_cache", None)
@@ -1862,21 +1788,22 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 _cache.clear()
             for _key, _entry in _idle_agents:
                 # Bounded + off-loop: a wedged memory provider here once made SIGTERM hang forever.
-                await self._cleanup_agent_resources_off_loop(
+                await _survive_cancel_from_below("idle_cache_cleanup", self._cleanup_agent_resources_off_loop(
                     _entry[0] if isinstance(_entry, tuple) else _entry, context="shutdown idle-cache",
                     session_key=_key,
-                )
+                ))
         # Settle completion flush tasks while adapters are alive so every watcher gets a retryable result.
         cancel_completion_batches = getattr(self, "_cancel_process_completion_batch_tasks", None)
         if cancel_completion_batches is not None:
-            await cancel_completion_batches()
+            await _survive_cancel_from_below("completion_batches", cancel_completion_batches())
         for platform, adapter in list(self.adapters.items()):
-            await self._bounded_adapter_teardown(adapter, platform)
+            await _survive_cancel_from_below("adapter_disconnect", self._bounded_adapter_teardown(adapter, platform))
         # Disconnect secondary-profile adapters (multiplex mode).
         _profile_adapters = getattr(self, "_profile_adapters", {})
         for _prof, _amap in list(_profile_adapters.items()):
             for platform, adapter in list(_amap.items()):
-                await self._bounded_adapter_teardown(adapter, platform, profile=_prof)
+                await _survive_cancel_from_below("adapter_disconnect", self._bounded_adapter_teardown(
+                    adapter, platform, profile=_prof))
             _amap.clear()
         _profile_adapters.clear()
         logger.info("Shutdown phase: all adapters disconnected at +%.2fs", ctx.elapsed())
@@ -1892,31 +1819,34 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # The restart task awaits _stop_task: cancelling it skips _shutdown_event.set() / _exit_code = 75 (#12875).
         self._background_tasks.clear()
         from gateway.run_watchers import drain_pending_cache_releases
-        drain_pending_cache_releases(self)  # cache-edge jobs just cancelled (or never scheduled) owe a release
-        ctx.api_live = self._active_api_run_count()
-        self.adapters.clear()
-        for _session_key in list(self._running_agents):
-            self._release_running_agent_state(_session_key)
-        # Flush pending messages before clearing: under FTS5 corruption they are the only surviving copy.
-        with suppress(Exception):
-            from gateway.shutdown_flush import flush_pending_to_file
-            flush_pending_to_file(dict(self._pending_messages), reason="shutdown")
-        # The overflow FIFO tail lives in SessionState.conversation.queued_events — flush it too.
-        with suppress(Exception):
-            from gateway.shutdown_flush import flush_overflow_to_file
-            flush_overflow_to_file(
-                {_k: list(_st.conversation.queued_events)
-                 for _k, _st in dict(self.__dict__.get("_sessions") or {}).items() if _st.conversation.queued_events},
-                reason="shutdown",
-            )
-        # Live SessionState views: clear() resets one field per session (never a wholesale dict swap).
-        self._running_agents.clear()
-        self._pending_messages.clear()
-        for _state in list((self.__dict__.get("_sessions") or {}).values()):
-            _state.turn.lease = None
-            _state.turn.started_ts = _state.turn.busy_ack_ts = 0.0
-            _state.persistent.approvals = None
-        self._shutdown_event.set()
+        try:
+            drain_pending_cache_releases(self)  # cache-edge jobs just cancelled (or never scheduled) owe a release
+            ctx.api_live = self._active_api_run_count()
+            self.adapters.clear()
+            for _session_key in list(self._running_agents):
+                self._release_running_agent_state(_session_key)
+            # Flush pending messages before clearing: under FTS5 corruption they are the only surviving copy.
+            with suppress(Exception):
+                from gateway.shutdown_flush import flush_pending_to_file
+                flush_pending_to_file(dict(self._pending_messages), reason="shutdown")
+            # The overflow FIFO tail lives in SessionState.conversation.queued_events — flush it too.
+            with suppress(Exception):
+                from gateway.shutdown_flush import flush_overflow_to_file
+                flush_overflow_to_file(
+                    {_k: list(_st.conversation.queued_events)
+                     for _k, _st in dict(self.__dict__.get("_sessions") or {}).items() if _st.conversation.queued_events},
+                    reason="shutdown",
+                )
+            # Live SessionState views: clear() resets one field per session (never a wholesale dict swap).
+            self._running_agents.clear()
+            self._pending_messages.clear()
+            for _state in list((self.__dict__.get("_sessions") or {}).values()):
+                _state.turn.lease = None
+                _state.turn.started_ts = _state.turn.busy_ack_ts = 0.0
+                _state.persistent.approvals = None
+        finally:
+            # Set even when a cancel from below cut the clearing short: wait_for_shutdown() must still be released (OPS-80).
+            self._shutdown_event.set()
         # Global catch-all subprocess kill (safe to repeat) for the graceful path and late respawns.
         # Off-loop: same blocking sweep as the post-interrupt kill (#116327).
         await GatewayRunner._stop_kill_tool_subprocesses_off_loop("final-cleanup")
@@ -2106,7 +2036,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
             )
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
-            await GatewayRunner._stop_begin_teardown(self, ctx)
+            await _survive_cancel_from_below("begin_teardown", GatewayRunner._stop_begin_teardown(self, ctx))
             timeout = effective_stop_drain_timeout(self)
             if timeout < self._restart_drain_timeout:
                 logger.warning(
@@ -2114,15 +2044,28 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     "timeout of %.0fs — launchd SIGKILLs past it",
                     timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
                 )
-            await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
+            await _survive_cancel_from_below(
+                "drain_active_work", GatewayRunner._stop_drain_active_work(self, timeout, ctx),
+                on_cancel=lambda: setattr(ctx, "timed_out", True))
             if ctx.timed_out:
-                await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
+                await _survive_cancel_from_below(
+                    "interrupt_remaining_work", GatewayRunner._stop_interrupt_remaining_work(self, ctx))
             from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left
-            await settle_gateway_runtime(self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
-            await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
-            await GatewayRunner._stop_release_runtime_state(self, ctx)
-            GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
-            await GatewayRunner._stop_persist_exit_state(self, ctx)
+            await _survive_cancel_from_below("settle_gateway_runtime", settle_gateway_runtime(
+                self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self)))
+            await _survive_cancel_from_below("finalize_agents_and_adapters",
+                                             GatewayRunner._stop_finalize_agents_and_adapters(self, ctx))
+            await _survive_cancel_from_below("release_runtime_state", GatewayRunner._stop_release_runtime_state(self, ctx))
+            stop_phase.set("quiesce_and_close_session_dbs")
+            try:
+                GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is None or task.cancelling():
+                    raise
+                logger.warning("Gateway stop phase quiesce_and_close_session_dbs was cancelled from below; "
+                               "the stop continues", exc_info=True)
+            await _survive_cancel_from_below("persist_exit_state", GatewayRunner._stop_persist_exit_state(self, ctx))
 
     async def stop(
         self, *, restart: bool = False, detached_restart: bool = False, service_restart: bool = False

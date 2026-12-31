@@ -237,11 +237,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # gateway status (`hermes status` / fleet monitoring). Retries never stop — a signal, not a
         # circuit breaker. 0 = disable.
         "reconnect_attention_after": 7200,
-        # Freshness window (seconds) for the auto-continue note. After a crash/restart mid-run the
-        # next user message gets "[System note: your previous turn was interrupted...]" prepended;
-        # only when the last persisted transcript row is younger than this, so stale markers don't
-        # revive an unrelated old task. Covers gateway_timeout (1800) plus slack. 0 = always inject.
+        # Freshness window (seconds) for the auto-continue note (covers gateway_timeout 1800 plus slack): after a
+        # crash/restart the next message gets a "[System note]", only if the last transcript row is younger. 0 = always.
         "gateway_auto_continue_freshness": 3600,
+        # Stale resume_pending marks expire in place once older than that window. False = never expire them.
+        "resume_pending_sweep_enabled": True,
         # Max seconds the gateway waits for boot auto-resume turns before releasing the
         # startup-restore inbound gate (all inbound is QUEUED while shut, so one long resumed turn
         # would leave every channel unanswered). On timeout the gate opens and the resume keeps
