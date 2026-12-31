@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from gateway.session_recovery import SessionLookup, SessionResolution
 from gateway.shutdown_flush import (
     flush_overflow_to_file,
     flush_pending_to_file,
@@ -64,6 +65,24 @@ def test_flush_writes_message_event_to_file(tmp_path, monkeypatch):
     assert payload["data"]["session_id"] == "20260728_120000_abc"
 
 
+def test_serialised_event_stores_the_user_id_and_never_a_method_repr():
+    """OPS-77: MessageEvent.sender_id is a method, so the old writer stored its repr as the sender."""
+    from gateway.shutdown_flush import _serialise_value
+
+    class Event:
+        text = "hi"
+        user_id = "456"
+        platform = "slack"
+
+        def sender_id(self):
+            return "456"
+
+    stored = _serialise_value(Event())
+    assert stored["user_id"] == "456"
+    assert "sender_id" not in stored
+    assert not any("bound method" in str(v) for v in stored.values())
+
+
 def test_recover_inserts_via_append_message_and_deletes_file(tmp_path, monkeypatch):
     flush_dir = _make_flush_dir(tmp_path)
     monkeypatch.setattr(
@@ -113,7 +132,7 @@ def test_recover_payload_without_session_id_uses_resolver_and_deletes_file(
 
     mock_store = MagicMock()
     routed_store = MagicMock()  # the handle on the store owning the key, as the resolver reports it
-    resolver = MagicMock(return_value=("sid-resolved", routed_store))
+    resolver = MagicMock(return_value=SessionResolution(SessionLookup.FOUND, "sid-resolved", routed_store))
     count = recover_pending_to_db(mock_store, session_resolver=resolver)
 
     assert count == 1
@@ -125,10 +144,10 @@ def test_recover_payload_without_session_id_uses_resolver_and_deletes_file(
     mock_store.messages.append.assert_not_called()
     assert not flush_file.exists()
 
-    # A resolver that names an id but no store (fail-closed profile home) preserves the file
+    # A lookup that cannot reach a store (fail-closed profile home) preserves the file
     # instead of appending to the owned root store.
     flush_file.write_text(json.dumps(payload), encoding="utf-8")
-    resolver = MagicMock(return_value=("sid-resolved", None))
+    resolver = MagicMock(return_value=SessionResolution(SessionLookup.LOOKUP_ERROR))
     assert recover_pending_to_db(mock_store, session_resolver=resolver) == 0
     mock_store.messages.append.assert_not_called()
     assert flush_file.exists()

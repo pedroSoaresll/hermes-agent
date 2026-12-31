@@ -8,8 +8,9 @@ import logging
 import json
 import math
 import threading
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
+from enum import Enum
 from gateway.config import Platform
 from gateway.session_lifecycle import CHAT_ADOPTED_MARKER, is_delegate_child_row
 from typing import TYPE_CHECKING, Any, Dict, Optional
@@ -19,6 +20,59 @@ if TYPE_CHECKING:
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.session")
+
+
+class SessionLookup(Enum):
+    """What a flush file's session key resolved to. Only FOUND replays the message; a MISS may be set aside;
+    LOOKUP_ERROR is an unknown answer and never sets the file aside."""
+
+    FOUND = "found"
+    MISS = "miss"
+    LOOKUP_ERROR = "lookup_error"
+
+
+@dataclass(frozen=True)
+class SessionResolution:
+    """One answer from ``resolve_session_id_for_key``. ``session_id`` and ``store`` are set for FOUND only.
+    ``webhook_completed`` is set for a MISS on a webhook key whose newest row ended ``webhook_complete``. The boot
+    then sets the flush file aside unreplayed, since webhook messages are never replayed by design. Only the flush
+    time is stored, so the claim is that the session ended ``webhook_complete``, not that it processed this message.
+    The start-time fence supports the claim: a row started after the flush, or with no known or readable start,
+    claims nothing; with no flush time there is no fence, so no claim is made. A message queued while an earlier
+    session on the same key was still running can still pass the fence and be set aside; that is kept on purpose,
+    since the bytes stay on disk and the rename is reversible. ``error`` is set for LOOKUP_ERROR only: what the store
+    raised, as ``ClassName: message``."""
+
+    outcome: SessionLookup
+    session_id: Optional[str] = None
+    store: Any = None
+    webhook_completed: bool = False
+    error: Optional[str] = None
+
+
+def lookup_failure(exc: BaseException) -> str:
+    """The store's exception as ``ClassName: message``, the only text a LOOKUP_ERROR carries to the boot warning.
+    No payload content ever goes into it."""
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _started_after_flush(started_at: Any, not_after: Any) -> bool:
+    """Whether a row started after the flush, so it cannot be the origin of the flushed message. No flush time
+    (``not_after`` None) is no fence to read, so nothing is fenced here: False, as on base. A start that is unknown
+    (``started_at`` None), unreadable (not a number, NaN or infinite) or a flush time that does not parse cannot be
+    compared with, so the row counts as after: nothing is adopted or claimed on a fence that could not be read."""
+    if not_after is None:
+        return False
+    if started_at is None:
+        return True
+    try:
+        flush_second = int(not_after)
+        # ``ts`` is ``int(time.time())`` while ``started_at`` is a REAL, so compare whole seconds:
+        # a row minted in the same second as the flush is still a valid origin.
+        start_second = math.floor(float(started_at))
+    except (TypeError, ValueError, OverflowError):
+        return True
+    return start_second > flush_second
 
 
 def _origin_json(source) -> Optional[str]:
@@ -257,44 +311,72 @@ class SessionRecoveryMixin:
 
     def resolve_session_id_for_key(
         self, session_key: str, *, not_after: Optional[float] = None,
-    ) -> Optional[tuple[str, Any]]:
-        """Resolve a gateway session key to ``(session_id, store)`` for shutdown-flush recovery.
+    ) -> SessionResolution:
+        """Resolve a gateway session key for shutdown-flush recovery. FOUND names the ``session_id`` and the
+        ``store`` to replay into; MISS means the store answered that no session can take the message;
+        LOOKUP_ERROR means the store could not answer, so the flush file must stay where it is.
 
         The routing map (``peek_session_id``) is authoritative: it names the session the message
         was actually routed to at shutdown. When ``sessions.json`` was pruned, fall back to the
         durable row under the exact key (the peer finder keeps the reset fence: rows ended only by
-        recoverable reasons match; explicit boundaries do not). A row started after the flush
-        (``started_at > not_after``) cannot be the origin and is never adopted. Never mints a
-        session; None means the caller must preserve the flush file. ``store`` is the storage handle on
-        the store owning the key, so the append lands in the right profile partition. When that store cannot be
-        resolved (``_persistence_for_key`` fails closed for a profile without a reachable home) the answer
-        is None even if the routing map knows the id: appending to the ambient root store would
-        split one session identity across two physical stores (#66887/#102157).
+        recoverable reasons match; explicit boundaries do not). With a flush time, a row started after it
+        (``started_at > not_after``), or with an unknown start, cannot be shown to be the origin and is a MISS;
+        so is an unparseable flush time. With no flush time there is no fence, so an adoptable row is FOUND,
+        as on origin/main. Never mints a session. ``store`` is
+        the storage handle on the store owning the key, so the append lands in the right profile partition.
+        When that store cannot be resolved (``_persistence_for_key`` fails closed for a profile without a
+        reachable home) the answer is LOOKUP_ERROR even if the routing map knows the id: appending to the
+        ambient root store would split one session identity across two physical stores (#66887/#102157).
         """
         if not session_key:
-            return None
+            return SessionResolution(SessionLookup.MISS)
         store = self._persistence_for_key(session_key)
         if store is None:
-            return None
+            return SessionResolution(SessionLookup.LOOKUP_ERROR, error="the profile's store is not reachable")
         session_id = self.peek_session_id(session_key)
         if session_id:
-            return session_id, store
+            return SessionResolution(SessionLookup.FOUND, session_id, store)
         parts = str(session_key).split(":")
         platform = parts[2] if len(parts) >= 3 and parts[0] == "agent" else None
         if not platform:
-            return None
+            return SessionResolution(SessionLookup.MISS)
         # No scope/profile fences here, unlike _query_recoverable_row: with no chat tuple the finder
         # runs only the `s.session_key = ?` branch in the store _persistence_for_key picked for this key, so a
         # hit carries this very key — same profile namespace and (for scoped Slack) same scope_id slot.
-        row = self._peer_row(store, source=platform, session_key=session_key)
+        try:
+            row = self._peer_row(store, source=platform, session_key=session_key, raise_on_lookup_error=True)
+        # health: allow BLE001 -- a failed read is unknown, not absent: the flush file is kept for the next boot
+        except Exception as exc:
+            logger.debug("Session lookup failed for %s: %s", session_key, exc)
+            return SessionResolution(SessionLookup.LOOKUP_ERROR, error=lookup_failure(exc))
+        if row is None:
+            return self._miss_for_key(store, platform=platform, session_key=session_key, not_after=not_after)
         if not isinstance(row, dict) or not row.get("id"):
-            return None
-        started_at = row.get("started_at")
-        # ``ts`` is ``int(time.time())`` while ``started_at`` is a REAL, so compare whole seconds:
-        # a row minted in the same second as the flush is still a valid origin.
-        if not_after is not None and started_at is not None and math.floor(float(started_at)) > int(not_after):
-            return None
-        return str(row["id"]), store
+            return SessionResolution(SessionLookup.MISS)
+        if _started_after_flush(row.get("started_at"), not_after):
+            return SessionResolution(SessionLookup.MISS)
+        return SessionResolution(SessionLookup.FOUND, str(row["id"]), store)
+
+    def _miss_for_key(self, store, *, platform: str, session_key: str, not_after: Optional[float]) -> SessionResolution:
+        """A MISS for a key with no adoptable row. A webhook with no adoptable row whose newest row ended
+        ``webhook_complete`` is set aside at once; other misses, webhook or not, follow the 7-day rule. The finder
+        skips rows ended ``webhook_complete``, so the newest row is read to tell that apart from a key that has no
+        row at all. The ``webhook_completed`` claim needs a readable flush time, a known start, and a start not after
+        the flush; without all three the newest row claims nothing."""
+        if platform != Platform.WEBHOOK.value:
+            return SessionResolution(SessionLookup.MISS)
+        try:
+            entries = store.sessions.list_gateway_sessions(platform=platform, active_only=False)
+        # health: allow BLE001 -- a failed read is unknown, not absent: the flush file is kept for the next boot
+        except Exception as exc:
+            logger.debug("Session lookup failed for %s: %s", session_key, exc)
+            return SessionResolution(SessionLookup.LOOKUP_ERROR, error=lookup_failure(exc))
+        newest = next((entry.session for entry in entries if entry.session.session_key == session_key), None)
+        # The webhook_completed claim needs a readable fence: a flush time, and a start that is known and not after it.
+        ended_complete = (newest is not None and newest.end_reason == "webhook_complete" and not_after is not None
+                          and newest.started_at is not None
+                          and not _started_after_flush(newest.started_at, not_after))
+        return SessionResolution(SessionLookup.MISS, webhook_completed=ended_complete)
 
     def _recover_session_from_db(
         self, *, session_key: str, source: SessionSource, now: datetime,

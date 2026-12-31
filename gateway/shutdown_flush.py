@@ -23,6 +23,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 from hermes_dir_acl import make_user_dir
+from gateway.config import Platform
+from gateway.session_recovery import SessionLookup, SessionResolution, lookup_failure
 from persistence.core.errors import PersistenceError
 
 logger = logging.getLogger(__name__)
@@ -33,7 +35,9 @@ logger = logging.getLogger(__name__)
 TRANSCRIPT_CAP_DROP_REASON = "transcript_cap_drop"
 # Reason tag for agent-history snapshots: kept for manual operator recovery, never replayed.
 AGENT_HISTORY_REASON = "shutdown-with-unpersisted-agent-history"
-# Suffix for a spool file whose row the database rejected; no replay glob matches it.
+# Suffix for a spool file set aside out of every replay, its bytes unchanged: a row the database rejected,
+# a file no session claimed for UNCLAIMED_SPOOL_MAX_AGE_DAYS, a webhook message (never replayed by design),
+# or a webhook whose session ended webhook_complete.
 QUARANTINE_SUFFIX = ".bad"
 # A flush file no session has claimed after this long is set aside instead of warned about at every start.
 UNCLAIMED_SPOOL_MAX_AGE_DAYS = 7
@@ -231,10 +235,11 @@ def _serialise_value(value: Any) -> Optional[dict]:
     """Convert a pending message value to a JSON-serialisable dict."""
     if hasattr(value, "text"):  # MessageEvent-like object
         result: dict[str, Any] = {"text": getattr(value, "text", "")}
-        for attr in ("session_id", "platform", "sender_id", "sender_name", "reply_to", "media",
+        for attr in ("session_id", "platform", "user_id", "sender_id", "sender_name", "reply_to", "media",
                      "raw_event"):
             val = getattr(value, attr, None)
-            if val is not None:
+            # A method is not a value: MessageEvent.sender_id is one, so its repr was stored as the sender (OPS-77).
+            if val is not None and not callable(val):
                 result[attr] = val if _json_safe(val) else str(val)
         return result
     if isinstance(value, str):  # runner-level _pending_messages
@@ -308,6 +313,18 @@ def _is_stale_spool_file(path: Path) -> bool:
         return False
 
 
+def _set_aside_unclaimed(path: Path, session_key: str, why: str) -> None:
+    """Move a flush file out of every replay, its bytes unchanged, so the text stays on disk for manual recovery."""
+    target = path.with_name(path.name + QUARANTINE_SUFFIX)
+    try:
+        path.replace(target)
+    except OSError as exc:
+        logger.warning("Cannot recover pending message for %s and could not set it aside: %s", session_key, exc)
+        return
+    logger.warning("Cannot recover pending message for %s: %s. Moved it to %s for manual recovery",
+                   session_key, why, target)
+
+
 def _quarantine_spool_file(path: Path, session_id: str, exc: BaseException) -> None:
     """Move a spool file whose row the database rejected out of every replay, so it cannot hold its
     session's later rows back on every write and every restart. It stays on disk for manual recovery."""
@@ -346,15 +363,24 @@ def _order_flush_files(paths) -> list[Path]:
     return [path for _key, path in entries]
 
 
-def _resolve_payload_session(session_resolver, source_key, payload: dict[str, Any], session_key: str):
-    """``(session_id, persistence)`` for a pending payload, or None to preserve its file.
+def _is_webhook_session_key(session_key: str) -> bool:
+    """True for a gateway key on the webhook platform (``agent:<profile>:webhook:...``), read from the platform
+    segment as :meth:`SessionStore.resolve_session_id_for_key` reads it."""
+    parts = str(session_key).split(":")
+    return len(parts) >= 3 and parts[0] == "agent" and parts[2] == Platform.WEBHOOK.value
+
+
+def _resolve_payload_session(session_resolver, source_key, payload: dict[str, Any], session_key: str) -> SessionResolution:
+    """The resolution of a pending payload's session: FOUND replays into it, LOOKUP_ERROR keeps the file
+    where it is, and MISS leaves the file to the caller's set-aside rules.
 
     The recorded slot key is tried first: when the store knows it, it names the session the event
     was queued for, and re-deriving from a source that no longer carries the receiving bot's
-    identity could pick another conversation. Only a confirmed miss (the resolver answers None)
-    falls back to the store's key for the recorded ``source``. A failed lookup is not a miss: it
-    stops here and keeps the file for the next boot, or a transient read error on the slot key
-    would land the message in whichever other conversation the derived key names.
+    identity could pick another conversation. A MISS on the recorded key falls through to the store's
+    key for the recorded ``source``. A failed lookup is not a miss: it stops here and keeps the file for
+    the next boot, or a transient read error on the slot key would land the message in whichever other
+    conversation the derived key names. When both keys miss, the recorded key's miss is returned, so its
+    ``webhook_completed`` decides.
     """
     keys = [session_key]
     source = payload.get("source")
@@ -364,19 +390,20 @@ def _resolve_payload_session(session_resolver, source_key, payload: dict[str, An
         # health: allow BLE001 -- an underivable source still recovers through the recorded key
         except Exception as exc:
             logger.debug("Could not derive the store key for %s: %s", session_key, exc)
+    misses = []
     for key in dict.fromkeys(keys):
         if not isinstance(key, str) or not key:
             continue
         try:
-            resolved = session_resolver(key, not_after=payload.get("ts"))
+            resolution = session_resolver(key, not_after=payload.get("ts"))
         # health: allow BLE001 -- a failing lookup preserves the flush file for the next boot
         except Exception as exc:
             logger.debug("Session key->id resolution failed for %s: %s", key, exc)
-            return None
-        if not resolved:
-            continue
-        return resolved if resolved[1] is not None else None
-    return None
+            return SessionResolution(SessionLookup.LOOKUP_ERROR, error=lookup_failure(exc))
+        if resolution.outcome is not SessionLookup.MISS:
+            return resolution
+        misses.append(resolution)
+    return misses[0] if misses else SessionResolution(SessionLookup.MISS)
 
 
 def recover_pending_to_db(persistence=None, *, session_resolver=None, source_key=None) -> int:
@@ -392,12 +419,15 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
 
     ``persistence`` is a storage interface handle; ``None`` opens (and afterwards closes) one on the
     current home's store. ``session_resolver`` (optional ``(session_key, not_after=ts) ->
-    (session_id, persistence) | None``, as :func:`recover_gateway_pending` builds from the session
-    store) is required for real flush files: adapter ``MessageEvent`` objects carry no
-    ``session_id``, so without it every recovery lands in the skip branch. A returned handle routes
-    the append to the profile store owning the key (multiplexed gateways); ``None`` preserves the
-    file. ``source_key`` (optional ``source dict -> session_key``) derives the store's own key from
-    a payload's recorded ``source``; it is tried when the recorded slot key, which follows the
+    SessionResolution``, as :func:`recover_gateway_pending` builds from the session store) is required
+    for real flush files: adapter ``MessageEvent`` objects carry no ``session_id``, so without it every
+    recovery lands in the skip branch. A FOUND resolution routes the append to the profile store owning
+    the key (multiplexed gateways); a MISS keeps the file or sets it aside by age (a webhook whose session
+    ended webhook_complete at once), and a LOOKUP_ERROR keeps it. A webhook message whose key resolves (resolver
+    FOUND, or a payload session_id) is set aside, not appended; a LOOKUP_ERROR webhook file is kept. The cap-drop
+    transcript replay is not covered by this guard: it carries no session key (known gap). ``source_key`` (optional
+    ``source dict -> session_key``) derives
+    the store's own key from a payload's recorded ``source``; it is tried when the recorded slot key, which follows the
     queuing adapter's isolation flags, names no session the store knows (#136189).
     Returns ``(recovered, held_back)``: the number of
     messages recovered, and the session ids whose spool files this pass held back after a failed
@@ -452,8 +482,10 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
 def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                          session_resolver=None, source_key=None,
                          blocked_sessions: dict[str, int]) -> bool:
-    """Append one flush payload through ``persistence``; False when it was not replayed (the file is
-    kept, or quarantined when the database rejected the row itself)."""
+    """Append one flush payload through ``persistence``; False when it was not replayed. The file is kept, or set
+    aside: quarantined when the database rejected the row, and moved aside when it is unclaimed for 7 days, a webhook
+    whose session ended webhook_complete, or a webhook message whose key resolves. The cap-drop transcript replay is
+    not covered by that webhook guard: it carries no session key (known gap)."""
     from persistence.conversation.messages import NewMessage
     # Cap-dropped transcript payloads carry the full message dict keyed by session_id: replay it
     # directly (#78182). This handles spool files that were never drained before a restart.
@@ -494,30 +526,39 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
     # needs the real session_id, which real payloads lack — the resolver supplies it together with
     # the store owning the key. ``persistence`` (the owned default) serves only payloads that already
     # carry a session_id; a resolver-resolved payload goes to the resolver's handle alone, never the
-    # ambient root store (a None handle from the resolver is not a fallback signal; it is "preserve").
+    # ambient root store (a LOOKUP_ERROR keeps the file; it is never a fallback to the owned store).
     session_id, target = data.get("session_id", ""), persistence
+    resolution = None
     if not session_id and session_resolver is not None:
-        resolved = _resolve_payload_session(session_resolver, source_key, payload, session_key)
-        if resolved:
-            session_id, target = resolved
+        resolution = _resolve_payload_session(session_resolver, source_key, payload, session_key)
+        if resolution.outcome is SessionLookup.FOUND:
+            session_id, target = resolution.session_id, resolution.store
     if not session_id:
+        if resolution is not None and resolution.outcome is SessionLookup.LOOKUP_ERROR:
+            # The store could not answer, which says nothing about the session: the file stays, however old.
+            detail = (resolution.error or "no detail").replace("\n", " ").replace("\r", " ")[:200]
+            logger.warning("Cannot recover pending message for %s: the session lookup failed (%s); "
+                           "the flush file is kept at %s for the next start", session_key, detail, path)
+            return False
+        if resolution is not None and resolution.webhook_completed is True:
+            # The webhook's session ended webhook_complete. Webhook messages are never replayed, so the file is set
+            # aside now rather than kept for a week.
+            _set_aside_unclaimed(path, session_key,
+                                 "its session ended webhook_complete, so the message is not replayed")
+            return False
         if _is_stale_spool_file(path):
             # No session will ever claim a file this old; leaving it warns on every start forever.
             # Setting it aside keeps the text on disk for manual recovery and out of every replay.
-            target = path.with_name(path.name + QUARANTINE_SUFFIX)
-            try:
-                path.replace(target)
-            except OSError as exc:
-                logger.warning("Cannot recover pending message for %s and could not set it aside: %s",
-                               session_key, exc)
-            else:
-                logger.warning("Cannot recover pending message for %s: no session ever claimed it "
-                               "in %d days. Moved it to %s for manual recovery",
-                               session_key, UNCLAIMED_SPOOL_MAX_AGE_DAYS, target)
+            _set_aside_unclaimed(path, session_key, f"no session ever claimed it in {UNCLAIMED_SPOOL_MAX_AGE_DAYS} days")
             return False
         logger.warning("Cannot recover pending message for %s: no session_id in flush file and "
                        "session_key-to-id resolution failed. "
                        "The message text is preserved in %s", session_key, path)
+        return False
+    if _is_webhook_session_key(session_key):
+        # Replaying a webhook message re-runs its goal turn, which duplicates the kanban cards and Slack posts that
+        # turn made. This holds whichever way the session was found: resolved by the store, or named by the payload.
+        _set_aside_unclaimed(path, session_key, "webhook messages are not replayed by design")
         return False
     target.messages.append(session_id, NewMessage(role="user", content=text,
                                                   timestamp=payload.get("ts", int(time.time()))))
@@ -540,9 +581,8 @@ def recover_gateway_pending(runner) -> int:
     store = runner.session_store
 
     def resolve(session_key, *, not_after=None):
-        # The id the session store resolves, with the handle beside the store owning the key.
-        resolved = store.resolve_session_id_for_key(session_key, not_after=not_after)
-        return (resolved[0], store._persistence_for_key(session_key)) if resolved else None
+        # The session the store resolves, with the handle on the store owning the key.
+        return store.resolve_session_id_for_key(session_key, not_after=not_after)
 
     def source_key(source):
         # The store's own key for the queued event's source, whatever the adapter keyed it by.
