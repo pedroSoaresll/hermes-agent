@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import (
     Any, MutableMapping, Optional,
 )
+from session_rules.timestamps import TIMESTAMP_PREFIX_RE as _TIMESTAMP_PREFIX_RE
 from session_rules.turns import (
     MESSAGE_UID, message_uid_or_none, mint_uid,
     _AUTO_LOAD_PREFIX, _SKILL_INVOCATION_PREFIX,
@@ -65,28 +66,8 @@ def stamp_message_uid(msg: MutableMapping[str, Any]) -> str:
     return uid
 
 
-# As agent.conversation_compression_archive defines it.
+# As agent.compaction.persistence.store defines it.
 ABSORBED_ROW_IDS = "_absorbed_row_ids"
-
-
-# Checkpoint carriers, as agent.context_compressor finds them.
-def _is_checkpoint_item(item: Any) -> bool:
-    return isinstance(item, dict) and item.get("type") == "compaction"
-
-
-def _newest_checkpoint_carrier(messages: list[dict[str, Any]], key: str) -> int:
-    """Index of the last assistant message carrying a ``type: "compaction"`` item under *key*, or -1.
-    Transcript-side mirror of ``native_compaction.prune_pre_checkpoint_items``' newest-run-wins rule:
-    the wire builder drops every checkpoint before the last one, so this is the only carrier whose
-    checkpoint can still reach a request."""
-    for i in range(len(messages) - 1, -1, -1):
-        msg = messages[i]
-        if not isinstance(msg, dict) or msg.get("role") != "assistant":
-            continue
-        items = msg.get(key)
-        if isinstance(items, list) and any(_is_checkpoint_item(item) for item in items):
-            return i
-    return -1
 
 
 # Lone surrogates, as agent.message_sanitization replaces them.
@@ -107,18 +88,6 @@ SKILL_SCAFFOLD_SQL_LIKE = _SKILL_INVOCATION_PREFIX + "%"
 
 
 AUTO_LOAD_SCAFFOLD_SQL_LIKE = _AUTO_LOAD_PREFIX + "%"
-
-
-# Leading message timestamps, as gateway.message_timestamps strips them.
-_TIMESTAMP_PREFIX_RE = re.compile(
-    r"^\[(?:"
-    r"(?P<dow>[A-Z][a-z]{2}) "
-    r"(?P<date>\d{4}-\d{2}-\d{2}) "
-    r"(?P<time>\d{2}:\d{2}:\d{2})"
-    r"(?: (?P<tz>[A-Za-z0-9_+\-/:]+))?"
-    r"|(?P<iso>\d{4}-\d{2}-\d{2}T[^\]]+)"
-    r")\]\s*"
-)
 
 
 def _localize(dt: datetime, tz) -> Optional[float]:
@@ -223,6 +192,9 @@ SPILLOVER_SQL_FILTER = ("(instr(content, 'spillover') > 0 OR instr(api_content, 
 
 
 RESTORED_FROM_STORE = "_restored_from_store"
+
+
+TOOL_WRITE_RETRY = "_tool_write_retry"
 
 
 _IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})

@@ -11,7 +11,7 @@ import pytest
 
 from gateway.config import PlatformConfig
 from gateway.platforms import webhook_ingress
-from gateway.platforms.webhook import WebhookAdapter, _INSECURE_NO_AUTH
+from gateway.platforms.webhook import WebhookAdapter, _INSECURE_NO_AUTH, _signed_content_id
 from tests.waiting import async_wait_until
 
 
@@ -203,7 +203,8 @@ async def test_coalesced_delivery_refused_at_shutdown_is_admitted_after_restart(
     retry = await second._handle_webhook(_signed_request(_payload(9, "synchronize"), delivery_id="am-1"))
     assert json.loads(retry.text)["status"] == "duplicate"
     await async_wait_until(lambda: admitted and not second._background_tasks, timeout=5)
-    assert [e.message_id for e in admitted] == ["am-1"]
+    # GitHub-signed deliveries are identified by the digest of the signed body, not the delivery header.
+    assert [e.message_id for e in admitted] == [_signed_content_id(_payload(9, "synchronize"))]
     assert "PR 9: synchronize" in admitted[0].text and "2 webhook events" in admitted[0].text
     await second.disconnect()
 
@@ -252,7 +253,7 @@ async def test_window_that_closes_during_the_drain_survives_restart(tmp_path, mo
     after, admitted = await _restart(_secret_route(0.05), monkeypatch)
     await async_wait_until(lambda: admitted and not after._background_tasks, timeout=5)
     await after.disconnect()
-    assert [e.message_id for e in admitted] == ["mid-drain"]
+    assert [e.message_id for e in admitted] == [_signed_content_id(_payload(11))]
 
 
 @pytest.mark.asyncio
@@ -431,4 +432,4 @@ async def test_restore_keeps_a_record_whose_route_is_unchanged(tmp_path, monkeyp
     allow_list.write_text(_MARKER + "\n", encoding="utf-8")
     route = _gated_route(filters=[{"field": "action", "in_file": str(allow_list)}], events=["unknown"])
     restored, _left, admitted, _log = await _park_and_reboot(tmp_path, monkeypatch, caplog, route, route)
-    assert len(restored) == 1 and [e.message_id for e in admitted] == ["gated"]
+    assert len(restored) == 1 and [e.message_id for e in admitted] == [_signed_content_id(_payload(5, _MARKER))]
