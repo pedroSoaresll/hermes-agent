@@ -151,8 +151,8 @@ def test_key_with_no_row_is_a_plain_miss(tmp_path, real_db):
 
 def test_webhook_key_whose_latest_row_ended_webhook_complete_is_an_already_processed_miss(tmp_path, real_db):
     """The webhook session ended ``webhook_complete`` is not adoptable (P3), so the answer is a miss
-    that carries the fact the message was already processed; the boot sets the file aside at once. The claim
-    needs a flush time to fence the row against (R1), so the flush time here is one the row started before."""
+    that carries the claim that its session ended webhook_complete; the boot sets the file aside unreplayed at once.
+    The claim needs a flush time to fence the row against (R1), so the flush time here is one the row started before."""
     key = "agent:main:webhook:alert:1"
     holder = real_db.holder()
     create_session(holder, "hook-1", "webhook", session_key=key)
@@ -174,7 +174,7 @@ def test_local_key_whose_row_has_another_source_is_a_miss_not_an_error(tmp_path,
 
 def test_webhook_row_started_after_the_flush_does_not_mark_the_message_processed(tmp_path, real_db):
     """T12: a webhook session created after the flush cannot have processed the flushed message, so its
-    webhook_complete end must not set the file aside as already processed. The FOUND path fences the same way."""
+    webhook_complete end must not set the file aside as its session ended webhook_complete. The FOUND path fences the same way."""
     key = "agent:main:webhook:alert:4"
     holder = real_db.holder()
     create_session(holder, "hook-late", "webhook", session_key=key)
@@ -257,7 +257,7 @@ def test_boot_warning_for_a_multiline_lookup_error_stays_on_one_line(tmp_path, c
 
 
 def test_webhook_without_flush_time_is_kept_then_set_aside_after_seven_days(tmp_path, real_db):
-    """T-R1 (OPS-77 R1): a webhook row ended webhook_complete makes no processed claim without a flush time, since
+    """T-R1 (OPS-77 R1): a webhook row ended webhook_complete makes no webhook_completed claim without a flush time, since
     there is no fence to read. The answer is an ordinary MISS, so the boot keeps the file for seven days, as on base."""
     key = "agent:main:webhook:alert:9"
     holder = real_db.holder()
@@ -302,3 +302,36 @@ def test_webhook_row_with_unknown_start_is_not_claimed_as_processed(tmp_path):
     db.sessions = _FakeSessions([SimpleNamespace(session_key=ended, end_reason="webhook_complete", started_at=None)])
     claimed = _store(tmp_path, db).resolve_session_id_for_key(ended, not_after=1700000000)
     assert (claimed.outcome, claimed.webhook_completed) == (SessionLookup.MISS, False)
+
+
+@pytest.mark.parametrize("started_at", [float("nan"), float("inf")])
+def test_row_with_unreadable_start_is_a_miss_not_an_error(tmp_path, started_at):
+    """A start that cannot be read (NaN or infinite) cannot be compared with the flush time, so the row counts as
+    started after it: a MISS, not an exception out of the boot path."""
+    key = "agent:main:telegram:dm:42"
+    db = _FakeGatewayDB({key: {"id": "unreadable-start", "started_at": started_at}})
+    assert _store(tmp_path, db).resolve_session_id_for_key(key, not_after=1700000000).outcome is SessionLookup.MISS
+
+
+def test_webhook_row_ended_agent_close_is_set_aside_unreplayed(tmp_path, real_db):
+    """The finder adopts a webhook row ended agent_close, so the store resolves its key to FOUND. The webhook
+    message is still never replayed: the flush file is set aside with its bytes, and no row is written."""
+    key = "agent:main:webhook:alert:10"
+    flush_ts = 4102444800
+    holder = real_db.holder()
+    create_session(holder, "hook-10", "webhook", session_key=key)
+    end_session(holder, "hook-10", "agent_close")
+    store = _store(tmp_path, real_db)
+    assert store.resolve_session_id_for_key(key, not_after=flush_ts).outcome is SessionLookup.FOUND
+    path = tmp_path / "pending-hook-10.json"
+    payload = {"session_key": key, "reason": "adapter_shutdown", "ts": flush_ts, "data": {"text": "alert text"}}
+    path.write_text(json.dumps(payload))
+    before_bytes, before_rows = path.read_bytes(), real_db.messages.count_all()
+
+    def resolve(session_key, not_after=None):
+        return store.resolve_session_id_for_key(session_key, not_after=not_after)
+
+    assert _recover_one_payload(None, path, payload, session_resolver=resolve, blocked_sessions={}) is False
+    assert not path.exists()
+    assert path.with_name(path.name + QUARANTINE_SUFFIX).read_bytes() == before_bytes
+    assert real_db.messages.count_all() == before_rows

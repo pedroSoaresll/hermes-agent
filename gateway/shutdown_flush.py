@@ -23,6 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 from hermes_dir_acl import make_user_dir
+from gateway.config import Platform
 from gateway.session_recovery import SessionLookup, SessionResolution, lookup_failure
 from persistence.core.errors import PersistenceError
 
@@ -35,7 +36,8 @@ TRANSCRIPT_CAP_DROP_REASON = "transcript_cap_drop"
 # Reason tag for agent-history snapshots: kept for manual operator recovery, never replayed.
 AGENT_HISTORY_REASON = "shutdown-with-unpersisted-agent-history"
 # Suffix for a spool file set aside out of every replay, its bytes unchanged: a row the database rejected,
-# a file no session claimed for UNCLAIMED_SPOOL_MAX_AGE_DAYS, or a webhook whose session was already processed.
+# a file no session claimed for UNCLAIMED_SPOOL_MAX_AGE_DAYS, a webhook message (never replayed by design),
+# or a webhook whose session ended webhook_complete.
 QUARANTINE_SUFFIX = ".bad"
 # A flush file no session has claimed after this long is set aside instead of warned about at every start.
 UNCLAIMED_SPOOL_MAX_AGE_DAYS = 7
@@ -361,6 +363,13 @@ def _order_flush_files(paths) -> list[Path]:
     return [path for _key, path in entries]
 
 
+def _is_webhook_session_key(session_key: str) -> bool:
+    """True for a gateway key on the webhook platform (``agent:<profile>:webhook:...``), read from the platform
+    segment as :meth:`SessionStore.resolve_session_id_for_key` reads it."""
+    parts = str(session_key).split(":")
+    return len(parts) >= 3 and parts[0] == "agent" and parts[2] == Platform.WEBHOOK.value
+
+
 def _resolve_payload_session(session_resolver, source_key, payload: dict[str, Any], session_key: str) -> SessionResolution:
     """The resolution of a pending payload's session: FOUND replays into it, LOOKUP_ERROR keeps the file
     where it is, and MISS leaves the file to the caller's set-aside rules.
@@ -413,9 +422,10 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
     SessionResolution``, as :func:`recover_gateway_pending` builds from the session store) is required
     for real flush files: adapter ``MessageEvent`` objects carry no ``session_id``, so without it every
     recovery lands in the skip branch. A FOUND resolution routes the append to the profile store owning
-    the key (multiplexed gateways); a MISS keeps the file or sets it aside by age (a webhook already
-    processed at once), and a LOOKUP_ERROR keeps it. ``source_key`` (optional ``source dict -> session_key``) derives the store's own key from
-    a payload's recorded ``source``; it is tried when the recorded slot key, which follows the
+    the key (multiplexed gateways); a MISS keeps the file or sets it aside by age (a webhook whose session
+    ended webhook_complete at once), and a LOOKUP_ERROR keeps it. A webhook message is never appended, on any
+    resolution: its file is set aside unreplayed. ``source_key`` (optional ``source dict -> session_key``) derives
+    the store's own key from a payload's recorded ``source``; it is tried when the recorded slot key, which follows the
     queuing adapter's isolation flags, names no session the store knows (#136189).
     Returns ``(recovered, held_back)``: the number of
     messages recovered, and the session ids whose spool files this pass held back after a failed
@@ -470,8 +480,9 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
 def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                          session_resolver=None, source_key=None,
                          blocked_sessions: dict[str, int]) -> bool:
-    """Append one flush payload through ``persistence``; False when it was not replayed (the file is
-    kept, or quarantined when the database rejected the row itself)."""
+    """Append one flush payload through ``persistence``; False when it was not replayed. The file is kept, or set
+    aside: quarantined when the database rejected the row, and moved aside when it is unclaimed, a webhook's, or a
+    webhook message (never replayed, whatever the session it resolves to)."""
     from persistence.conversation.messages import NewMessage
     # Cap-dropped transcript payloads carry the full message dict keyed by session_id: replay it
     # directly (#78182). This handles spool files that were never drained before a restart.
@@ -527,9 +538,10 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                            "the flush file is kept at %s for the next start", session_key, detail, path)
             return False
         if resolution is not None and resolution.webhook_completed is True:
-            # The webhook's session already ended webhook_complete, so the message was processed. Replaying it
-            # would resume that session, so it is set aside now rather than kept for a week.
-            _set_aside_unclaimed(path, session_key, "already processed; not replayed")
+            # The webhook's session ended webhook_complete. Webhook messages are never replayed, so the file is set
+            # aside now rather than kept for a week.
+            _set_aside_unclaimed(path, session_key,
+                                 "its session ended webhook_complete, so the message is not replayed")
             return False
         if _is_stale_spool_file(path):
             # No session will ever claim a file this old; leaving it warns on every start forever.
@@ -539,6 +551,11 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
         logger.warning("Cannot recover pending message for %s: no session_id in flush file and "
                        "session_key-to-id resolution failed. "
                        "The message text is preserved in %s", session_key, path)
+        return False
+    if _is_webhook_session_key(session_key):
+        # Replaying a webhook message re-runs its goal turn, which duplicates the kanban cards and Slack posts that
+        # turn made. This holds whichever way the session was found: resolved by the store, or named by the payload.
+        _set_aside_unclaimed(path, session_key, "webhook messages are not replayed by design")
         return False
     target.messages.append(session_id, NewMessage(role="user", content=text,
                                                   timestamp=payload.get("ts", int(time.time()))))
