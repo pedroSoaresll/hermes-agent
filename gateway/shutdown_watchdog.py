@@ -472,7 +472,7 @@ def arm_shutdown_watchdog(
         _write_watchdog_dump(target, delay_s=delay, snapshot=snapshot)
         with contextlib.suppress(Exception):
             logger.critical("Shutdown watchdog fired after %.0fs — forcing process exit "
-                            "(asyncio drain path appears wedged; see %s)", delay, target)
+                            "(the stop did not finish within its leash; see %s)", delay, target)
         for stream in (sys.stdout, sys.stderr):
             with contextlib.suppress(Exception):
                 stream.flush()
@@ -519,8 +519,9 @@ def disarm_after_teardown(done_event: threading.Event, shutdown_event: Optional[
             logger.exception("Gateway stop failed; the shutdown watchdog stays armed to force the exit")
         raise
     except BaseException as exc:
+        # exc_info: the phase that raised is in the traceback (OPS-80); the type name alone did not say where.
         logger.warning("Gateway stop interrupted (%s); the shutdown watchdog stays armed to force the exit",
-                       type(exc).__name__)
+                       type(exc).__name__, exc_info=True)
         raise
     done_event.set()
 

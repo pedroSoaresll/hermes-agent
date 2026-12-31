@@ -47,6 +47,9 @@ def _parse_iso(value) -> Optional[datetime]:
 # bridges config.yaml ``agent.gateway_auto_continue_freshness`` into the env var at startup.
 _AUTO_CONTINUE_FRESHNESS_SECS_DEFAULT = 60 * 60
 
+# Reason recorded on a stale ``resume_pending`` mark that the sweep (or prune) expires in place.
+RESUME_EXPIRED_REASON = "stale_window"
+
 
 # Set on a delegate subagent's row a user explicitly switched a chat onto (``/resume <child> --all``,
 # handoff). ``_delegate_from`` stays: it is lineage (compression continuations, the running worker's
@@ -207,14 +210,20 @@ class SessionLifecycleMixin:
         returned True. Returns the count that did."""
         with self._lock:
             self._ensure_loaded_locked()
-            changed = sum(1 for entry in self._entries.values() if mutate(entry))
-            held = getattr(self, "_unparsed_routes", None) or {}
-            for key, data in list(held.items()):  # a held row gets the verdict now, on disk too
-                updated = _apply_to_held_row(data, mutate)
-                if updated is not None:
-                    held[key], changed = updated, changed + 1
+            changed = self._mutate_all_entries_locked(mutate)
             if changed:
                 self._save()
+        return changed
+
+    def _mutate_all_entries_locked(self, mutate) -> int:
+        """``_update_all_entries_locked``'s pass without the lock or the save: the caller holds ``_lock`` and saves.
+        Live entries and held rows both get the verdict. Returns the count that changed."""
+        changed = sum(1 for entry in self._entries.values() if mutate(entry))
+        held = getattr(self, "_unparsed_routes", None) or {}
+        for key, data in list(held.items()):  # a held row gets the verdict now, on disk too
+            updated = _apply_to_held_row(data, mutate)
+            if updated is not None:
+                held[key], changed = updated, changed + 1
         return changed
 
     def suspend_session(self, session_key: str) -> bool:
@@ -329,10 +338,43 @@ class SessionLifecycleMixin:
             entry.last_resume_marked_at = None
         return self._update_entry(session_key, _apply)
 
-    def prune_old_entries(self, max_age_days: int) -> int:
+    def _expire_stale_marker_locked(self, entry: SessionEntry, now: datetime, window_s: float,
+                                    is_running=None) -> bool:
+        """Expire *entry*'s ``resume_pending`` mark in place once it is older than *window_s* and no turn runs for
+        it. The flag goes false; the reason and the mark stay, and ``resume_expired_at``/``resume_expired_reason``
+        record the expiry. A mark with no time counts as fresh, as ``_is_fresh_gateway_interruption`` does, and
+        ``window_s <= 0`` expires nothing. Lock held; the caller saves."""
+        if window_s <= 0 or not entry.resume_pending or entry.last_resume_marked_at is None:
+            return False
+        if now.timestamp() - entry.last_resume_marked_at.timestamp() <= window_s:
+            return False
+        # A turn in flight is never swept: its active-turn marker, or the runner's running-agent check.
+        if entry.active_turn_token or (is_running is not None and is_running(entry.session_key)):
+            return False
+        entry.resume_pending = False
+        entry.resume_expired_at = now
+        entry.resume_expired_reason = RESUME_EXPIRED_REASON
+        logger.info("Resume-pending marker expired for %s (reason %s, marked %s)",
+                    entry.session_key, entry.resume_reason, entry.last_resume_marked_at.isoformat())
+        return True
+
+    def sweep_stale_resume_pending(self, now: datetime, window_s: float, *, is_running=None,
+                                   enabled: bool = True) -> int:
+        """Expire every ``resume_pending`` mark older than *window_s* (see ``_expire_stale_marker_locked``) in one
+        locked pass with one save. Idempotent: an expired entry no longer matches. ``enabled`` is the
+        ``agent.resume_pending_sweep_enabled`` kill switch, and False is a no-op. Returns the count expired."""
+        if not enabled:
+            return 0
+        return self._update_all_entries_locked(
+            lambda entry: self._expire_stale_marker_locked(entry, now, window_s, is_running))
+
+    def prune_old_entries(self, max_age_days: int, *, expire_stale_markers: bool = True) -> int:
         """Drop routing entries idle (by ``updated_at``) for more than max_age_days; suspended
         entries and entries with active background processes are kept. Only the key -> session_id
-        mapping is dropped (the transcript stays). ``max_age_days <= 0`` disables. Returns count."""
+        mapping is dropped (the transcript stays). ``max_age_days <= 0`` disables. Returns count.
+
+        ``expire_stale_markers`` (the resume-marker kill switch) first expires every stale ``resume_pending`` mark,
+        under the same lock and through the same locked helper, so each expiry is logged before its route goes."""
         if max_age_days is None or max_age_days <= 0:
             return 0
         cutoff = _now() - timedelta(days=max_age_days)
@@ -343,13 +385,19 @@ class SessionLifecycleMixin:
 
         with self._lock:
             self._ensure_loaded_locked()
+            expired = 0
+            if expire_stale_markers:
+                # Expire before dropping: a stale mark is logged even when this pass also drops its route.
+                now, window_s = _now(), auto_continue_freshness_window()
+                expired = self._mutate_all_entries_locked(
+                    lambda entry: self._expire_stale_marker_locked(entry, now, window_s))
             held = getattr(self, "_unparsed_routes", None) or {}
             removed_keys = [key for key, entry in list(self._entries.items()) if _idle(entry.session_key, entry)]
             # A held route (platform not registered yet) expires on the same clock, or it outlives every peer.
             removed_keys += [key for key, data in held.items()
                              if key not in self._entries and _idle(key, _held_row_entry(data))]
             self._drop_routes_locked(removed_keys)
-            if removed_keys:
+            if removed_keys or expired:
                 self._save()
         if removed_keys:
             logger.info("SessionStore pruned %d entries older than %d days",

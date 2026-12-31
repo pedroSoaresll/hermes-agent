@@ -242,6 +242,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # only when the last persisted transcript row is younger than this, so stale markers don't
         # revive an unrelated old task. Covers gateway_timeout (1800) plus slack. 0 = always inject.
         "gateway_auto_continue_freshness": 3600,
+        # Stale ``resume_pending`` markers (a restart-interrupted session whose mark is older than the freshness
+        # window above) expire in place at boot, on every housekeeping pass and on prune. False = never expire them.
+        "resume_pending_sweep_enabled": True,
         # Max seconds the gateway waits for boot auto-resume turns before releasing the
         # startup-restore inbound gate (all inbound is QUEUED while shut, so one long resumed turn
         # would leave every channel unanswered). On timeout the gate opens and the resume keeps

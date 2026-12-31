@@ -91,17 +91,47 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
             self._sweep_agent_cache_under_pressure()
         except Exception as e:
             logger.debug("Agent cache pressure sweep failed: %s", e)
+        # Expire stale resume markers on this 300 s pass (boot runs the first one, before the resume pass).
+        try:
+            await self._sweep_stale_resume_pending()
+        except Exception as e:
+            logger.debug("Resume-pending sweep failed: %s", e)
         # Prune stale SessionStore entries: the dict + sessions.json otherwise grow unbounded.
         prune_ts = getattr(self, "_last_session_store_prune_ts", 0.0)  # tests may omit
         if time.time() - prune_ts > _SESSION_STORE_PRUNE_INTERVAL:
             try:
                 max_age = int(getattr(self.config, "session_store_max_age_days", 0) or 0)
-                if max_age > 0 and (n := await self.async_session_store.prune_old_entries(max_age)):
+                enabled = self._resume_pending_sweep_enabled()
+                if max_age > 0 and (n := await self.async_session_store.prune_old_entries(
+                        max_age, expire_stale_markers=enabled)):
                     logger.info("SessionStore prune: dropped %d stale entries", n)
             except Exception as e:
                 logger.debug("SessionStore prune failed: %s", e)
             self._last_session_store_prune_ts = time.time()
         await self._warn_expiring_nous_grants()
+
+    def _resume_pending_sweep_enabled(self) -> bool:
+        """``agent.resume_pending_sweep_enabled`` (default true, the kill switch); true when config is unreadable."""
+        from hermes_cli.config import cfg_get, load_config
+        try:
+            return cfg_get(load_config(), "agent", "resume_pending_sweep_enabled", default=True) is not False
+        except Exception:
+            logger.debug("resume_pending_sweep_enabled unreadable; using default", exc_info=True)
+            return True
+
+    async def _sweep_stale_resume_pending(self) -> int:
+        """Expire ``resume_pending`` marks older than the auto-continue freshness window. Called at boot after crash
+        recovery and before the resume pass, and on each housekeeping pass. A session with a running agent is skipped."""
+        from datetime import datetime
+        from gateway.session_lifecycle import auto_continue_freshness_window
+        running = getattr(self, "_running_agents", None)
+        expired = await self.async_session_store.sweep_stale_resume_pending(
+            datetime.now(), auto_continue_freshness_window(),
+            is_running=lambda key: running is not None and key in running,
+            enabled=self._resume_pending_sweep_enabled())
+        if expired:
+            logger.info("Resume-pending sweep: expired %d stale marker(s)", expired)
+        return expired
 
     async def _warn_expiring_nous_grants(self) -> None:
         """Hourly: warn home channels before a served profile's Nous Portal sign-in expires (#135518)."""
